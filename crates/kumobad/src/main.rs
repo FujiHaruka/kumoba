@@ -573,7 +573,8 @@ mod tests {
 
     async fn running_with(tls: Option<bool>, limits: crate::listen::Limits) -> Running {
         let daemon = crate::testing::Daemon::new();
-        let service = daemon.service(daemon.runtime().await).await;
+        let runtime = daemon.runtime_booting_for(Duration::from_secs(1)).await;
+        let service = daemon.service(runtime).await;
         let dir = tempfile::tempdir().unwrap();
         let authority = Authority::new("kumoba test CA");
         let server = authority.server();
@@ -937,6 +938,62 @@ mod tests {
         assert!(
             waited >= Duration::from_millis(250),
             "closed after {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_request_body_and_a_slow_response_outlast_the_header_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let limits = crate::listen::Limits {
+            connections: 8,
+            header_timeout: Duration::from_millis(300),
+            handshake_timeout: Duration::from_millis(300),
+        };
+        let daemon = running_with(None, limits).await;
+        let mut slow_body = tcp(daemon.api).await;
+        slow_body
+            .write_all(
+                b"POST /v1/sandboxes HTTP/1.1\r\nhost: k\r\nauthorization: Bearer token\r\ncontent-type: application/json\r\ncontent-length: 19\r\n\r\n{\"image\":",
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        slow_body.write_all(b"\"default\"}").await.unwrap();
+        let mut head = [0u8; 12];
+        slow_body.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
+
+        let id = {
+            let mut created = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !created.ends_with(b"}") {
+                let read = slow_body.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "the create reply ended early");
+                created.extend_from_slice(&buffer[..read]);
+            }
+            let text = String::from_utf8(created).unwrap();
+            let body = &text[text.find("\r\n\r\n").unwrap() + 4..];
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let started = std::time::Instant::now();
+        let mut slow_reply = tcp(daemon.api).await;
+        slow_reply
+            .write_all(
+                format!("POST /v1/sandboxes/{id}/start HTTP/1.1\r\nhost: k\r\nauthorization: Bearer token\r\ncontent-length: 0\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut head = [0u8; 9];
+        slow_reply.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 ");
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "the boot answered in {:?}, too soon to test the timeout",
+            started.elapsed()
         );
     }
 
