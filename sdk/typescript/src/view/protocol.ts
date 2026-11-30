@@ -1,4 +1,5 @@
 export const MAX_TEXT_BYTES = 200_000;
+export const MAX_WAITING_CHARACTERS = 262_144;
 
 const SERVER = { hello: 1, frame: 2, cursor: 3, pointer: 4, clipboard: 5 } as const;
 const CLIENT = {
@@ -101,6 +102,41 @@ function utf8(text: string): Uint8Array {
   let end = MAX_TEXT_BYTES;
   while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) end--;
   return bytes.subarray(0, end);
+}
+
+function utf8Length(codePoint: number): number {
+  if (codePoint < 0x80) return 1;
+  if (codePoint < 0x800) return 2;
+  return codePoint < 0x10000 ? 3 : 4;
+}
+
+export function typedLength(text: string): number {
+  let count = 0;
+  for (const character of text) {
+    const codePoint = character.codePointAt(0) ?? 0;
+    if ((codePoint >= 0x20 && codePoint !== 0x7f) || [0x09, 0x0a, 0x0d].includes(codePoint))
+      count++;
+  }
+  return count;
+}
+
+export function splitText(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let bytes = 0;
+  for (let index = 0; index < text.length; ) {
+    const codePoint = text.codePointAt(index) ?? 0;
+    const size = utf8Length(codePoint);
+    if (bytes + size > MAX_TEXT_BYTES) {
+      parts.push(text.slice(start, index));
+      start = index;
+      bytes = 0;
+    }
+    bytes += size;
+    index += codePoint > 0xffff ? 2 : 1;
+  }
+  if (start < text.length) parts.push(text.slice(start));
+  return parts;
 }
 
 function message(type: number, length: number): { buffer: ArrayBuffer; view: DataView } {
