@@ -5,7 +5,7 @@ use crate::{
     service::{ApiError, ApiResult},
 };
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::{Request, Response, body::Incoming};
 use serde_json::Value;
 use std::{
@@ -154,19 +154,18 @@ async fn try_host(
         .guard(unhealthy_after, async {
             Ok(upstream.send_tracked(request).await)
         })
-        .await?;
+        .await;
     let response = match sent {
-        Ok(response) => response,
-        Err(failure) if !failure.reached => return Ok(Tried::Unavailable(failure.error)),
-        Err(failure) => return Err(failure.error),
+        Ok(Ok(response)) => response,
+        Ok(Err(failure)) if !failure.reached => return Ok(Tried::Unavailable(failure.error)),
+        Ok(Err(failure)) => return Ok(Tried::Placed(may_exist(failure.error))),
+        Err(error) => return Ok(Tried::Placed(may_exist(error))),
     };
     let status = response.status().as_u16();
     if status == 503 {
-        let bytes = response
-            .into_body()
-            .collect()
+        let bytes = host
+            .collect(unhealthy_after, response.into_body())
             .await
-            .map(http_body_util::Collected::to_bytes)
             .unwrap_or_default();
         let why = serde_json::from_slice::<Value>(&bytes)
             .ok()
@@ -179,10 +178,9 @@ async fn try_host(
     }
     if status == 429 || status == 409 {
         let (parts, body) = response.into_parts();
-        let bytes = body
-            .collect()
+        let bytes = host
+            .collect(unhealthy_after, body)
             .await
-            .map(http_body_util::Collected::to_bytes)
             .unwrap_or_default();
         let code = serde_json::from_slice::<Value>(&bytes)
             .ok()
@@ -202,11 +200,25 @@ async fn try_host(
         host.note_placed();
     }
     let host_id = &host.record.host_id;
-    Ok(Tried::Placed(if run {
-        route::tag_events(host_id, response)
-    } else {
-        route::rewrite_json(response, |value| route::tag(host_id, value, "id")).await?
-    }))
+    if run {
+        return Ok(Tried::Placed(route::tag_events(host_id, response)));
+    }
+    let rewritten = route::rewrite_json(host, unhealthy_after, response, |value| {
+        route::tag(host_id, value, "id");
+    })
+    .await;
+    Ok(Tried::Placed(rewritten.unwrap_or_else(may_exist)))
+}
+
+fn may_exist(error: ApiError) -> Response<Body> {
+    crate::http::json_response(
+        error.status(),
+        serde_json::json!({
+            "error": error.code(),
+            "message": format!("{error}; the sandbox may exist on that host, so look for it there before trying again"),
+            "mayExist": true,
+        }),
+    )
 }
 
 pub async fn create(

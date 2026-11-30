@@ -159,9 +159,9 @@ impl Store {
     pub fn credentials(&self, record: &HostRecord) -> Result<Credentials, String> {
         let unreadable = || {
             format!(
-                "the credentials of host {} cannot be decrypted: {} was written with another fleet key",
-                record.host_id,
-                self.path.display()
+                "the credentials of host {id} in {} cannot be decrypted: its url, previewUrl or labels were edited by hand, the entry comes from an older kumobad fleet, or the file was written with another fleet key. Pair it again with `kumobad fleet repair {id} <code>`",
+                self.path.display(),
+                id = record.host_id,
             )
         };
         let sealed = STANDARD.decode(&record.sealed).map_err(|_| unreadable())?;
@@ -322,7 +322,12 @@ mod tests {
         let other_key =
             Store::open(dir.path().join("hosts.json"), &dir.path().join("other")).unwrap();
         let error = other_key.credentials(&records[0]).unwrap_err();
-        assert!(error.contains("another fleet key"), "{error}");
+        assert!(
+            error.contains("another fleet key")
+                && error.contains("edited by hand")
+                && error.contains("kumobad fleet repair alpha <code>"),
+            "{error}"
+        );
         let mode = std::os::unix::fs::PermissionsExt::mode(
             &std::fs::metadata(dir.path().join("key"))
                 .unwrap()

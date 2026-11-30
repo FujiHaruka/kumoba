@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type Io, main } from "../src/cli.js";
+import { type Io, main, owedNote } from "../src/cli.js";
 import { type CommandSpec, parseArgs } from "../src/cli-args.js";
 import { Kumoba } from "../src/index.js";
 import { encodeFrame, FrameParser } from "../src/terminal.js";
@@ -335,5 +335,17 @@ describe("kumoba CLI", () => {
     const unreachable = io({ KUMOBA_URL: "unix:///nonexistent/kumobad.sock", KUMOBA_TOKEN: "t" });
     expect(await main(["images"], unreachable)).toBe(3);
     expect(err.join("")).toContain("Start it with `kumobad`");
+  });
+});
+
+describe("pages hosts still owe", () => {
+  it("names the hosts that did not answer and the cursor to resume with", () => {
+    expect(
+      owedNote({ entries: [], truncated: false, nextCursor: "c1", unavailableHosts: ["h2"] })
+    ).toBe("h2 did not answer; pass --cursor c1 later to read what they still owe");
+    expect(owedNote({ sandboxes: [], truncated: true, unavailableHosts: ["h2", "h3"] })).toBe(
+      "h2, h3 did not answer, so this is incomplete"
+    );
+    expect(owedNote({ entries: [], nextCursor: "c" })).toBeUndefined();
   });
 });

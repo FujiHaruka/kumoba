@@ -124,6 +124,30 @@ impl Host {
         self.failures.send_replace(status.failures);
     }
 
+    pub async fn collect(
+        &self,
+        unhealthy_after: u32,
+        body: hyper::body::Incoming,
+    ) -> Result<bytes::Bytes, ApiError> {
+        use http_body_util::BodyExt;
+        let host_id = &self.record.host_id;
+        let read = async {
+            tokio::time::timeout(super::upstream::READ_TIMEOUT, body.collect())
+                .await
+                .map_err(|_| {
+                    super::upstream::unavailable(
+                        host_id,
+                        "its answer did not finish within the read timeout",
+                    )
+                })?
+                .map(http_body_util::Collected::to_bytes)
+                .map_err(|error| {
+                    super::upstream::unavailable(host_id, &format!("its answer broke off: {error}"))
+                })
+        };
+        self.guard(unhealthy_after, read).await
+    }
+
     pub async fn guard<T>(
         &self,
         unhealthy_after: u32,

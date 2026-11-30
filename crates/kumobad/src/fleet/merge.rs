@@ -197,6 +197,24 @@ pub async fn list(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Respo
 
 pub type Positions = BTreeMap<String, Option<String>>;
 
+fn forget_removed(fleet: &Fleet, positions: &mut Positions) -> Vec<String> {
+    let known: std::collections::BTreeSet<String> = fleet
+        .registry
+        .hosts()
+        .iter()
+        .map(|host| host.record.host_id.clone())
+        .collect();
+    let removed: Vec<String> = positions
+        .keys()
+        .filter(|id| !known.contains(*id))
+        .cloned()
+        .collect();
+    for id in &removed {
+        positions.remove(id);
+    }
+    removed
+}
+
 fn read_cursor(text: &str) -> ApiResult<Positions> {
     URL_SAFE_NO_PAD
         .decode(text)
@@ -285,12 +303,16 @@ pub async fn access_log(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult
             }
         }
     }
+    let removed = forget_removed(fleet, positions);
     let pending = positions.values().any(Option::is_some);
     let mut reply = json!({
         "entries": entries,
         "truncated": more,
         "nextCursor": pending.then(|| write_cursor(positions)),
     });
+    if !removed.is_empty() {
+        reply["removedHosts"] = removed.into();
+    }
     if !unavailable.is_empty() {
         reply["unavailableHosts"] = unavailable.into();
     }
@@ -362,6 +384,7 @@ pub async fn events(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Res
             }
         }
     }
+    let removed = forget_removed(fleet, &mut positions);
     let mut reply = json!({
         "events": events,
         "truncated": truncated,
@@ -370,6 +393,7 @@ pub async fn events(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Res
         "gap": !gap.is_empty(),
     });
     for (field, hosts) in [
+        ("removedHosts", removed),
         ("resetHosts", reset),
         ("gapHosts", gap),
         ("unavailableHosts", unavailable),

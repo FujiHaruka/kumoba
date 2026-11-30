@@ -1837,6 +1837,7 @@ fn a_code_takes_no_hand_copied_credentials() {
 enum Misbehave {
     Hang,
     ReadAndDrop,
+    HeadersOnly,
 }
 
 struct RawHost {
@@ -1906,6 +1907,13 @@ impl RawHost {
                                 return;
                             }
                             Misbehave::ReadAndDrop => return,
+                            Misbehave::HeadersOnly => {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{")
+                                    .await;
+                                tokio::time::sleep(Duration::from_secs(600)).await;
+                                return;
+                            }
                         }
                     }
                     let body = match path {
@@ -2025,7 +2033,153 @@ async fn a_create_the_host_read_but_never_answered_is_not_placed_again() {
         body["message"].as_str().unwrap().contains("dropping"),
         "{body}"
     );
+    assert_eq!(body["mayExist"], true, "{body}");
     assert_eq!(other.sandboxes(), 0, "the create ran on a second host");
+
+    let mut alone = TestFleet::new(&[other.new_host(None)]).await;
+    other.stop();
+    let (status, _, body) = alone
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable")),
+        "{body}"
+    );
+    assert!(
+        body.get("mayExist").is_none(),
+        "a create that never left the fleet: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_whose_answer_stalls_after_its_headers_ends_and_may_exist() {
+    let stalling = RawHost::new("stalling", Misbehave::HeadersOnly, "/v1/sandboxes").await;
+    let fleet = TestFleet::new(&[stalling.new_host("stalling")]).await;
+    let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
+    let creating = tokio::spawn(async move {
+        let request = Request::post("/v1/sandboxes")
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .body(Full::new(Bytes::from(STOPPED)))
+            .unwrap();
+        reply(&mut sender, request).await
+    });
+    until("the create never reached the host", || {
+        stalling.posts.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stalling
+        .healthy
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    fleet.poll().await;
+    fleet.poll().await;
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(5), creating)
+        .await
+        .expect("the create kept reading a body that never finished")
+        .unwrap();
+    assert_eq!(
+        (status, body["mayExist"].clone()),
+        (503, json!(true)),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_refuses_the_fleets_certificate_was_never_reached() {
+    let authority = crate::tls::testing::Authority::new("kumoba host CA");
+    let host = TlsHost::new(&authority, true).await;
+    let stranger = crate::tls::testing::Authority::new("someone else").client();
+    let credentials = Credentials {
+        token: "t".into(),
+        ca_pem: Some(authority.pem()),
+        cert_pem: Some(stranger.pem.clone()),
+        key_pem: Some(stranger.key_pem.clone()),
+        ..Credentials::default()
+    };
+    let upstream = super::upstream::Upstream::new("tls", &host.url, None, &credentials).unwrap();
+    let request = Request::post("/v1/sandboxes")
+        .body(Full::new(Bytes::from(STOPPED)))
+        .unwrap();
+    let failure = upstream.send_tracked(request).await.err().unwrap();
+    assert!(
+        !failure.reached,
+        "a request the host's TLS refused counted as delivered: {}",
+        failure.error
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merged_cursors_forget_a_host_removed_from_the_fleet() {
+    let first = TestHost::new(1, &[]).await;
+    let second = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let now = crate::service::now_ms();
+    for host in [&first, &second] {
+        for index in 0..3 {
+            host.service
+                .access_log
+                .append(&crate::access_log::AccessEntry::dropped_marker(
+                    format!("sandbox-{index}"),
+                    BTreeMap::new(),
+                    now,
+                    1,
+                ))
+                .unwrap();
+        }
+    }
+    let (_, _, page) = fleet
+        .call("GET", "/v1/access-log?limit=1", Value::Null)
+        .await;
+    let cursor = page["nextCursor"].as_str().unwrap().to_string();
+    let (_, _, events) = fleet.call("GET", "/v1/events", Value::Null).await;
+    let events_cursor = events["nextCursor"].as_str().map(str::to_string);
+    let store = Store::open(
+        fleet._dir.path().join("hosts.json"),
+        &fleet._dir.path().join("key"),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    store.remove(&second.id).unwrap();
+    fleet.poll().await;
+    let (_, _, page) = fleet
+        .call(
+            "GET",
+            &format!("/v1/access-log?limit=1&cursor={cursor}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(page["removedHosts"], json!([second.id]));
+    let mut cursor = page["nextCursor"].as_str().map(str::to_string);
+    for _ in 0..5 {
+        let Some(at) = cursor else { break };
+        assert!(!super::merge::positions(&at).contains_key(&second.id));
+        let (_, _, page) = fleet
+            .call(
+                "GET",
+                &format!("/v1/access-log?limit=1&cursor={at}"),
+                Value::Null,
+            )
+            .await;
+        assert!(page.get("removedHosts").is_none());
+        cursor = page["nextCursor"].as_str().map(str::to_string);
+    }
+    assert!(
+        cursor.is_none(),
+        "paging never ended after a host was removed"
+    );
+    if let Some(at) = events_cursor {
+        let (_, _, events) = fleet
+            .call("GET", &format!("/v1/events?cursor={at}"), Value::Null)
+            .await;
+        assert_eq!(events["removedHosts"], json!([second.id]));
+        let next = events["nextCursor"].as_str().unwrap();
+        assert!(!super::merge::positions(next).contains_key(&second.id));
+    }
 }
 
 #[test]

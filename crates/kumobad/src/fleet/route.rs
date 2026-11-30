@@ -139,16 +139,18 @@ async fn forward(
     let response = host.guard(after, upstream.send(request)).await?;
     match operation {
         Operation::Get | Operation::Update | Operation::Start | Operation::Stop => {
-            rewrite_json(response, |value| tag(host_id, value, "id")).await
+            rewrite_json(&host, after, response, |value| tag(host_id, value, "id")).await
         }
         Operation::Expose | Operation::Desktop => {
-            rewrite_json(response, |value| fleet.relink(host_id, value)).await
+            rewrite_json(&host, after, response, |value| fleet.relink(host_id, value)).await
         }
         _ => Ok(upstream::respond(response)),
     }
 }
 
 pub async fn rewrite_json(
+    host: &super::health::Host,
+    unhealthy_after: u32,
     response: Response<Incoming>,
     change: impl FnOnce(&mut Value),
 ) -> ApiResult<Response<Body>> {
@@ -156,12 +158,7 @@ pub async fn rewrite_json(
         return Ok(upstream::respond(response));
     }
     let status = response.status().as_u16();
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|error| ApiError::Status(502, format!("the host's reply broke off: {error}")))?
-        .to_bytes();
+    let bytes = host.collect(unhealthy_after, response.into_body()).await?;
     let mut value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| ApiError::Status(502, "the host sent an unreadable reply".into()))?;
     change(&mut value);

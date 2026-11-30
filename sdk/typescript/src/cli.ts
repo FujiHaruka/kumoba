@@ -212,6 +212,19 @@ function truncatedNote(value: unknown): string | undefined {
     : "more matched than were listed; raise --limit to see them";
 }
 
+export function owedNote(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { unavailableHosts, nextCursor } = value as {
+    unavailableHosts?: unknown;
+    nextCursor?: unknown;
+  };
+  if (!Array.isArray(unavailableHosts) || unavailableHosts.length === 0) return undefined;
+  const hosts = unavailableHosts.filter((host) => typeof host === "string").join(", ");
+  return typeof nextCursor === "string"
+    ? `${hosts} did not answer; pass --cursor ${nextCursor} later to read what they still owe`
+    : `${hosts} did not answer, so this is incomplete`;
+}
+
 function ids(value: unknown): string[] {
   if (!value || typeof value !== "object") return [];
   const record = value as Record<string, unknown>;
@@ -370,6 +383,8 @@ async function invoke(io: Io, http: Http, spec: CommandSpec, tokens: string[]): 
   if (spec.output === "bytes") return saveBytes(io, response, parsed.output);
   const bytes = await readBody(response, Number.MAX_SAFE_INTEGER);
   const value: unknown = bytes.length > 0 ? JSON.parse(bytes.toString("utf8")) : null;
+  const owed = owedNote(value);
+  if (owed) io.stderr(`kumoba: ${owed}\n`);
   if (parsed.quiet) {
     for (const id of ids(value)) io.stdout(`${id}\n`);
     const note = truncatedNote(value);

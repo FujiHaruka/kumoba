@@ -363,13 +363,26 @@ impl Upstream {
             .connect()
             .await
             .map_err(|why| unreached(unavailable(&self.host_id, &why)))?;
-        sender.send_request(request).await.map_err(|error| Failure {
-            reached: true,
-            error: unavailable(
-                &self.host_id,
-                &format!("the request was sent but no answer came: {error}"),
-            ),
-        })
+        sender
+            .try_send_request(request)
+            .await
+            .map_err(|mut failed| {
+                let unsent = failed.take_message().is_some();
+                let error = failed.into_error();
+                if unsent {
+                    return unreached(unavailable(
+                        &self.host_id,
+                        &format!("the request did not reach the host: {error}"),
+                    ));
+                }
+                Failure {
+                    reached: true,
+                    error: unavailable(
+                        &self.host_id,
+                        &format!("the request was sent but no answer came: {error}"),
+                    ),
+                }
+            })
     }
 
     pub async fn json(
