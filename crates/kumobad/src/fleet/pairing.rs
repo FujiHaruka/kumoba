@@ -58,6 +58,9 @@ pub struct Paired {
 fn refusal(status: u16, reply: &Value) -> String {
     let message = reply["message"].as_str().unwrap_or("");
     match (status, reply["error"].as_str()) {
+        (403, _) if message.contains("pair-code") => {
+            format!("the host refused the pairing code: {message}")
+        }
         (403, _) => format!(
             "the host refused the pairing code: {message}. A code works once and for about an hour; run `kumobad host pair-code` on the host for a new one"
         ),
