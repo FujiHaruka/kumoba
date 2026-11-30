@@ -11,7 +11,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
-- `SIGHUP` no longer stops kumobad. It used to end it at once without stopping its sandboxes cleanly. Closing the terminal of a kumobad started in the foreground no longer stops it either, so stop it with Ctrl-C or `SIGTERM` first.
+- `SIGHUP` no longer stops kumobad. It used to end it at once without stopping its sandboxes cleanly.
+- Sandbox VM processes and the macOS live view engine run in a process group of their own, so a signal sent to kumobad's terminal reaches only kumobad. Ctrl-C now stops every sandbox cleanly, as `SIGTERM` does, where it used to kill each VM process at once. Closing the terminal of a kumobad started in the foreground leaves kumobad and its sandboxes running, so stop it with Ctrl-C or `SIGTERM` first.
 - A token file shorter than 32 bytes is reported with its path.
 
 ### Fixed

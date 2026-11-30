@@ -802,6 +802,7 @@ impl Service {
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
+                .process_group(0)
                 .spawn()
                 .map_err(|error| unavailable(error.to_string()))?;
             let owner = child.stdin.take();
