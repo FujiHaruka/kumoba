@@ -57,12 +57,7 @@ impl crate::listen::Handler for Fleet {
         if path == "/metrics" && request.method() == hyper::Method::GET {
             return super::merge::metrics(&self).await;
         }
-        let response = route(&self, request).await.unwrap_or_else(error_response);
-        if response.status() == 429 {
-            self.refused
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        response
+        route(&self, request).await.unwrap_or_else(error_response)
     }
 }
 

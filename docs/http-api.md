@@ -325,6 +325,7 @@ With TLS, add `scheme: https` and a `tls_config` with `ca_file`, and with client
 | `kumobad_sandboxes_stopped_total{reason}` | counter | `stopped` events by `reason`: `api`, `auto_stop`, `guest_exit`, `crash` or `shutdown`. Crashes are `reason="crash"` |
 | `kumobad_capacity_refusals_total` | counter | Requests answered 429 `capacity` |
 | `kumobad_boot_failures_total` | counter | Starts that failed while booting the guest, such as a boot timeout. A start refused before it booted (429, a pending disk operation) is not counted |
+| `kumobad_boot_cancellations_total` | counter | Boots abandoned because the request that began them ended first, such as a client that hung up |
 | `kumobad_boot_seconds` | histogram | From the start of a boot to a running guest, for starts that succeeded |
 | `kumobad_disk_copy_seconds` | histogram | Preparing a new sandbox's disk from its image, for every create. A create with `start` takes this plus a boot |
 
@@ -347,8 +348,8 @@ Counters start at 0 when kumobad starts. No metric carries a sandbox id or a san
 - **`GET /metrics`** reads every active or draining host's `/metrics` (5 s per host) and serves those series with a `host` label, the host's id, beside the fleet's own:
   - `kumobad_fleet_host_state{host, state}`: 1 for the host's current state (`active`, `draining`, `unhealthy` or `refused`) and 0 for the others.
   - `kumobad_fleet_host_running`, `kumobad_fleet_host_max_running` and `kumobad_fleet_host_draining`: each active or draining host's capacity and drain as of its last health check, so they are there for hosts that serve no `/metrics` too.
-  - `kumobad_fleet_host_metrics_up{host}`: 1 when the fleet read that host's `/metrics` for this scrape. A host on 0.10.0 has none, and an unhealthy or refused one is not asked.
-  - `kumobad_fleet_capacity_refusals_total`: requests the fleet itself answered 429 `capacity`. A host's own `kumobad_capacity_refusals_total` also counts the 429s it gave the fleet before the fleet placed the sandbox on another host.
+  - `kumobad_fleet_host_metrics_up{host}`: 1 when the fleet read that host's `/metrics` for this scrape. A host on 0.10.0 has none, and an unhealthy or refused one is not asked. The fleet checks each host's answer before using it and leaves out the whole answer, with 0 here, when it is not `text/plain`, is larger than 4 MiB, does not parse as the Prometheus text format, or names a `kumobad_fleet_` family. A `host` label a host sends itself becomes `exported_host`. When hosts disagree on a family's type, the first host's type wins and the others' samples of that family are left out.
+  - `kumobad_fleet_capacity_refusals_total`: creates and runs the fleet answered 429 `capacity` because no host could take them. A 429 a host gives on a call the fleet forwards, such as a start, counts only in that host's `kumobad_capacity_refusals_total`, which also counts the 429s it gave the fleet before the fleet placed the sandbox on another host.
   - `kumobad_fleet_info{version}`: always 1.
 - **`GET /v1/info`, `POST /v1/drain` and `DELETE /v1/drain`** answer 400 `invalid_request`. Read the hosts with `GET /v1/fleet/hosts` instead, and drain one with `kumobad fleet drain`.
 - **`GET /v1/fleet/hosts`** (fleet only) → `{"hosts": [...]}`, one entry per host:

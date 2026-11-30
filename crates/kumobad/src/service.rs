@@ -875,6 +875,26 @@ impl Service {
         self.observe(entry, &mut sandbox).map(Some)
     }
 
+    pub async fn tally(&self) -> crate::metrics::Tally {
+        let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
+        let mut tally = crate::metrics::Tally::default();
+        for entry in entries {
+            let state = match self.try_observe(&entry) {
+                Ok(Some(state)) => state,
+                Ok(None) => entry.last_state(),
+                Err(_) => continue,
+            };
+            match state {
+                State::Running => tally.running += 1,
+                State::Stopped => tally.stopped += 1,
+                State::Deleted => continue,
+            }
+            tally.operations += entry.operations.load(Ordering::SeqCst);
+            tally.previews += entry.previews.load(Ordering::SeqCst);
+        }
+        tally
+    }
+
     pub fn summary(&self, entry: &Arc<Entry>) -> ApiResult<Summary> {
         let state = match self.try_observe(entry)? {
             Some(state) => state,
@@ -1053,25 +1073,18 @@ impl Service {
             let mut sandbox = entry.sandbox.lock().await;
             if self.observe(&entry, &mut sandbox)? != State::Running {
                 self.admit_lifecycle()?;
-                let booting = std::time::Instant::now();
+                if reservation.is_none() && self.drain().is_strict() {
+                    return Err(ApiError::draining(
+                        "kumobad is draining strictly and starts no stopped sandboxes",
+                    ));
+                }
+                let boot = self.metrics.boot();
                 let booted = match reservation {
                     Some(reservation) => sandbox.start_reserved(reservation).await,
-                    None if self.drain().is_strict() => {
-                        return Err(ApiError::draining(
-                            "kumobad is draining strictly and starts no stopped sandboxes",
-                        ));
-                    }
                     None => sandbox.start().await,
                 };
-                match booted {
-                    Ok(()) => self.metrics.booted(booting.elapsed()),
-                    Err(error) => {
-                        if boot_was_tried(&error) {
-                            self.metrics.boot_failed();
-                        }
-                        return Err(error.into());
-                    }
-                }
+                boot.ended(&booted);
+                booted?;
             }
             if !entry.meta.lock().expect("meta lock").running() {
                 self.record_start(&entry);
@@ -1419,17 +1432,6 @@ fn unique_suffix() -> String {
     format!("{:x}{:x}", now_ms(), COUNTER.fetch_add(1, Ordering::SeqCst))
 }
 
-fn boot_was_tried(error: &kumoba::Error) -> bool {
-    !matches!(
-        error,
-        kumoba::Error::Capacity
-            | kumoba::Error::Busy
-            | kumoba::Error::InUse
-            | kumoba::Error::Deleted
-            | kumoba::Error::InvalidInput(_)
-    )
-}
-
 pub(crate) fn log(event: &str, id: &str, error: Option<ApiError>) {
     let line = serde_json::json!({
         "type": "kumobad",
@@ -1681,6 +1683,14 @@ mod tests {
         assert!(during.contains("\nkumobad_running 1\n"), "{during}");
         assert!(during.contains("\nkumobad_boot_failures_total 0\n"));
         booting.abort();
+        assert!(booting.await.unwrap_err().is_cancelled());
+        let after = scraped(crate::metrics::host(&service).await);
+        assert!(
+            after.contains("\nkumobad_boot_cancellations_total 1\n"),
+            "{after}"
+        );
+        assert!(after.contains("\nkumobad_boot_failures_total 0\n"));
+        assert!(after.contains("\nkumobad_boot_seconds_count 0\n"));
     }
 
     #[tokio::test]
@@ -1694,6 +1704,7 @@ mod tests {
             "{after}"
         );
         assert!(after.contains("\nkumobad_boot_seconds_count 0\n"));
+        assert!(after.contains("\nkumobad_boot_cancellations_total 0\n"));
         assert!(after.contains("\nkumobad_sandboxes_started_total 0\n"));
         assert!(after.contains("\nkumobad_disk_copy_seconds_count 1\n"));
     }

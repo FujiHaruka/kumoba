@@ -117,7 +117,7 @@ scrape_configs:
       - targets: ["127.0.0.1:7798"]
 ```
 
-`kumobad_fleet_host_metrics_up` is 0 for a host the fleet could not read, and `kumobad_fleet_host_state` says why. See [Metrics](/http-api#metrics) for every series.
+`kumobad_fleet_host_metrics_up` is 0 for a host the fleet could not read or whose answer was not valid Prometheus text, and `kumobad_fleet_host_state` tells a host that is down from one that answered badly. See [Metrics](/http-api#metrics) for every series.
 
 ## What differs from one kumobad
 

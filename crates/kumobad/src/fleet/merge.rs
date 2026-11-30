@@ -475,9 +475,15 @@ pub async fn delete_secrets(
 
 const SCRAPE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const SCRAPE_LIMIT: usize = 4 << 20;
+const SCRAPE_TOTAL: usize = 32 << 20;
 
-async fn scrape(host: &Host, after: u32) -> Result<String, String> {
+async fn scrape(
+    host: &Host,
+    after: u32,
+    budget: Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<Vec<u8>, String> {
     use http_body_util::BodyExt;
+    use std::sync::atomic::Ordering;
     let upstream = host.upstream(after).map_err(|error| error.to_string())?;
     let request = Request::get("/metrics")
         .body(http_body_util::Empty::<bytes::Bytes>::new())
@@ -490,12 +496,28 @@ async fn scrape(host: &Host, after: u32) -> Result<String, String> {
         if response.status() != 200 {
             return Err(format!("/metrics answered {}", response.status()));
         }
-        let bytes = http_body_util::Limited::new(response.into_body(), SCRAPE_LIMIT)
-            .collect()
-            .await
-            .map_err(|error| error.to_string())?
-            .to_bytes();
-        String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string())
+        let plain = response
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/plain"));
+        if !plain {
+            return Err("/metrics is not text/plain".into());
+        }
+        let mut body = response.into_body();
+        let mut collected = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|error| error.to_string())?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let spent = budget.fetch_add(data.len(), Ordering::Relaxed) + data.len();
+            if collected.len() + data.len() > SCRAPE_LIMIT || spent > SCRAPE_TOTAL {
+                return Err("/metrics is too large".into());
+            }
+            collected.extend_from_slice(&data);
+        }
+        Ok(collected)
     })
     .await
     .map_err(|_| "/metrics did not answer in time".to_string())?
@@ -504,14 +526,28 @@ async fn scrape(host: &Host, after: u32) -> Result<String, String> {
 pub async fn metrics(fleet: &Fleet) -> Response<Body> {
     use crate::metrics::{Kind, Relayed, Text};
     let hosts = fleet.registry.hosts().to_vec();
-    let answers: BTreeMap<String, Result<String, String>> =
+    let budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answers: BTreeMap<String, Result<Vec<u8>, String>> =
         each(fleet, reachable(fleet), |host, reach| {
-            Box::pin(async move { scrape(&host, reach.after).await })
+            let budget = budget.clone();
+            Box::pin(async move { scrape(&host, reach.after, budget).await })
         })
         .await
         .into_iter()
         .map(|(host, answer)| (host.record.host_id.clone(), answer))
         .collect();
+    let mut relayed = Relayed::default();
+    let mut read = std::collections::BTreeSet::new();
+    for (host_id, answer) in &answers {
+        let added = answer
+            .as_ref()
+            .map_err(String::clone)
+            .and_then(|bytes| std::str::from_utf8(bytes).map_err(|error| error.to_string()))
+            .and_then(|text| relayed.add(text, host_id));
+        if added.is_ok() {
+            read.insert(host_id.as_str());
+        }
+    }
     let mut text = Text::default();
     text.family(
         "kumobad_fleet_info",
@@ -584,7 +620,7 @@ pub async fn metrics(fleet: &Fleet) -> Response<Body> {
         "1 when the fleet read the host's own /metrics for this scrape",
     );
     for host in &hosts {
-        let up = matches!(answers.get(&host.record.host_id), Some(Ok(_)));
+        let up = read.contains(host.record.host_id.as_str());
         text.sample(name, &[("host", &host.record.host_id)], u8::from(up));
     }
     let name = "kumobad_fleet_capacity_refusals_total";
@@ -598,12 +634,6 @@ pub async fn metrics(fleet: &Fleet) -> Response<Body> {
         &[],
         fleet.refused.load(std::sync::atomic::Ordering::Relaxed),
     );
-    let mut relayed = Relayed::default();
-    for (host_id, answer) in &answers {
-        if let Ok(answer) = answer {
-            relayed.add(answer, host_id);
-        }
-    }
     relayed.write(&mut text);
     crate::metrics::response(text)
 }

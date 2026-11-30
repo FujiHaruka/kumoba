@@ -117,7 +117,7 @@ scrape_configs:
       - targets: ["127.0.0.1:7798"]
 ```
 
-フリートが読めなかったホストは`kumobad_fleet_host_metrics_up`が0になり、その理由は`kumobad_fleet_host_state`でわかります。各系列は[メトリクス](/http-api#metrics)(英語)を参照してください。
+フリートが読めなかったホストや、正しいPrometheusのテキスト形式で応えなかったホストは`kumobad_fleet_host_metrics_up`が0になります。ホストが落ちているのか、応答がおかしいだけなのかは`kumobad_fleet_host_state`でわかります。各系列は[メトリクス](/http-api#metrics)(英語)を参照してください。
 
 ## 1つのkumobadとの違い
 
