@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-30
+
 Upgrade notes: kumobad now refuses to start when `KUMOBAD_MAX_RUNNING` is neither a whole number from 1 to 1024 nor `auto` (it used to fall back to 4); `SIGHUP` reloads TLS files and tokens instead of stopping kumobad, sandbox VMs run in their own process group, so Ctrl-C stops them cleanly and closing the terminal of a foreground kumobad leaves it and its sandboxes running; add `KillMode=mixed` and `TimeoutStopSec=90` to a systemd unit so `systemctl stop` records `shutdown` rather than `crash` (see the service guide); while shutting down, kumobad answers create and start with 503 `unavailable`; and in the Rust crate `RuntimeConfig` has a new public field, `exit_sink`, so struct literals need `..Default::default()` or the field.
 
 ### Added
@@ -297,7 +299,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/Parassharmaa/kumoba/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Parassharmaa/kumoba/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Parassharmaa/kumoba/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Parassharmaa/kumoba/compare/v0.7.0...v0.7.1

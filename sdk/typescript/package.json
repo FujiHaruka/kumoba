@@ -1,6 +1,6 @@
 {
   "name": "kumoba",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "TypeScript SDK, CLI and browser live view client for kumoba: fast sandboxes for AI agents",
   "license": "Apache-2.0",
   "homepage": "https://github.com/Parassharmaa/kumoba/tree/main/sdk/typescript",
