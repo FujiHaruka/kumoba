@@ -10,6 +10,11 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 - `GET /v1/info` reports `diskMode` (`reflink`, `layer` or `copy`) and each Linux image's `baseReady`, so a client can tell why a create is slow; `kumoba.info()` in the TypeScript SDK returns both.
 - `KUMOBAD_DISK_MODE=copy` makes a full copy for every sandbox, as before, in case layers misbehave on a host.
 - Rust crate: `RuntimeConfig::disk_mode` picks the disk mode (`None` chooses by the filesystem), and `Runtime::disk_mode`, `Runtime::base_ready` and `Runtime::prepare_base` report it and make an image's shared copy ahead of time. `RuntimeConfig` struct literals need the new field.
+- Every log line kumobad and `kumobad fleet` write to stderr has a `level`: `error` when kumobad failed to do something, `warn` when it carries on but something needs a look (such as `token_file_readable`, `max_running_short_of_memory` and `tls_refused`), and `info` for routine lines such as `ready`, `drain` and `auto_stop`. A line with an `error` is never `info`. A supervisor can now tell a failure from routine output. See "Log lines" in the configuration guide.
+
+### Changed
+
+- When `kumobad fleet` cannot start, it logs the reason as a `fatal` JSON line, as kumobad does, instead of plain text. The `drain` line now goes through the same writer as every other line, so a closed stderr no longer makes a drain panic.
 
 ## [0.10.0] - 2026-11-30
 

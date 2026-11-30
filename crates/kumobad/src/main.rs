@@ -29,6 +29,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use stderr::Level;
 
 struct Options {
     home: PathBuf,
@@ -439,36 +440,43 @@ async fn main() {
         }
     }
     if let Err(error) = run().await {
-        stderr::line(serde_json::json!({"type": "kumobad", "event": "fatal", "error": error}));
+        fatal(&error);
         std::process::exit(1);
     }
 }
 
+fn fatal(error: &str) {
+    stderr::event(Level::Error, "fatal", serde_json::json!({"error": error}));
+}
+
 fn log_reload(event: &str, result: Result<serde_json::Value, String>) {
-    let mut line = serde_json::json!({"type": "kumobad", "event": event});
-    match result {
+    let (level, line) = match result {
         Ok(fields) => {
-            line["ok"] = true.into();
-            if let (Some(line), Some(fields)) = (line.as_object_mut(), fields.as_object()) {
-                line.extend(fields.clone());
-            }
+            let mut line = match fields {
+                serde_json::Value::Object(fields) => fields,
+                _ => serde_json::Map::new(),
+            };
+            line.insert("ok".into(), true.into());
+            (Level::Info, serde_json::Value::Object(line))
         }
-        Err(error) => {
-            line["ok"] = false.into();
-            line["error"] = error.into();
-        }
-    }
-    stderr::line(line);
+        Err(error) => (
+            Level::Error,
+            serde_json::json!({"ok": false, "error": error}),
+        ),
+    };
+    stderr::event(level, event, line);
 }
 
 fn warn_readable_tokens(tokens: &tokens::Tokens) {
     for (path, mode) in tokens.readable_by_others() {
-        stderr::line(serde_json::json!({
-            "type": "kumobad",
-            "event": "token_file_readable",
-            "path": path,
-            "mode": format!("{mode:04o}"),
-        }));
+        stderr::event(
+            Level::Warn,
+            "token_file_readable",
+            serde_json::json!({
+                "path": path,
+                "mode": format!("{mode:04o}"),
+            }),
+        );
     }
 }
 
@@ -560,8 +568,6 @@ async fn run() -> Result<(), String> {
     let listening = prepared.bind().await?;
     service.set_public_url(listening.preview_url.clone());
     let mut ready = serde_json::json!({
-        "type": "kumobad",
-        "event": "ready",
         "version": env!("CARGO_PKG_VERSION"),
         "socket": listening.socket,
         "listen": listening.listen,
@@ -579,14 +585,16 @@ async fn run() -> Result<(), String> {
     if listening.pairing {
         ready["pairing"] = true.into();
     }
-    stderr::line(ready);
+    stderr::event(Level::Info, "ready", ready);
     if max_running::short_of_one_sandbox(&options.max_running.source) {
-        stderr::line(serde_json::json!({
-            "type": "kumobad",
-            "event": "max_running_short_of_memory",
-            "maxRunning": options.max_running.value,
-            "maxRunningSource": options.max_running.source,
-        }));
+        stderr::event(
+            Level::Warn,
+            "max_running_short_of_memory",
+            serde_json::json!({
+                "maxRunning": options.max_running.value,
+                "maxRunningSource": options.max_running.source,
+            }),
+        );
     }
     let socket = listening.socket.clone();
 
@@ -622,7 +630,31 @@ async fn run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{discover_images, disk_mode, drain_on_start};
+    use super::{discover_images, disk_mode, drain_on_start, fatal, log_reload};
+
+    #[test]
+    fn a_reload_is_routine_unless_it_failed_and_a_fatal_line_is_an_error() {
+        log_reload(
+            "levels_reloaded",
+            Ok(serde_json::json!({"next": "levels-ok"})),
+        );
+        log_reload("levels_reloaded", Err("levels-bad".to_string()));
+        log_reload("levels_reloaded_bare", Ok(serde_json::Value::Null));
+        assert_eq!(
+            crate::stderr::recorded::matching(|line| line["event"] == "levels_reloaded_bare"),
+            [
+                serde_json::json!({"type": "kumobad", "level": "info", "event": "levels_reloaded_bare", "ok": true})
+            ]
+        );
+        fatal("levels-fatal");
+        let lines = crate::stderr::recorded::matching(|line| {
+            line["event"] == "levels_reloaded" || line["error"] == "levels-fatal"
+        });
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.contains(&serde_json::json!({"type": "kumobad", "level": "info", "event": "levels_reloaded", "ok": true, "next": "levels-ok"})));
+        assert!(lines.contains(&serde_json::json!({"type": "kumobad", "level": "error", "event": "levels_reloaded", "ok": false, "error": "levels-bad"})));
+        assert!(lines.contains(&serde_json::json!({"type": "kumobad", "level": "error", "event": "fatal", "error": "levels-fatal"})));
+    }
     use crate::listen::{KUMOBAD, Network, network};
     use crate::tls::testing::*;
     use bytes::Bytes;

@@ -429,8 +429,10 @@ impl Registry {
 
     pub async fn poll_all(&self) {
         if let Err(error) = self.refresh() {
-            crate::stderr::line(
-                json!({"type": "kumobad", "event": "fleet_hosts_unreadable", "error": error}),
+            crate::stderr::event(
+                crate::stderr::Level::Error,
+                "fleet_hosts_unreadable",
+                json!({"error": error}),
             );
         }
         let mut polls = tokio::task::JoinSet::new();

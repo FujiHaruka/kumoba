@@ -122,12 +122,14 @@ impl Store {
         if let Ok(meta) = std::fs::metadata(key_path) {
             let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
             if mode & 0o077 != 0 {
-                crate::stderr::line(serde_json::json!({
-                    "type": "kumobad",
-                    "event": "fleet_key_readable",
-                    "path": key_path,
-                    "mode": format!("{mode:04o}"),
-                }));
+                crate::stderr::event(
+                    crate::stderr::Level::Warn,
+                    "fleet_key_readable",
+                    serde_json::json!({
+                        "path": key_path,
+                        "mode": format!("{mode:04o}"),
+                    }),
+                );
             }
         }
         let key = LessSafeKey::new(

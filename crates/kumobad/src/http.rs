@@ -4,6 +4,7 @@ use crate::{
         CreateRequest, DeleteSecretsRequest, ExecRequest, RunRequest, SecretsRequest, UpdateRequest,
     },
     service::{ApiError, ApiResult, Service},
+    stderr::Level,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::{Bytes, BytesMut};
@@ -199,12 +200,14 @@ async fn pair(
     .unwrap_or_else(|error| Err(Refusal::Internal(error.to_string())));
     match outcome {
         Ok(paired) => {
-            crate::stderr::line(json!({
-                "type": "kumobad",
-                "event": "paired",
-                "name": paired.name,
-                "notAfterMs": paired.not_after_ms,
-            }));
+            crate::stderr::event(
+                Level::Info,
+                "paired",
+                json!({
+                    "name": paired.name,
+                    "notAfterMs": paired.not_after_ms,
+                }),
+            );
             json_response(
                 200,
                 serde_json::to_value(paired).expect("a pairing reply serializes"),
@@ -223,11 +226,11 @@ async fn pair(
             response
         }
         Err(Refusal::Token) => {
-            crate::stderr::line(json!({
-                "type": "kumobad",
-                "event": "pair_refused",
-                "reason": "unknown, used or expired pairing token",
-            }));
+            crate::stderr::event(
+                Level::Warn,
+                "pair_refused",
+                json!({"reason": "unknown, used or expired pairing token"}),
+            );
             pair_refused(
                 403,
                 "forbidden",
@@ -236,11 +239,11 @@ async fn pair(
         }
         Err(Refusal::Invalid(message)) => pair_refused(400, "invalid_request", message),
         Err(Refusal::Stale) => {
-            crate::stderr::line(json!({
-                "type": "kumobad",
-                "event": "pair_refused",
-                "reason": "the client CA on disk is not the one kumobad has loaded",
-            }));
+            crate::stderr::event(
+                Level::Warn,
+                "pair_refused",
+                json!({"reason": "the client CA on disk is not the one kumobad has loaded"}),
+            );
             pair_refused(
                 503,
                 "unavailable",
@@ -248,11 +251,7 @@ async fn pair(
             )
         }
         Err(Refusal::Internal(message)) => {
-            crate::stderr::line(json!({
-                "type": "kumobad",
-                "event": "pair_failed",
-                "error": message,
-            }));
+            crate::stderr::event(Level::Error, "pair_failed", json!({"error": message}));
             pair_refused(500, "internal", "pairing failed on the host")
         }
     }
