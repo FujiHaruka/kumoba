@@ -281,6 +281,7 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                 port: body.port,
                 exp_ms,
                 host_view: false,
+                access: crate::preview::Access::Control,
             });
             let path = format!("/v1/preview/{token}/");
             Ok(json_response(
@@ -451,6 +452,41 @@ const DESKTOP_STREAM_PORT: u16 = 6090;
 const STREAM_VIEW: (u16, &str) = (DESKTOP_STREAM_PORT, "stream");
 const VNC_VIEW: (u16, &str) = (DESKTOP_VNC_PORT, "vnc");
 
+const VIEW_TOKEN_ENV: &str = "KUMOBA_DESKTOP_VIEW_TOKEN";
+const WATCH_TOKEN_ENV: &str = "KUMOBA_DESKTOP_WATCH_TOKEN";
+
+fn offers_watch(view: (u16, &str), processes: &Value) -> bool {
+    view == STREAM_VIEW && processes.get("watch").and_then(Value::as_bool) == Some(true)
+}
+
+fn with_view_token(query: Option<&str>, token: &str) -> String {
+    query
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("token="))
+        .chain(std::iter::once(format!("token={token}").as_str()))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+async fn guards_its_stream(mut engine: tokio::net::UnixStream, port: u16) -> bool {
+    use tokio::io::AsyncWriteExt;
+    let probe =
+        format!("GET /stream HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nconnection: close\r\n\r\n");
+    let answer = tokio::time::timeout(Duration::from_secs(5), async {
+        engine.write_all(probe.as_bytes()).await?;
+        read_head(&mut engine).await
+    })
+    .await;
+    let Ok(Ok((head, _))) = answer else {
+        return false;
+    };
+    String::from_utf8_lossy(&head)
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|status| status == "403")
+}
+
 fn desktop_view(requested: crate::model::DesktopViewer, processes: &Value) -> (u16, &'static str) {
     let running = processes.get("view").and_then(Value::as_bool) == Some(true);
     if requested == crate::model::DesktopViewer::Stream && running {
@@ -473,23 +509,35 @@ async fn listening(agent: &kumoba::Agent, port: u16, limit: Duration) -> bool {
     }
 }
 
-fn desktop_link(
-    service: &Service,
-    id: String,
-    view: (u16, &str),
+struct DesktopLink<'a> {
+    view: (u16, &'a str),
     host_view: bool,
+    watch: bool,
     ttl_seconds: u32,
-    processes: &Value,
-) -> Response<Body> {
+    processes: &'a Value,
+}
+
+fn desktop_link(service: &Service, id: &str, link: DesktopLink<'_>) -> Response<Body> {
+    let DesktopLink {
+        view,
+        host_view,
+        watch,
+        ttl_seconds,
+        processes,
+    } = link;
     let (port, name) = view;
     let exp_ms = crate::service::now_ms() + u64::from(ttl_seconds.clamp(1, 3600)) * 1000;
-    let token = service.preview_key.sign(&crate::preview::PreviewClaims {
-        sandbox_id: id,
-        port,
-        exp_ms,
-        host_view,
-    });
-    let base = format!("/v1/preview/{token}/");
+    let path = |access| {
+        let token = service.preview_key.sign(&crate::preview::PreviewClaims {
+            sandbox_id: id.to_string(),
+            port,
+            exp_ms,
+            host_view,
+            access,
+        });
+        format!("/v1/preview/{token}/")
+    };
+    let base = path(crate::preview::Access::Control);
     let viewer = if view == VNC_VIEW {
         format!(
             "{base}vnc.html?autoconnect=1&resize=remote&path={}",
@@ -499,16 +547,19 @@ fn desktop_link(
     } else {
         base
     };
-    json_response(
-        200,
-        json!({
-            "url": service.public_link(&viewer),
-            "path": viewer,
-            "expiresAtMs": exp_ms,
-            "processes": processes,
-            "viewer": name,
-        }),
-    )
+    let mut body = json!({
+        "url": service.public_link(&viewer),
+        "path": viewer,
+        "expiresAtMs": exp_ms,
+        "processes": processes,
+        "viewer": name,
+    });
+    if watch && view == STREAM_VIEW {
+        let watch = path(crate::preview::Access::Watch);
+        body["watchUrl"] = json!(service.public_link(&watch));
+        body["watchPath"] = json!(watch);
+    }
+    json_response(200, body)
 }
 
 async fn desktop(
@@ -516,19 +567,29 @@ async fn desktop(
     id: String,
     body: crate::model::DesktopRequest,
 ) -> ApiResult<Response<Body>> {
-    if let Some((entry, _)) = service.live_view(&id, true).await? {
+    if let Some((entry, live)) = service.live_view(&id, true).await? {
         let _operation = entry.begin();
+        let watch = match tokio::net::UnixStream::connect(&live).await {
+            Ok(engine) => guards_its_stream(engine, DESKTOP_STREAM_PORT).await,
+            Err(_) => false,
+        };
         return Ok(desktop_link(
             service,
-            id,
-            STREAM_VIEW,
-            true,
-            body.ttl_seconds,
-            &json!({"view": true}),
+            &id,
+            DesktopLink {
+                view: STREAM_VIEW,
+                host_view: true,
+                watch,
+                ttl_seconds: body.ttl_seconds,
+                processes: &json!({"view": true}),
+            },
         ));
     }
+    let tokens = service.preview_key.view_tokens(&id);
     let mut command = Command::new(DESKTOP_HELPER)
         .arg("start")
+        .env(VIEW_TOKEN_ENV, tokens.control)
+        .env(WATCH_TOKEN_ENV, tokens.watch)
         .timeout(Duration::from_secs(90))
         .output_limit(64 * 1024);
     if let Some(user) = body.user {
@@ -570,11 +631,14 @@ async fn desktop(
     }
     Ok(desktop_link(
         service,
-        id,
-        view,
-        false,
-        body.ttl_seconds,
-        &processes,
+        &id,
+        DesktopLink {
+            view,
+            host_view: false,
+            watch: offers_watch(view, &processes),
+            ttl_seconds: body.ttl_seconds,
+            processes: &processes,
+        },
     ))
 }
 
@@ -1181,6 +1245,14 @@ async fn preview(
         .preview_key
         .verify(token, crate::service::now_ms())
         .ok_or_else(|| ApiError::Status(403, "preview token is invalid or expired".into()))?;
+    let engine = claims.host_view || claims.port == DESKTOP_STREAM_PORT;
+    let watch = claims.access == crate::preview::Access::Watch;
+    if watch && !engine {
+        return Err(ApiError::Status(
+            403,
+            "a watch link opens only a live view".into(),
+        ));
+    }
     let (entry, agent, _) = service.running_agent(&claims.sandbox_id, None).await?;
     let operation = entry.begin();
     let connect = || async {
@@ -1198,11 +1270,26 @@ async fn preview(
             Ok(agent.connect(claims.port).await?)
         }
     };
+    if watch && !guards_its_stream(connect().await?, claims.port).await {
+        return Err(ApiError::Status(
+            409,
+            "the live view was started without watch links; ask for the desktop link again".into(),
+        ));
+    }
     let target = match request.uri().query() {
         Some(query) => format!("/{rest}?{query}"),
         None => format!("/{rest}"),
     };
-    let tunnel = forward_request(&mut request, connect, &target, claims.port).await?;
+    let forwarded = if engine {
+        let tokens = service.preview_key.view_tokens(&claims.sandbox_id);
+        format!(
+            "/{rest}?{}",
+            with_view_token(request.uri().query(), tokens.for_access(claims.access))
+        )
+    } else {
+        target.clone()
+    };
+    let tunnel = forward_request(&mut request, connect, &forwarded, claims.port).await?;
     relay_response(tunnel, &mut request, token, &target, browse, operation).await
 }
 
@@ -1997,6 +2084,190 @@ mod tests {
         assert_eq!(desktop_view(Stream, &json!({"novnc": true})), VNC_VIEW);
         assert_eq!(desktop_view(Stream, &json!({"view": false})), VNC_VIEW);
         assert_eq!(desktop_view(Stream, &Value::Null), VNC_VIEW);
+    }
+
+    #[test]
+    fn only_a_stream_view_whose_engine_took_the_watch_token_offers_a_watch_link() {
+        use super::{STREAM_VIEW, VNC_VIEW, offers_watch};
+        use serde_json::{Value, json};
+        let watching = json!({"view": true, "novnc": true, "watch": true});
+        assert!(offers_watch(STREAM_VIEW, &watching));
+        assert!(!offers_watch(VNC_VIEW, &watching));
+        assert!(!offers_watch(
+            STREAM_VIEW,
+            &json!({"view": true, "novnc": true})
+        ));
+        assert!(!offers_watch(
+            STREAM_VIEW,
+            &json!({"view": true, "watch": false})
+        ));
+        assert!(!offers_watch(
+            STREAM_VIEW,
+            &json!({"view": true, "watch": "yes"})
+        ));
+        assert!(!offers_watch(STREAM_VIEW, &Value::Null));
+    }
+
+    #[test]
+    fn the_view_token_replaces_whatever_token_the_browser_sent() {
+        use super::with_view_token;
+        assert_eq!(with_view_token(None, "ours"), "token=ours");
+        assert_eq!(with_view_token(Some(""), "ours"), "token=ours");
+        assert_eq!(
+            with_view_token(Some("token=guess&view=1&token=again&&x"), "ours"),
+            "view=1&x&token=ours"
+        );
+        assert_eq!(
+            with_view_token(Some("mytoken=keep"), "ours"),
+            "mytoken=keep&token=ours"
+        );
+    }
+
+    async fn link_body(link: super::DesktopLink<'_>) -> (serde_json::Value, Arc<super::Service>) {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let response = super::desktop_link(&service, "s1", link);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (serde_json::from_slice(&bytes).unwrap(), service)
+    }
+
+    fn claims_of(service: &super::Service, path: &str) -> crate::preview::PreviewClaims {
+        let token = path
+            .trim_start_matches("/v1/preview/")
+            .split('/')
+            .next()
+            .unwrap();
+        service
+            .preview_key
+            .verify(token, crate::service::now_ms())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_desktop_link_carries_a_watch_link_only_when_one_was_offered() {
+        use super::{DesktopLink, STREAM_VIEW, VNC_VIEW};
+        use crate::preview::Access;
+        use serde_json::json;
+        let processes = json!({"view": true});
+        let link = |view, host_view, watch| DesktopLink {
+            view,
+            host_view,
+            watch,
+            ttl_seconds: 60,
+            processes: &processes,
+        };
+        for host_view in [false, true] {
+            let (body, service) = link_body(link(STREAM_VIEW, host_view, true)).await;
+            let control = claims_of(&service, body["path"].as_str().unwrap());
+            let watch = claims_of(&service, body["watchPath"].as_str().unwrap());
+            assert_eq!(control.access, Access::Control);
+            assert_eq!(watch.access, Access::Watch);
+            assert_eq!(
+                (watch.port, watch.host_view, watch.exp_ms),
+                (control.port, host_view, control.exp_ms)
+            );
+            assert_ne!(body["watchPath"], body["path"]);
+            assert!(body.get("watchUrl").is_some());
+        }
+        for (view, watch) in [(STREAM_VIEW, false), (VNC_VIEW, true)] {
+            let (body, service) = link_body(link(view, false, watch)).await;
+            assert!(body.get("watchUrl").is_none() && body.get("watchPath").is_none());
+            assert_eq!(
+                claims_of(&service, body["path"].as_str().unwrap()).access,
+                Access::Control
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_watch_link_opens_nothing_but_a_live_view() {
+        use crate::preview::{Access, PreviewClaims};
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let token = service.preview_key.sign(&PreviewClaims {
+            sandbox_id: "s1".into(),
+            port: 3000,
+            exp_ms: crate::service::now_ms() + 60_000,
+            host_view: false,
+            access: Access::Watch,
+        });
+        let (server, client) = UnixStream::pair().unwrap();
+        crate::listen::serve(
+            server,
+            service,
+            Arc::new(b"token".to_vec()),
+            super::Listener::Browser,
+            crate::listen::Limits::default(),
+            None,
+        );
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        let request = Request::builder()
+            .uri(format!("/v1/preview/{token}/"))
+            .header("host", "127.0.0.1:7789")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = sender.send_request(request).await.unwrap();
+        assert_eq!(response.status(), 403);
+    }
+
+    fn engine(socket: &std::path::Path, tokens: Option<&crate::preview::ViewTokens>) {
+        let config = kumoba_view::Config {
+            listen: format!("unix:{}", socket.display()),
+            screen: Some("/dev/null".into()),
+            token: tokens.map(|tokens| tokens.control.clone()),
+            watch_token: tokens.map(|tokens| tokens.watch.clone()),
+            ..kumoba_view::Config::default()
+        };
+        std::thread::spawn(move || kumoba_view::serve(&config));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::os::unix::net::UnixStream::connect(socket).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the engine did not listen"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    async fn stream_status(socket: &std::path::Path, query: &str) -> String {
+        let mut engine = UnixStream::connect(socket).await.unwrap();
+        engine
+            .write_all(
+                format!("GET /stream?{query} HTTP/1.1\r\nhost: 127.0.0.1:6090\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (head, _) = super::read_head(&mut engine).await.unwrap();
+        String::from_utf8_lossy(&head)
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn the_engine_takes_the_daemon_tokens_and_only_a_tokened_engine_passes_the_probe() {
+        use super::{guards_its_stream, with_view_token};
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = crate::preview::PreviewKey::from_bytes(&[7; 32]).view_tokens("s1");
+        let (tokened, open) = (
+            dir.path().join("tokened.sock"),
+            dir.path().join("open.sock"),
+        );
+        engine(&tokened, Some(&tokens));
+        engine(&open, None);
+        assert!(guards_its_stream(UnixStream::connect(&tokened).await.unwrap(), 6090).await);
+        assert!(!guards_its_stream(UnixStream::connect(&open).await.unwrap(), 6090).await);
+        for token in [&tokens.watch, &tokens.control] {
+            let query = with_view_token(Some("token=guess&view=1"), token);
+            assert_eq!(stream_status(&tokened, &query).await, "400");
+        }
+        assert_eq!(stream_status(&tokened, "token=guess").await, "403");
+        assert_eq!(stream_status(&tokened, "").await, "403");
     }
 
     async fn serve_once(response: hyper::Response<super::Body>) -> Served {

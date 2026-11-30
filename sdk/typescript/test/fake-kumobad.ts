@@ -72,6 +72,8 @@ export type FakeKumobad = {
   downloadCut: { bytes: number; finish: "end" | "abort" | "hang" } | undefined;
   downloadsClosed: number;
   imagesCut: boolean;
+  watchLinks: boolean;
+  desktopRequests: unknown[];
   stall: (method: string, path: string) => boolean;
   stalled: string[];
   stalledClosed: number;
@@ -143,6 +145,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     downloadCut: undefined,
     downloadsClosed: 0,
     imagesCut: false,
+    watchLinks: false,
+    desktopRequests: [],
     stall: () => false,
     stalled: [],
     stalledClosed: 0,
@@ -339,10 +343,16 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         });
       } else if (method === "POST" && action === "desktop") {
         const asked = JSON.parse((await body(request)).toString()) as { ttlSeconds: number };
+        fake.desktopRequests.push(asked);
         send(response, 200, {
           ...link(fake, "/v1/preview/token-host/"),
           expiresAtMs: Date.now() + asked.ttlSeconds * 1000,
           viewer: "stream",
+          ...(fake.watchLinks
+            ? (({ url, path }) => ({ watchUrl: url, watchPath: path }))(
+                link(fake, "/v1/preview/token-watch/")
+              )
+            : {}),
         });
       } else if (method === "POST" && action === "exec") {
         const call = JSON.parse((await body(request)).toString()) as Omit<

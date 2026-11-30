@@ -53,9 +53,20 @@ export class Sandbox implements AsyncDisposable {
           this.id,
           options.ttlSeconds ?? 600,
           options.viewer,
-          options.signal
+          options.signal,
+          this.defaultUser
         );
-        return { ...this.link(view), viewer: view.viewer };
+        if (options.watchOnly !== true) return { ...this.link(view), viewer: view.viewer };
+        if (view.watchPath === undefined) {
+          throw new KumobaError(
+            "this sandbox's live view has no watch-only link; it needs a newer image and kumobad",
+            { code: "upgrade_required" }
+          );
+        }
+        return {
+          ...this.link({ url: view.watchUrl, path: view.watchPath, expiresAtMs: view.expiresAtMs }),
+          viewer: "stream",
+        };
       }
     );
   }
@@ -137,7 +148,11 @@ export class Sandbox implements AsyncDisposable {
     return this.link(preview);
   }
 
-  private link(preview: { url?: string | null; path: string; expiresAtMs: number }): Exposed {
+  private link(preview: {
+    url?: string | null | undefined;
+    path: string;
+    expiresAtMs: number;
+  }): Exposed {
     const base = this.context.publicUrl;
     return {
       path: preview.path,

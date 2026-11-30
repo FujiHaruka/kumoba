@@ -750,7 +750,10 @@ impl Service {
                     self.config.view.display()
                 )));
             }
+            let tokens = self.preview_key.view_tokens(id);
             let mut child = tokio::process::Command::new(&self.config.view)
+                .env("KUMOBA_VIEW_TOKEN", tokens.control)
+                .env("KUMOBA_VIEW_WATCH_TOKEN", tokens.watch)
                 .arg("--screen")
                 .arg(&screen)
                 .arg("--listen")
