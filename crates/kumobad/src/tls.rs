@@ -4,7 +4,10 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::WebPkiClientVerifier,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, PoisonError, RwLock},
+};
 use tokio_rustls::TlsAcceptor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +112,37 @@ pub fn load(files: &TlsFiles) -> Result<Acceptors, String> {
         preview: TlsAcceptor::from(config(files, None)?),
         mutual: client_ca.is_some(),
     })
+}
+
+pub struct Tls {
+    files: TlsFiles,
+    acceptors: RwLock<Acceptors>,
+}
+
+impl Tls {
+    pub fn open(files: TlsFiles) -> Result<Self, String> {
+        let acceptors = load(&files)?;
+        Ok(Self {
+            files,
+            acceptors: RwLock::new(acceptors),
+        })
+    }
+
+    pub fn acceptors(&self) -> Acceptors {
+        self.acceptors
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn reload(&self) -> Result<(), String> {
+        let acceptors = load(&self.files)?;
+        *self
+            .acceptors
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = acceptors;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -9,13 +9,13 @@ mod terminal;
 #[cfg(test)]
 mod testing;
 mod tls;
+mod tokens;
 
 use kumoba::{AccessSink, Runtime, RuntimeConfig};
 use service::{Service, ServiceConfig};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -31,8 +31,9 @@ struct Options {
     view: PathBuf,
     images: BTreeMap<String, PathBuf>,
     network: Network,
-    token: Vec<u8>,
+    tokens: tokens::Tokens,
     token_file: PathBuf,
+    token_file_next: Option<PathBuf>,
     max_running: usize,
 }
 
@@ -93,35 +94,6 @@ fn discover_images(dir: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
         }
     }
     Ok(images)
-}
-
-fn read_token(path: &Path, create: bool) -> Result<Vec<u8>, String> {
-    if create && !path.exists() {
-        let mut random = [0u8; 32];
-        std::io::Read::read_exact(
-            &mut std::fs::File::open("/dev/urandom").map_err(|error| error.to_string())?,
-            &mut random,
-        )
-        .map_err(|error| error.to_string())?;
-        let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
-        std::io::Write::write_all(&mut file, token.as_bytes())
-            .map_err(|error| error.to_string())?;
-    }
-    let token = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read token file {}: {error}", path.display()))?
-        .trim()
-        .as_bytes()
-        .to_vec();
-    if token.len() < 32 {
-        return Err("kumobad token must be at least 32 bytes".into());
-    }
-    Ok(token)
 }
 
 fn default_worker() -> PathBuf {
@@ -237,14 +209,17 @@ fn options() -> Result<Options, String> {
         ));
     }
     let token_file = std::env::var_os("KUMOBAD_TOKEN_FILE").map(PathBuf::from);
-    let token = match &token_file {
-        Some(path) => read_token(path, false)?,
-        None => {
-            std::fs::create_dir_all(&home)
-                .map_err(|error| format!("cannot create {}: {error}", home.display()))?;
-            read_token(&home.join("token"), true)?
-        }
-    };
+    let token_file_next = std::env::var_os("KUMOBAD_TOKEN_FILE_NEXT").map(PathBuf::from);
+    if token_file.is_none() {
+        std::fs::create_dir_all(&home)
+            .map_err(|error| format!("cannot create {}: {error}", home.display()))?;
+    }
+    let token_file_or_default = token_file.clone().unwrap_or_else(|| home.join("token"));
+    let tokens = tokens::Tokens::open(
+        token_file_or_default.clone(),
+        token_file.is_none(),
+        token_file_next.clone(),
+    )?;
     let worker = env_path_or("KUMOBAD_WORKER", default_worker);
     if !worker.is_file() {
         return Err(format!(
@@ -272,8 +247,9 @@ fn options() -> Result<Options, String> {
         view: env_path_or("KUMOBAD_VIEW", || beside_executable("kumoba-view-host")),
         images,
         network,
-        token,
-        token_file: token_file.unwrap_or_else(|| home.join("token")),
+        tokens,
+        token_file: token_file_or_default,
+        token_file_next,
         max_running: std::env::var("KUMOBAD_MAX_RUNNING")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -300,6 +276,9 @@ Environment, all optional:
   KUMOBAD_IMAGES        name=/path/to/image.raw[,name2=...] (default: $KUMOBA_HOME/images/*.raw)
   KUMOBAD_STATE_DIR     sandbox disks, metadata and keys (default $KUMOBA_HOME/state)
   KUMOBAD_TOKEN_FILE    bearer token, 32 bytes or more (default $KUMOBA_HOME/token, created)
+  KUMOBAD_TOKEN_FILE_NEXT  a second token accepted beside it while clients switch over; a
+                        missing file means none. SIGHUP re-reads both token files and the
+                        TLS files below, keeping the old values if one fails to load
   KUMOBAD_WORKER        kumoba-worker binary (default: next to kumobad)
   KUMOBAD_VIEW          live view engine for macOS sandboxes (default: kumoba-view-host next to kumobad)
   KUMOBAD_SOCKET        Unix socket to listen on, mode 0600
@@ -359,10 +338,48 @@ async fn main() {
     }
 }
 
+fn log_reload(event: &str, result: Result<serde_json::Value, String>) {
+    let mut line = serde_json::json!({"type": "kumobad", "event": event});
+    match result {
+        Ok(fields) => {
+            line["ok"] = true.into();
+            if let (Some(line), Some(fields)) = (line.as_object_mut(), fields.as_object()) {
+                line.extend(fields.clone());
+            }
+        }
+        Err(error) => {
+            line["ok"] = false.into();
+            line["error"] = error.into();
+        }
+    }
+    eprintln!("{line}");
+}
+
+fn reload(tls: Option<&tls::Tls>, tokens: &tokens::Tokens) {
+    if let Some(tls) = tls {
+        log_reload("tls_reloaded", tls.reload().map(|()| serde_json::json!({})));
+    }
+    log_reload(
+        "token_reloaded",
+        tokens
+            .reload()
+            .map(|reloaded| serde_json::json!({"next": reloaded.next})),
+    );
+}
+
+async fn reload_on_hangup(mut hangup: tokio::signal::unix::Signal, reload: impl Fn()) {
+    while hangup.recv().await.is_some() {
+        reload();
+    }
+}
+
 async fn run() -> Result<(), String> {
+    let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|error| error.to_string())?;
     let options = options()?;
     let open_files = listen::raise_open_file_limit();
     let prepared = listen::prepare(options.network)?;
+    let tls = prepared.tls();
     std::fs::create_dir_all(&options.state_dir).map_err(|error| error.to_string())?;
     let image_names: Vec<String> = options.images.keys().cloned().collect();
     let mut runtime_config =
@@ -397,7 +414,11 @@ async fn run() -> Result<(), String> {
     )
     .await
     .map_err(|error| error.to_string())?;
-    let token = Arc::new(options.token);
+    let tokens = Arc::new(options.tokens);
+    let reloading = tokens.clone();
+    tokio::spawn(reload_on_hangup(hangup, move || {
+        reload(tls.as_deref(), &reloading);
+    }));
 
     let listening = prepared.bind().await?;
     service.set_public_url(listening.preview_url.clone());
@@ -410,6 +431,7 @@ async fn run() -> Result<(), String> {
         "previewListen": listening.preview_listen,
         "previewUrl": listening.preview_url,
         "tokenFile": options.token_file,
+        "tokenFileNext": options.token_file_next,
         "images": image_names,
     });
     if let Some(mode) = listening.tls {
@@ -431,7 +453,7 @@ async fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let serving = listening.serve(
         service.clone(),
-        token,
+        tokens,
         listen::Limits::for_open_files(open_files),
     );
     tokio::select! {
@@ -560,7 +582,8 @@ mod tests {
 
     struct Running {
         _daemon: crate::testing::Daemon,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
+        tls: Option<Arc<crate::tls::Tls>>,
         authority: Authority,
         api: SocketAddr,
         preview: SocketAddr,
@@ -572,6 +595,19 @@ mod tests {
     }
 
     async fn running_with(tls: Option<bool>, limits: crate::listen::Limits) -> Running {
+        running_with_tokens(
+            tls,
+            limits,
+            Arc::new(crate::tokens::Tokens::fixed(b"token")),
+        )
+        .await
+    }
+
+    async fn running_with_tokens(
+        tls: Option<bool>,
+        limits: crate::listen::Limits,
+        tokens: Arc<crate::tokens::Tokens>,
+    ) -> Running {
         let daemon = crate::testing::Daemon::new();
         let runtime = daemon.runtime_booting_for(Duration::from_secs(1)).await;
         let service = daemon.service(runtime).await;
@@ -605,11 +641,9 @@ mod tests {
             .map(|(name, value)| (*name, value.to_str().unwrap()))
             .collect();
         let network = configure(&pairs).unwrap();
-        let listening = crate::listen::prepare(network)
-            .unwrap()
-            .bind()
-            .await
-            .unwrap();
+        let prepared = crate::listen::prepare(network).unwrap();
+        let reloadable = prepared.tls();
+        let listening = prepared.bind().await.unwrap();
         let [api, preview] = listening.addresses().map(Option::unwrap);
         let scheme = if tls.is_some() { "https" } else { "http" };
         assert_eq!(
@@ -622,10 +656,11 @@ mod tests {
             tls.map(|mutual| if mutual { "mutual" } else { "server" })
         );
         assert_eq!(listening.socket.as_deref(), Some(socket.as_path()));
-        let _serving = listening.serve(service, Arc::new(b"token".to_vec()), limits);
+        let _serving = listening.serve(service, tokens, limits);
         Running {
             _daemon: daemon,
-            _dir: dir,
+            dir,
+            tls: reloadable,
             authority,
             api,
             preview,
@@ -836,6 +871,174 @@ mod tests {
             get(daemon.preview, with(None), "/healthz", None).await,
             Ok(200)
         );
+    }
+
+    async fn kept_open(
+        address: SocketAddr,
+        config: Arc<ClientConfig>,
+    ) -> hyper::client::conn::http1::SendRequest<Empty<Bytes>> {
+        let stream = tokio_rustls::TlsConnector::from(config)
+            .connect(
+                ServerName::try_from("localhost").unwrap(),
+                tcp(address).await,
+            )
+            .await
+            .unwrap();
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        sender
+    }
+
+    async fn images_on(sender: &mut hyper::client::conn::http1::SendRequest<Empty<Bytes>>) -> u16 {
+        let request = hyper::Request::get("/v1/images")
+            .header("host", "localhost")
+            .header("authorization", "Bearer token")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        sender
+            .send_request(request)
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    #[tokio::test]
+    async fn a_reload_serves_the_new_certificate_to_new_handshakes_while_open_ones_carry_on() {
+        let daemon = running(Some(false)).await;
+        let old = daemon.authority.client_config(None);
+        let mut open = kept_open(daemon.api, old.clone()).await;
+        assert_eq!(images_on(&mut open).await, 200);
+        let renewed = Authority::new("renewed CA");
+        let server = renewed.server();
+        write(daemon.dir.path(), "cert.pem", &server.pem);
+        write(daemon.dir.path(), "key.pem", &server.key_pem);
+        super::reload(
+            daemon.tls.as_deref(),
+            &crate::tokens::Tokens::fixed(b"token"),
+        );
+        for address in [daemon.api, daemon.preview] {
+            let refused = get(address, old.clone(), "/healthz", None)
+                .await
+                .unwrap_err();
+            assert!(refused.contains("UnknownIssuer"), "{refused}");
+        }
+        let new = renewed.client_config(None);
+        assert_eq!(
+            get(daemon.api, new.clone(), "/v1/images", Some("token")).await,
+            Ok(200)
+        );
+        assert_eq!(get(daemon.preview, new, "/healthz", None).await, Ok(200));
+        assert_eq!(images_on(&mut open).await, 200);
+    }
+
+    #[tokio::test]
+    async fn a_tls_file_that_fails_to_load_keeps_the_old_certificate() {
+        let daemon = running(Some(false)).await;
+        let tls = daemon.tls.as_ref().unwrap();
+        let trusting = daemon.authority.client_config(None);
+        let stranger = Authority::new("another CA").server();
+        write(daemon.dir.path(), "key.pem", &stranger.key_pem);
+        let error = tls.reload().unwrap_err();
+        assert!(error.contains("do not form a usable pair"), "{error}");
+        write(daemon.dir.path(), "cert.pem", "not a certificate");
+        let error = tls.reload().unwrap_err();
+        assert!(error.contains("KUMOBAD_TLS_CERT"), "{error}");
+        std::fs::remove_file(daemon.dir.path().join("cert.pem")).unwrap();
+        assert!(tls.reload().is_err());
+        assert_eq!(
+            get(daemon.api, trusting.clone(), "/v1/images", Some("token")).await,
+            Ok(200)
+        );
+        assert_eq!(
+            get(daemon.preview, trusting, "/healthz", None).await,
+            Ok(200)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_client_ca_admits_only_the_clients_it_signed() {
+        let daemon = running(Some(true)).await;
+        let before = daemon.authority.client();
+        let with = |leaf| daemon.authority.client_config(leaf);
+        let api = |config| get(daemon.api, config, "/v1/images", Some("token"));
+        assert_eq!(api(with(Some(&before))).await, Ok(200));
+        let mut open = kept_open(daemon.api, with(Some(&before))).await;
+        let tls = daemon.tls.as_ref().unwrap();
+        write(daemon.dir.path(), "ca.pem", "");
+        assert!(tls.reload().unwrap_err().contains("KUMOBAD_TLS_CLIENT_CA"));
+        std::fs::remove_file(daemon.dir.path().join("ca.pem")).unwrap();
+        assert!(tls.reload().unwrap_err().contains("KUMOBAD_TLS_CLIENT_CA"));
+        let refused = api(with(None)).await.unwrap_err();
+        assert!(refused.contains("CertificateRequired"), "{refused}");
+        assert_eq!(api(with(Some(&before))).await, Ok(200));
+        let clients = Authority::new("new client CA");
+        write(daemon.dir.path(), "ca.pem", &clients.pem());
+        tls.reload().unwrap();
+        let refused = api(with(Some(&before))).await.unwrap_err();
+        assert!(refused.contains("UnknownCA"), "{refused}");
+        assert_eq!(api(with(Some(&clients.client()))).await, Ok(200));
+        assert_eq!(images_on(&mut open).await, 200);
+    }
+
+    #[tokio::test]
+    async fn the_api_takes_the_next_token_until_a_reload_withdraws_it() {
+        let old = "0123456789abcdef0123456789abcdef";
+        let new = "fedcba9876543210fedcba9876543210";
+        let files = tempfile::tempdir().unwrap();
+        let (current, next) = (files.path().join("token"), files.path().join("next"));
+        std::fs::write(&current, old).unwrap();
+        std::fs::write(&next, new).unwrap();
+        let tokens = Arc::new(
+            crate::tokens::Tokens::open(current.clone(), false, Some(next.clone())).unwrap(),
+        );
+        let daemon =
+            running_with_tokens(None, crate::listen::Limits::default(), tokens.clone()).await;
+        let status = |token| async move {
+            plain_get(tcp(daemon.api).await, "/v1/images", Some(token))
+                .await
+                .unwrap()
+        };
+        assert_eq!(status(old).await, 200);
+        assert_eq!(status(new).await, 200);
+        assert_eq!(status("another").await, 401);
+        let (mut open, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(tcp(daemon.api).await))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        let mut images = async |token: &str| {
+            let request = hyper::Request::get("/v1/images")
+                .header("host", "localhost")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            open.send_request(request).await.unwrap().status().as_u16()
+        };
+        assert_eq!(images(old).await, 200);
+        std::fs::write(&current, new).unwrap();
+        std::fs::remove_file(&next).unwrap();
+        super::reload(None, &tokens);
+        assert_eq!(status(new).await, 200);
+        assert_eq!(status(old).await, 401);
+        assert_eq!(images(old).await, 401);
+    }
+
+    #[tokio::test]
+    async fn a_hangup_reloads_and_leaves_the_daemon_running() {
+        let hangup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).unwrap();
+        let (reloaded, mut reloads) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(super::reload_on_hangup(hangup, move || {
+            let _ = reloaded.send(());
+        }));
+        for _ in 0..2 {
+            assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+            let reload = tokio::time::timeout(Duration::from_secs(5), reloads.recv()).await;
+            assert_eq!(reload, Ok(Some(())));
+        }
     }
 
     #[test]

@@ -128,14 +128,13 @@ fn optional_param(params: &[(String, String)], name: &str) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
-pub fn authorized(request: &Request<Incoming>, token: &[u8]) -> bool {
-    use subtle::ConstantTimeEq;
+pub fn authorized(request: &Request<Incoming>, tokens: &crate::tokens::Tokens) -> bool {
     request
         .headers()
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|presented| presented.as_bytes().ct_eq(token).into())
+        .is_some_and(|presented| tokens.accepts(presented.as_bytes()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,7 +154,7 @@ fn closing(mut response: Response<Body>) -> Response<Body> {
 pub async fn handle(
     request: Request<Incoming>,
     service: Arc<Service>,
-    token: Arc<Vec<u8>>,
+    tokens: Arc<crate::tokens::Tokens>,
     listener: Listener,
 ) -> Result<Response<Body>, Infallible> {
     if request.uri().path() == "/healthz" {
@@ -177,7 +176,7 @@ pub async fn handle(
             json!({"error": "not_found", "message": "this listener serves previews only"}),
         )));
     }
-    if !authorized(&request, &token) {
+    if !authorized(&request, &tokens) {
         return Ok(closing(json_response(
             401,
             json!({"error": "unauthorized"}),
@@ -2056,7 +2055,7 @@ mod tests {
         crate::listen::serve(
             server,
             service,
-            Arc::new(b"token".to_vec()),
+            Arc::new(crate::tokens::Tokens::fixed(b"token")),
             super::Listener::Api,
             crate::listen::Limits::default(),
         );
@@ -2449,7 +2448,7 @@ mod tests {
         crate::listen::serve(
             server,
             service,
-            Arc::new(b"token".to_vec()),
+            Arc::new(crate::tokens::Tokens::fixed(b"token")),
             super::Listener::Api,
             crate::listen::Limits::default(),
         );
@@ -2739,7 +2738,7 @@ mod tests {
             crate::listen::serve(
                 server,
                 service.clone(),
-                Arc::new(b"token".to_vec()),
+                Arc::new(crate::tokens::Tokens::fixed(b"token")),
                 super::Listener::Browser,
                 crate::listen::Limits::default(),
             );

@@ -12,6 +12,7 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_IMAGES` | every `$KUMOBA_HOME/images/*.raw` | Images to serve, as `name=/path/to/image.raw,...` |
 | `KUMOBAD_STATE_DIR` | `$KUMOBA_HOME/state` | Sandbox disks, metadata and keys |
 | `KUMOBAD_TOKEN_FILE` | `$KUMOBA_HOME/token`, created on first start | Bearer token, 32 bytes or more |
+| `KUMOBAD_TOKEN_FILE_NEXT` | none | A second bearer token, accepted beside the first while clients switch to it. A missing file means no second token |
 | `KUMOBAD_WORKER` | next to `kumobad` | The `kumoba-worker` binary |
 | `KUMOBAD_MACOS_AGENT` | `kumoba-guest-macos` next to `kumobad` | The guest agent `kumobad macos-image` installs into a macOS image |
 | `KUMOBAD_VIEW` | `kumoba-view-host` next to `kumobad` | The live view engine `kumobad` starts for a macOS sandbox's desktop link |
@@ -28,6 +29,8 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_NO_PROXY` | none | Host names reached directly instead of through the proxy |
 | `KUMOBAD_UPSTREAM_PROXY_CONNECT` | `address` | What the proxy `CONNECT` names: the checked `address`, or the `host` name |
 | `KUMOBAD_LIBKRUN`, `KUMOBAD_LIBKRUNFW` | `../lib` next to `kumobad`, then the system | libkrun and its firmware |
+
+On `SIGHUP`, kumobad re-reads the TLS certificate, key and client CA and both token files, without stopping sandboxes or open connections. If a file fails to load, kumobad keeps the old certificates or tokens and logs `tls_reloaded` or `token_reloaded` with `"ok": false` and the reason. Other settings are read only at startup. See [Rotate certificates and tokens](/guide/remote-daemon#rotate-certificates-and-tokens).
 
 Each listener (the Unix socket, the API and the preview listener) serves at most an eighth of kumobad's open-file limit in connections at once, between 8 and 1024, so a flood on one listener leaves the others and the files sandboxes need alone. kumobad raises its soft open-file limit to the hard limit at startup; raise the hard limit (`ulimit -Hn`, or `LimitNOFILE=` in a systemd unit) for more. A shell, live view or WebSocket holds its connection until it closes, and further connections wait until one closes. While a listener is full, kumobad logs `connections_full` with the listener (`socket`, `api` or `preview`) and its limit, at most once every 10 s. TCP connections send keepalive probes after 60 s of silence and are closed when 4 probes 15 s apart get no answer, so a client that vanished without closing its connection gives up its slot. A client has 30 s to send a request's headers, a connection with no request in progress is closed after 30 s, and a TLS handshake must finish within 10 s.
 

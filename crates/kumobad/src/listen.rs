@@ -1,8 +1,4 @@
-use crate::{
-    Network, http,
-    service::Service,
-    tls::{self, Acceptors},
-};
+use crate::{Network, http, service::Service, tls::Tls, tokens::Tokens};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
@@ -17,7 +13,6 @@ use tokio::{
     net::{TcpListener, TcpStream, UnixListener},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
-use tokio_rustls::TlsAcceptor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -179,7 +174,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Permitted<S> {
 pub fn serve<S>(
     stream: S,
     service: Arc<Service>,
-    token: Arc<Vec<u8>>,
+    tokens: Arc<Tokens>,
     listener: http::Listener,
     limits: Limits,
 ) where
@@ -187,7 +182,7 @@ pub fn serve<S>(
 {
     tokio::spawn(async move {
         let handler = service_fn(move |request| {
-            http::handle(request, service.clone(), token.clone(), listener)
+            http::handle(request, service.clone(), tokens.clone(), listener)
         });
         let _ = hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
@@ -211,7 +206,7 @@ fn accept(
     stream: TcpStream,
     tcp: &Tcp,
     service: Arc<Service>,
-    token: Arc<Vec<u8>>,
+    tokens: Arc<Tokens>,
     limits: Limits,
     permit: OwnedSemaphorePermit,
     refusals: Arc<RefusalLog>,
@@ -220,14 +215,19 @@ fn accept(
     let peer = stream.peer_addr().ok();
     let _ = keep_alive(&stream);
     let stream = Permitted::new(stream, permit);
-    let Some(acceptor) = tcp.tls.clone() else {
-        serve(stream, service, token, listener, limits);
+    let Some(tls) = &tcp.tls else {
+        serve(stream, service, tokens, listener, limits);
         return;
+    };
+    let acceptors = tls.acceptors();
+    let acceptor = match listener {
+        http::Listener::Api => acceptors.api,
+        http::Listener::Browser => acceptors.preview,
     };
     tokio::spawn(async move {
         let error =
             match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream)).await {
-                Ok(Ok(stream)) => return serve(stream, service, token, listener, limits),
+                Ok(Ok(stream)) => return serve(stream, service, tokens, listener, limits),
                 Ok(Err(error)) => error.to_string(),
                 Err(_) => "the TLS handshake timed out".to_string(),
             };
@@ -269,7 +269,7 @@ fn log_full(listener: &'static str, limit: usize) -> impl FnOnce(u64) {
 
 struct Tcp {
     listener: TcpListener,
-    tls: Option<TlsAcceptor>,
+    tls: Option<Arc<Tls>>,
     kind: http::Listener,
 }
 
@@ -314,21 +314,30 @@ async fn bind_tcp(
 
 pub struct Prepared {
     network: Network,
-    acceptors: Option<Acceptors>,
+    tls: Option<Arc<Tls>>,
 }
 
 pub fn prepare(network: Network) -> Result<Prepared, String> {
-    let acceptors = network.tls.as_ref().map(tls::load).transpose()?;
-    Ok(Prepared { network, acceptors })
+    let tls = network
+        .tls
+        .clone()
+        .map(Tls::open)
+        .transpose()?
+        .map(Arc::new);
+    Ok(Prepared { network, tls })
 }
 
 impl Prepared {
+    pub fn tls(&self) -> Option<Arc<Tls>> {
+        self.tls.clone()
+    }
+
     pub async fn bind(self) -> Result<Listening, String> {
-        bind(self.network, self.acceptors.as_ref()).await
+        bind(self.network, self.tls).await
     }
 }
 
-async fn bind(network: Network, acceptors: Option<&Acceptors>) -> Result<Listening, String> {
+async fn bind(network: Network, tls: Option<Arc<Tls>>) -> Result<Listening, String> {
     let unix = match &network.socket {
         Some(path) => {
             let _ = std::fs::remove_file(path);
@@ -345,7 +354,7 @@ async fn bind(network: Network, acceptors: Option<&Acceptors>) -> Result<Listeni
             .await?
             .map(|listener| Tcp {
                 listener,
-                tls: acceptors.map(|acceptors| acceptors.api.clone()),
+                tls: tls.clone(),
                 kind: http::Listener::Api,
             }),
         None => None,
@@ -355,7 +364,7 @@ async fn bind(network: Network, acceptors: Option<&Acceptors>) -> Result<Listeni
             .await?
             .map(|listener| Tcp {
                 listener,
-                tls: acceptors.map(|acceptors| acceptors.preview.clone()),
+                tls: tls.clone(),
                 kind: http::Listener::Browser,
             }),
         None => None,
@@ -363,7 +372,7 @@ async fn bind(network: Network, acceptors: Option<&Acceptors>) -> Result<Listeni
     let preview_listen = preview
         .as_ref()
         .and_then(|_| network.preview_listen.clone());
-    let scheme = if acceptors.is_some() { "https" } else { "http" };
+    let scheme = if tls.is_some() { "https" } else { "http" };
     Ok(Listening {
         listen: api.as_ref().and_then(|_| network.listen.clone()),
         preview_url: network.preview_url.clone().or_else(|| {
@@ -372,7 +381,13 @@ async fn bind(network: Network, acceptors: Option<&Acceptors>) -> Result<Listeni
                 .map(|address| format!("{scheme}://{address}"))
         }),
         preview_listen,
-        tls: acceptors.map(|acceptors| if acceptors.mutual { "mutual" } else { "server" }),
+        tls: tls.map(|tls| {
+            if tls.acceptors().mutual {
+                "mutual"
+            } else {
+                "server"
+            }
+        }),
         socket: network.socket,
         unix,
         api,
@@ -387,10 +402,10 @@ impl Listening {
             .map(|tcp| tcp.as_ref().and_then(|tcp| tcp.listener.local_addr().ok()))
     }
 
-    pub fn serve(self, service: Arc<Service>, token: Arc<Vec<u8>>, limits: Limits) -> Serving {
+    pub fn serve(self, service: Arc<Service>, tokens: Arc<Tokens>, limits: Limits) -> Serving {
         let mut tasks = Vec::new();
         if let Some(listener) = self.unix {
-            let (service, token) = (service.clone(), token.clone());
+            let (service, tokens) = (service.clone(), tokens.clone());
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             tasks.push(tokio::spawn(async move {
@@ -401,7 +416,7 @@ impl Listening {
                         Ok((stream, _)) => serve(
                             Permitted::new(stream, permit),
                             service.clone(),
-                            token.clone(),
+                            tokens.clone(),
                             http::Listener::Api,
                             limits,
                         ),
@@ -412,7 +427,7 @@ impl Listening {
         }
         let refusals = Arc::new(RefusalLog::new(REFUSAL_LOG_INTERVAL));
         for tcp in [self.api, self.preview].into_iter().flatten() {
-            let (service, token, refusals) = (service.clone(), token.clone(), refusals.clone());
+            let (service, tokens, refusals) = (service.clone(), tokens.clone(), refusals.clone());
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             let name = match tcp.kind {
@@ -428,7 +443,7 @@ impl Listening {
                                 stream,
                                 &tcp,
                                 service.clone(),
-                                token.clone(),
+                                tokens.clone(),
                                 limits,
                                 permit,
                                 refusals.clone(),
