@@ -477,8 +477,12 @@ fn handle(
                 )?);
             };
             drop(waiting);
+            let granted = match access {
+                Access::Control => "control",
+                Access::Watch => "watch",
+            };
             let head = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {}\r\n\r\n",
+                "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {}\r\nx-kumoba-access: {granted}\r\n\r\n",
                 ws::accept_key(key)
             );
             send(&mut stream, head.as_bytes(), deadline)?;
@@ -723,9 +727,14 @@ mod tests {
     }
 
     fn stream_from(shared: Arc<Shared>) -> (String, Vec<u8>) {
+        let (head, rest) = stream_head(shared, "");
+        (head.lines().next().unwrap().to_string(), rest)
+    }
+
+    fn stream_head(shared: Arc<Shared>, query: &str) -> (String, Vec<u8>) {
         let (mut browser, engine) = UnixStream::pair().unwrap();
         browser
-            .write_all(b"GET /stream HTTP/1.1\r\nupgrade: websocket\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+            .write_all(format!("GET /stream{query} HTTP/1.1\r\nupgrade: websocket\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").as_bytes())
             .unwrap();
         let serving = std::thread::spawn(move || {
             let slot = Gate::new(MAX_WAITING, MAX_WAITING_PER_PEER)
@@ -738,12 +747,28 @@ mod tests {
         drop(browser);
         assert!(serving.join().unwrap().is_err());
         let end = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-        let head = String::from_utf8_lossy(&reply[..end])
-            .lines()
-            .next()
-            .unwrap()
-            .to_string();
+        let head = String::from_utf8_lossy(&reply[..end]).to_string();
         (head, reply[end..].to_vec())
+    }
+
+    #[test]
+    fn the_upgrade_says_which_access_the_stream_was_granted() {
+        let granted = |guard: Guard, query: &str| {
+            let (head, _) = stream_head(engine_for(guard, WAITS), query);
+            head.lines()
+                .find_map(|line| line.strip_prefix("x-kumoba-access: "))
+                .map(str::to_string)
+        };
+        let tokened = || unix_guard(Some("s3cret"), Some("look")).unwrap();
+        assert_eq!(granted(tokened(), "?token=look").as_deref(), Some("watch"));
+        assert_eq!(
+            granted(tokened(), "?token=s3cret").as_deref(),
+            Some("control")
+        );
+        assert_eq!(
+            granted(Guard::Private, "?token=look").as_deref(),
+            Some("control")
+        );
     }
 
     #[test]
