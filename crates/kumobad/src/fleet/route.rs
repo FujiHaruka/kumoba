@@ -251,5 +251,21 @@ mod tests {
             b"{\"data\":\"\\\"type\\\":\\\"sandbox\\\"\",\"type\":\"stdout\"}\n",
         );
         assert_eq!(tag_line("h1", mimic.clone()), mimic);
+        let mut long = br#"{"type":"sandbox","id":""#.to_vec();
+        long.extend(std::iter::repeat_n(b'a', 2048));
+        long.extend_from_slice(b"\"}\n");
+        let long = Bytes::from(long);
+        assert_eq!(
+            tag_line("h1", long.clone()),
+            long,
+            "only a sandbox event of kumobad's size, an id, is parsed"
+        );
+        let event = format!("{}\n", json!({"type": "sandbox", "id": uuid_like()}));
+        assert!(event.len() < 1024);
+        assert!(tag_line("h1", Bytes::from(event)).starts_with(br#"{"id":"h1."#));
+    }
+
+    fn uuid_like() -> String {
+        "6a0b2c4d-1e2f-4a5b-8c9d-0e1f2a3b4c5d".into()
     }
 }

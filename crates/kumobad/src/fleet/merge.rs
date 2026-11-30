@@ -246,6 +246,7 @@ pub async fn access_log(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult
         if let Some(Some(cursor)) = starting
             .as_ref()
             .and_then(|positions| positions.get(&host.record.host_id))
+            && !cursor.is_empty()
         {
             query.append_pair("cursor", cursor);
         }
@@ -253,6 +254,7 @@ pub async fn access_log(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult
         Box::pin(async move { get(&host, after, &path).await })
     })
     .await;
+    let previous = positions.clone().unwrap_or_default();
     let positions = positions.get_or_insert_with(BTreeMap::new);
     let mut entries = Vec::new();
     let mut more = false;
@@ -274,15 +276,20 @@ pub async fn access_log(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult
                 }
             }
             Err(_) => {
-                positions.insert(host_id.clone(), None);
+                let kept = previous
+                    .get(&host_id)
+                    .cloned()
+                    .unwrap_or_else(|| Some(String::new()));
+                positions.insert(host_id.clone(), kept);
                 unavailable.push(host_id);
             }
         }
     }
+    let pending = positions.values().any(Option::is_some);
     let mut reply = json!({
         "entries": entries,
         "truncated": more,
-        "nextCursor": more.then(|| write_cursor(positions)),
+        "nextCursor": pending.then(|| write_cursor(positions)),
     });
     if !unavailable.is_empty() {
         reply["unavailableHosts"] = unavailable.into();
