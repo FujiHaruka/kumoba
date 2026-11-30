@@ -20,6 +20,13 @@ On a server, give each setting an explicit path instead of relying on `~/.kumoba
    ```
 
 4. Put a reverse proxy in front of the preview listener if browsers on other machines need `expose` links or the desktop live view, and set `KUMOBAD_PREVIEW_URL` to its public address. Preview links carry their own signature, so they need no token.
+5. If your application runs on another machine, serve the API over TLS instead of the socket. [Run sandboxes on another machine](/guide/remote-daemon) has the steps:
+
+   ```ini
+   Environment=KUMOBAD_TLS_CERT=/etc/kumoba/server.pem
+   Environment=KUMOBAD_TLS_KEY=/etc/kumoba/server.key
+   Environment=KUMOBAD_LISTEN=0.0.0.0:7788
+   ```
 
 ## Intranets and corporate proxies
 

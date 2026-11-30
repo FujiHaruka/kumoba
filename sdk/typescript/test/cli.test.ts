@@ -233,6 +233,27 @@ describe("kumoba CLI", () => {
     expect(text()).toBe("ECHO HI\n");
   });
 
+  it("relays a shell over https to a daemon that requires a client certificate", async () => {
+    const fixture = (name: string) => new URL(`./fixtures/tls/${name}`, import.meta.url).pathname;
+    const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create({
+      image: "test",
+    });
+    const env = {
+      KUMOBA_URL: fake.mtlsUrl,
+      KUMOBA_TOKEN: fake.token,
+      KUMOBA_CA_FILE: fixture("ca.pem"),
+      KUMOBA_CERT_FILE: fixture("client.pem"),
+      KUMOBA_KEY_FILE: fixture("client-key.pem"),
+    };
+    stdin = Buffer.from("echo hi\n");
+    expect(await main(["shell", sandbox.id], io(env))).toBe(3);
+    expect(text()).toBe("ECHO HI\n");
+    out = [];
+    const { KUMOBA_CERT_FILE: _cert, KUMOBA_KEY_FILE: _key, ...withoutIdentity } = env;
+    expect(await main(["images"], io(withoutIdentity))).toBe(3);
+    expect(err.join("")).toContain("Cannot reach kumobad at https://127.0.0.1:");
+  });
+
   it("lists by label and refuses a malformed label filter before asking the daemon", async () => {
     expect(
       await main(["create", "--image", "test", "--labels", "task=fix-tests", "-q"], io())

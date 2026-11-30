@@ -7,6 +7,7 @@ mod service;
 mod terminal;
 #[cfg(test)]
 mod testing;
+mod tls;
 
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -14,12 +15,14 @@ use kumoba::{AccessSink, Runtime, RuntimeConfig};
 use service::{Service, ServiceConfig};
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio_rustls::TlsAcceptor;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:7788";
 const DEFAULT_PREVIEW_LISTEN: &str = "127.0.0.1:7789";
@@ -30,14 +33,20 @@ struct Options {
     worker: PathBuf,
     view: PathBuf,
     images: BTreeMap<String, PathBuf>,
-    socket: Option<PathBuf>,
-    listen: Option<String>,
+    network: Network,
     token: Vec<u8>,
     token_file: PathBuf,
+    max_running: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Network {
+    socket: Option<PathBuf>,
+    listen: Option<String>,
     listen_is_default: bool,
     preview_listen: Option<String>,
     preview_url: Option<String>,
-    max_running: usize,
+    tls: Option<tls::TlsFiles>,
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -160,14 +169,62 @@ fn macos_image(extra: &[String]) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn loopback(address: &str, variable: &str) -> Result<String, String> {
+fn listen_address(address: &str, variable: &str, tls: bool) -> Result<String, String> {
     let parsed: std::net::SocketAddr = address
         .parse()
         .map_err(|_| format!("invalid {variable} {address}"))?;
-    if !parsed.ip().is_loopback() {
-        return Err(format!("{variable} must be a loopback address"));
+    if !tls && !parsed.ip().is_loopback() {
+        return Err(format!(
+            "{variable} {address} is not a loopback address, so kumobad serves it only over TLS: set KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY, or listen on 127.0.0.1"
+        ));
     }
     Ok(address.to_string())
+}
+
+fn network(lookup: impl Fn(&str) -> Option<OsString>, home: &Path) -> Result<Network, String> {
+    let text = |name: &str| lookup(name).and_then(|value| value.into_string().ok());
+    let path = |name: &str| lookup(name).map(PathBuf::from);
+    let tls = tls::files(
+        path("KUMOBAD_TLS_CERT"),
+        path("KUMOBAD_TLS_KEY"),
+        path("KUMOBAD_TLS_CLIENT_CA"),
+    )?;
+    let listen = text("KUMOBAD_LISTEN")
+        .map(|address| listen_address(&address, "KUMOBAD_LISTEN", tls.is_some()))
+        .transpose()?;
+    let explicit_socket = path("KUMOBAD_SOCKET");
+    let listen_is_default = listen.is_none() && explicit_socket.is_none();
+    let socket = explicit_socket.or_else(|| listen.is_none().then(|| home.join("kumobad.sock")));
+    let listen = if listen_is_default {
+        Some(DEFAULT_LISTEN.to_string())
+    } else {
+        listen
+    };
+    let preview_url = text("KUMOBAD_PREVIEW_URL");
+    let preview_listen = match text("KUMOBAD_PREVIEW_LISTEN") {
+        Some(address) => {
+            let address = listen_address(&address, "KUMOBAD_PREVIEW_LISTEN", tls.is_some())?;
+            if preview_url.is_none()
+                && address
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|parsed| parsed.ip().is_unspecified())
+            {
+                return Err(format!(
+                    "KUMOBAD_PREVIEW_LISTEN {address} listens on every address, so kumobad can't tell browsers which one to open: set KUMOBAD_PREVIEW_URL to the URL they reach it at"
+                ));
+            }
+            Some(address)
+        }
+        None => listen_is_default.then(|| DEFAULT_PREVIEW_LISTEN.to_string()),
+    };
+    Ok(Network {
+        socket,
+        listen,
+        listen_is_default,
+        preview_listen,
+        preview_url,
+        tls,
+    })
 }
 
 fn options() -> Result<Options, String> {
@@ -198,10 +255,7 @@ fn options() -> Result<Options, String> {
             worker.display()
         ));
     }
-    let listen = std::env::var("KUMOBAD_LISTEN")
-        .ok()
-        .map(|address| loopback(&address, "KUMOBAD_LISTEN"))
-        .transpose()?;
+    let network = network(|name| std::env::var_os(name), &home)?;
     let mut egress = kumoba::EgressConfig::parse(
         &std::env::var("KUMOBAD_ALLOW_PRIVATE_HOSTS").unwrap_or_default(),
         std::env::var("KUMOBAD_UPSTREAM_PROXY").ok().as_deref(),
@@ -214,31 +268,15 @@ fn options() -> Result<Options, String> {
         (proxy, "host") => proxy.map(|proxy| proxy.connect_by_name(true)),
         _ => return Err("KUMOBAD_UPSTREAM_PROXY_CONNECT must be address or host".into()),
     };
-    let explicit_socket = std::env::var_os("KUMOBAD_SOCKET").map(PathBuf::from);
-    let listen_is_default = listen.is_none() && explicit_socket.is_none();
-    let socket = explicit_socket.or_else(|| listen.is_none().then(|| home.join("kumobad.sock")));
-    let listen = if listen_is_default {
-        Some(DEFAULT_LISTEN.to_string())
-    } else {
-        listen
-    };
-    let preview_listen = match std::env::var("KUMOBAD_PREVIEW_LISTEN") {
-        Ok(address) => Some(loopback(&address, "KUMOBAD_PREVIEW_LISTEN")?),
-        Err(_) => listen_is_default.then(|| DEFAULT_PREVIEW_LISTEN.to_string()),
-    };
     Ok(Options {
         egress,
         state_dir: env_path_or("KUMOBAD_STATE_DIR", || home.join("state")),
         worker,
         view: env_path_or("KUMOBAD_VIEW", || beside_executable("kumoba-view-host")),
         images,
-        socket,
-        listen,
+        network,
         token,
         token_file: token_file.unwrap_or_else(|| home.join("token")),
-        listen_is_default,
-        preview_listen,
-        preview_url: std::env::var("KUMOBAD_PREVIEW_URL").ok(),
         max_running: std::env::var("KUMOBAD_MAX_RUNNING")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -258,6 +296,34 @@ where
             .serve_connection(TokioIo::new(stream), handler)
             .with_upgrades()
             .await;
+    });
+}
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn accept(
+    stream: TcpStream,
+    tls: Option<TlsAcceptor>,
+    service: Arc<Service>,
+    token: Arc<Vec<u8>>,
+    listener: http::Listener,
+) {
+    let Some(acceptor) = tls else {
+        serve(stream, service, token, listener);
+        return;
+    };
+    tokio::spawn(async move {
+        let peer = stream.peer_addr().ok();
+        let error = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+        {
+            Ok(Ok(stream)) => return serve(stream, service, token, listener),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "the TLS handshake timed out".to_string(),
+        };
+        eprintln!(
+            "{}",
+            serde_json::json!({"type": "kumobad", "event": "tls_refused", "peer": peer, "error": error})
+        );
     });
 }
 
@@ -284,12 +350,20 @@ Environment, all optional:
   KUMOBAD_VIEW          live view engine for macOS sandboxes (default: kumoba-view-host next to kumobad)
   KUMOBAD_SOCKET        Unix socket to listen on, mode 0600
                         (default $KUMOBA_HOME/kumobad.sock unless KUMOBAD_LISTEN is set)
-  KUMOBAD_LISTEN        loopback host:port to listen on (default 127.0.0.1:7788 when neither
-                        it nor KUMOBAD_SOCKET is set; skipped if that port is taken)
-  KUMOBAD_PREVIEW_LISTEN  loopback host:port that serves previews to browsers, on an origin
-                        apart from the API (default 127.0.0.1:7789 when nothing else is set)
+  KUMOBAD_LISTEN        host:port to listen on (default 127.0.0.1:7788 when neither it nor
+                        KUMOBAD_SOCKET is set; skipped if that port is taken). An address
+                        other than loopback needs KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY
+  KUMOBAD_PREVIEW_LISTEN  host:port that serves previews to browsers, on an origin apart
+                        from the API (default 127.0.0.1:7789 when nothing else is set). An
+                        address other than loopback needs TLS, as KUMOBAD_LISTEN does
   KUMOBAD_PREVIEW_URL   base URL browsers reach that listener at, for expose and desktop
-                        links (default http://<preview listen address>)
+                        links (default http://<preview listen address>, https:// with TLS)
+  KUMOBAD_TLS_CERT      PEM certificate chain; with KUMOBAD_TLS_KEY, both TCP listeners
+                        speak TLS. The Unix socket stays plain
+  KUMOBAD_TLS_KEY       PEM private key of that certificate
+  KUMOBAD_TLS_CLIENT_CA  PEM CA certificates: the API listener then accepts only clients
+                        with a certificate they signed (mutual TLS). The bearer token is
+                        still required. Previews take no client certificate
   KUMOBAD_MAX_RUNNING   concurrently running sandboxes (default 4)
   KUMOBAD_ALLOW_PRIVATE_HOSTS  intranet destinations sandboxes may reach: host names (with
                         subdomains) and IPv4 CIDRs, comma separated. Loopback, link-local
@@ -333,6 +407,7 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let options = options()?;
+    let acceptors = options.network.tls.as_ref().map(tls::load).transpose()?;
     std::fs::create_dir_all(&options.state_dir).map_err(|error| error.to_string())?;
     let image_names: Vec<String> = options.images.keys().cloned().collect();
     let mut runtime_config =
@@ -369,7 +444,8 @@ async fn run() -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     let token = Arc::new(options.token);
 
-    let unix = match &options.socket {
+    let network = &options.network;
+    let unix = match &network.socket {
         Some(path) => {
             let _ = std::fs::remove_file(path);
             let listener = UnixListener::bind(path)
@@ -380,10 +456,10 @@ async fn run() -> Result<(), String> {
         }
         None => None,
     };
-    let tcp = match &options.listen {
+    let tcp = match &network.listen {
         Some(address) => match TcpListener::bind(address).await {
             Ok(listener) => Some(listener),
-            Err(error) if options.listen_is_default => {
+            Err(error) if network.listen_is_default => {
                 eprintln!(
                     "{}",
                     serde_json::json!({"type": "kumobad", "event": "listen_skipped", "listen": address, "error": error.to_string()})
@@ -394,11 +470,11 @@ async fn run() -> Result<(), String> {
         },
         None => None,
     };
-    let listening = tcp.as_ref().and_then(|_| options.listen.clone());
-    let browser = match &options.preview_listen {
+    let listening = tcp.as_ref().and_then(|_| network.listen.clone());
+    let browser = match &network.preview_listen {
         Some(address) => match TcpListener::bind(address).await {
             Ok(listener) => Some(listener),
-            Err(error) if options.listen_is_default => {
+            Err(error) if network.listen_is_default => {
                 eprintln!(
                     "{}",
                     serde_json::json!({"type": "kumobad", "event": "preview_listen_skipped", "listen": address, "error": error.to_string()})
@@ -411,27 +487,31 @@ async fn run() -> Result<(), String> {
     };
     let previewing = browser
         .as_ref()
-        .and_then(|_| options.preview_listen.clone());
-    let preview_url = options.preview_url.clone().or_else(|| {
+        .and_then(|_| network.preview_listen.clone());
+    let scheme = if acceptors.is_some() { "https" } else { "http" };
+    let preview_url = network.preview_url.clone().or_else(|| {
         previewing
             .as_ref()
-            .map(|address| format!("http://{address}"))
+            .map(|address| format!("{scheme}://{address}"))
     });
     service.set_public_url(preview_url.clone());
-    eprintln!(
-        "{}",
-        serde_json::json!({
-            "type": "kumobad",
-            "event": "ready",
-            "version": env!("CARGO_PKG_VERSION"),
-            "socket": options.socket,
-            "listen": listening,
-            "previewListen": previewing,
-            "previewUrl": preview_url,
-            "tokenFile": options.token_file,
-            "images": image_names,
-        })
-    );
+    let mut ready = serde_json::json!({
+        "type": "kumobad",
+        "event": "ready",
+        "version": env!("CARGO_PKG_VERSION"),
+        "socket": network.socket,
+        "listen": listening,
+        "previewListen": previewing,
+        "previewUrl": preview_url,
+        "tokenFile": options.token_file,
+        "images": image_names,
+    });
+    if let Some(acceptors) = &acceptors {
+        ready["tls"] = serde_json::json!(if acceptors.mutual { "mutual" } else { "server" });
+    }
+    eprintln!("{ready}");
+    let api_tls = acceptors.as_ref().map(|acceptors| acceptors.api.clone());
+    let preview_tls = acceptors.map(|acceptors| acceptors.preview);
 
     let reaper = service.clone();
     tokio::spawn(async move {
@@ -450,17 +530,17 @@ async fn run() -> Result<(), String> {
                 if let Ok((stream, _)) = accepted { serve(stream, service.clone(), token.clone(), http::Listener::Api); }
             }
             accepted = async { tcp.as_ref().unwrap().accept().await }, if tcp.is_some() => {
-                if let Ok((stream, _)) = accepted { serve(stream, service.clone(), token.clone(), http::Listener::Api); }
+                if let Ok((stream, _)) = accepted { accept(stream, api_tls.clone(), service.clone(), token.clone(), http::Listener::Api); }
             }
             accepted = async { browser.as_ref().unwrap().accept().await }, if browser.is_some() => {
-                if let Ok((stream, _)) = accepted { serve(stream, service.clone(), token.clone(), http::Listener::Browser); }
+                if let Ok((stream, _)) = accepted { accept(stream, preview_tls.clone(), service.clone(), token.clone(), http::Listener::Browser); }
             }
             _ = tokio::signal::ctrl_c() => break,
             _ = terminate.recv() => break,
         }
     }
     service.stop_all().await;
-    if let Some(path) = options.socket {
+    if let Some(path) = &options.network.socket {
         let _ = std::fs::remove_file(path);
     }
     Ok(())
@@ -468,7 +548,297 @@ async fn run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::discover_images;
+    use super::{Network, discover_images, network};
+    use crate::tls::{self, testing::*};
+    use bytes::Bytes;
+    use http_body_util::Empty;
+    use hyper_util::rt::TokioIo;
+    use rustls::{ClientConfig, pki_types::ServerName};
+    use std::{
+        collections::HashMap, ffi::OsString, net::SocketAddr, path::Path, path::PathBuf, sync::Arc,
+    };
+
+    fn configure(pairs: &[(&str, &str)]) -> Result<Network, String> {
+        let env: HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), OsString::from(value)))
+            .collect();
+        network(|name| env.get(name).cloned(), Path::new("/home/k"))
+    }
+
+    const TLS: [(&str, &str); 2] = [
+        ("KUMOBAD_TLS_CERT", "/c.pem"),
+        ("KUMOBAD_TLS_KEY", "/k.pem"),
+    ];
+
+    #[test]
+    fn with_nothing_set_the_socket_and_loopback_listeners_are_the_defaults() {
+        assert_eq!(
+            configure(&[]),
+            Ok(Network {
+                socket: Some(PathBuf::from("/home/k/kumobad.sock")),
+                listen: Some("127.0.0.1:7788".into()),
+                listen_is_default: true,
+                preview_listen: Some("127.0.0.1:7789".into()),
+                preview_url: None,
+                tls: None,
+            })
+        );
+        assert_eq!(
+            configure(&[("KUMOBAD_LISTEN", "127.0.0.1:9000")]),
+            Ok(Network {
+                socket: None,
+                listen: Some("127.0.0.1:9000".into()),
+                listen_is_default: false,
+                preview_listen: None,
+                preview_url: None,
+                tls: None,
+            })
+        );
+        assert_eq!(
+            configure(&[
+                ("KUMOBAD_SOCKET", "/run/k.sock"),
+                ("KUMOBAD_PREVIEW_LISTEN", "[::1]:7790"),
+            ]),
+            Ok(Network {
+                socket: Some(PathBuf::from("/run/k.sock")),
+                listen: None,
+                listen_is_default: false,
+                preview_listen: Some("[::1]:7790".into()),
+                preview_url: None,
+                tls: None,
+            })
+        );
+    }
+
+    #[test]
+    fn an_address_beyond_loopback_without_tls_names_the_variables_to_set() {
+        for variable in ["KUMOBAD_LISTEN", "KUMOBAD_PREVIEW_LISTEN"] {
+            for address in ["192.168.1.20:7788", "0.0.0.0:7788", "[::]:7788"] {
+                let error = configure(&[(variable, address)]).unwrap_err();
+                assert!(
+                    error.starts_with(&format!("{variable} {address} is not a loopback address"))
+                        && error.contains("KUMOBAD_TLS_CERT")
+                        && error.contains("KUMOBAD_TLS_KEY"),
+                    "{error}"
+                );
+            }
+        }
+        assert_eq!(
+            configure(&[("KUMOBAD_LISTEN", "localhost:7788")]),
+            Err("invalid KUMOBAD_LISTEN localhost:7788".into())
+        );
+    }
+
+    #[test]
+    fn with_tls_any_address_is_served() {
+        let mut pairs = TLS.to_vec();
+        pairs.push(("KUMOBAD_LISTEN", "0.0.0.0:7788"));
+        pairs.push(("KUMOBAD_PREVIEW_LISTEN", "192.168.1.20:7789"));
+        let network = configure(&pairs).unwrap();
+        assert_eq!(network.listen.as_deref(), Some("0.0.0.0:7788"));
+        assert_eq!(network.preview_listen.as_deref(), Some("192.168.1.20:7789"));
+        assert_eq!(
+            network.tls.map(|files| files.cert),
+            Some(PathBuf::from("/c.pem"))
+        );
+    }
+
+    #[test]
+    fn a_preview_listener_on_every_address_needs_its_public_url() {
+        let mut pairs = TLS.to_vec();
+        pairs.push(("KUMOBAD_PREVIEW_LISTEN", "0.0.0.0:7789"));
+        let error = configure(&pairs).unwrap_err();
+        assert!(error.contains("set KUMOBAD_PREVIEW_URL"), "{error}");
+        pairs.push(("KUMOBAD_PREVIEW_URL", "https://kumoba.example.com:7789"));
+        assert_eq!(
+            configure(&pairs).unwrap().preview_url.as_deref(),
+            Some("https://kumoba.example.com:7789")
+        );
+    }
+
+    struct TlsDaemon {
+        _daemon: crate::testing::Daemon,
+        _certs: tempfile::TempDir,
+        authority: Authority,
+        api: SocketAddr,
+        preview: SocketAddr,
+    }
+
+    async fn listen(
+        acceptor: tokio_rustls::TlsAcceptor,
+        service: Arc<crate::Service>,
+        listener: crate::http::Listener,
+    ) -> SocketAddr {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = tcp.accept().await {
+                crate::accept(
+                    stream,
+                    Some(acceptor.clone()),
+                    service.clone(),
+                    Arc::new(b"token".to_vec()),
+                    listener,
+                );
+            }
+        });
+        address
+    }
+
+    async fn tls_daemon(mutual: bool) -> TlsDaemon {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let certs = tempfile::tempdir().unwrap();
+        let authority = Authority::new("kumoba test CA");
+        let server = authority.server();
+        let files = tls::TlsFiles {
+            cert: write(certs.path(), "cert.pem", &server.pem),
+            key: write(certs.path(), "key.pem", &server.key_pem),
+            client_ca: mutual.then(|| write(certs.path(), "ca.pem", &authority.pem())),
+        };
+        let acceptors = tls::load(&files).unwrap();
+        let api = listen(acceptors.api, service.clone(), crate::http::Listener::Api).await;
+        let preview = listen(acceptors.preview, service, crate::http::Listener::Browser).await;
+        TlsDaemon {
+            _daemon: daemon,
+            _certs: certs,
+            authority,
+            api,
+            preview,
+        }
+    }
+
+    async fn get(
+        address: SocketAddr,
+        config: Arc<ClientConfig>,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<u16, String> {
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let stream = tokio_rustls::TlsConnector::from(config)
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|error| error.to_string())?;
+        tokio::spawn(connection);
+        let mut request = hyper::Request::get(path).header("host", "localhost");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = sender
+            .send_request(request.body(Empty::<Bytes>::new()).unwrap())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(response.status().as_u16())
+    }
+
+    #[tokio::test]
+    async fn over_tls_the_api_answers_with_the_token_and_refuses_without_it() {
+        let daemon = tls_daemon(false).await;
+        let trusting = daemon.authority.client_config(None);
+        assert_eq!(
+            get(daemon.api, trusting.clone(), "/v1/images", Some("token")).await,
+            Ok(200)
+        );
+        assert_eq!(
+            get(daemon.api, trusting.clone(), "/v1/images", None).await,
+            Ok(401)
+        );
+        assert_eq!(
+            get(daemon.api, trusting.clone(), "/v1/images", Some("other")).await,
+            Ok(401)
+        );
+        assert_eq!(
+            get(daemon.preview, trusting, "/healthz", None).await,
+            Ok(200)
+        );
+        let stranger = Authority::new("another CA").client_config(None);
+        let refused = get(daemon.api, stranger, "/v1/images", Some("token"))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("UnknownIssuer"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn without_tls_the_tcp_listener_speaks_plain_http_as_before() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = tcp.accept().await.unwrap();
+            crate::accept(
+                stream,
+                None,
+                service,
+                Arc::new(b"token".to_vec()),
+                crate::http::Listener::Api,
+            );
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let request = hyper::Request::get("/v1/images")
+            .header("authorization", "Bearer token")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        assert_eq!(sender.send_request(request).await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn plain_http_to_a_tls_listener_gets_no_answer() {
+        let daemon = tls_daemon(false).await;
+        let stream = tokio::net::TcpStream::connect(daemon.api).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let request = hyper::Request::get("/v1/images")
+            .header("authorization", "Bearer token")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        assert!(sender.send_request(request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn with_mutual_tls_only_clients_the_ca_signed_get_in_and_they_still_need_the_token() {
+        let daemon = tls_daemon(true).await;
+        let signed = daemon.authority.client();
+        let with = |leaf| daemon.authority.client_config(leaf);
+        assert_eq!(
+            get(daemon.api, with(Some(&signed)), "/v1/images", Some("token")).await,
+            Ok(200)
+        );
+        assert_eq!(
+            get(daemon.api, with(Some(&signed)), "/v1/images", None).await,
+            Ok(401)
+        );
+        let foreign = Authority::new("another CA").client();
+        assert!(
+            get(
+                daemon.api,
+                with(Some(&foreign)),
+                "/v1/images",
+                Some("token")
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            get(daemon.api, with(None), "/v1/images", Some("token"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            get(daemon.preview, with(None), "/healthz", None).await,
+            Ok(200)
+        );
+    }
 
     #[test]
     fn discovers_raw_disks_and_macos_image_directories() {
