@@ -91,6 +91,8 @@ export type Capacity = {
   maxRunningSource?: MaxRunningSource | undefined;
   macosRunning?: number | undefined;
   macosMaxRunning?: number | undefined;
+  memoryMibInUse?: number | undefined;
+  memoryMibBudget?: number | undefined;
   draining?: boolean | undefined;
   drainStrict?: boolean | undefined;
 };

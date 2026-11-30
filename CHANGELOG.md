@@ -4,6 +4,11 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `KUMOBAD_ADMIT_BY_MEMORY=1` admits sandboxes by the memory they ask for, not only by count. A start, a create with `start` and `/v1/run` are admitted while the memory of the sandboxes that run or boot, plus the new one, stays within the host's memory (or a lower cgroup limit) less `KUMOBAD_RESERVED_MEMORY_MIB`; otherwise they answer 429 `capacity` at once, before any disk is copied. `KUMOBAD_MAX_RUNNING` still caps the count. Waiting requests keep their order, so a large sandbox is not passed over by smaller ones, and a sandbox larger than the whole budget is refused with 400 at once. `GET /v1/capacity` and `kumoba.capacity()` in the TypeScript SDK report `memoryMibInUse` and, with the option on, `memoryMibBudget`; a fleet sums them.
+- Rust crate: `RuntimeConfig::memory_budget_mib` sets that budget, and `Capacity` has `memory_mib_in_use` and `memory_mib_budget`.
+
 ## [0.10.0] - 2026-11-30
 
 Upgrade notes: kumobad now refuses to start when `KUMOBAD_MAX_RUNNING` is neither a whole number from 1 to 1024 nor `auto` (it used to fall back to 4); `SIGHUP` reloads TLS files and tokens instead of stopping kumobad, sandbox VMs run in their own process group, so Ctrl-C stops them cleanly and closing the terminal of a foreground kumobad leaves it and its sandboxes running; add `KillMode=mixed` and `TimeoutStopSec=90` to a systemd unit so `systemctl stop` records `shutdown` rather than `crash` (see the service guide); while shutting down, kumobad answers create and start with 503 `unavailable`; and in the Rust crate `RuntimeConfig` has a new public field, `exit_sink`, so struct literals need `..Default::default()` or the field.

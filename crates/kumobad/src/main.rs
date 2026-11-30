@@ -41,6 +41,7 @@ struct Options {
     token_file: PathBuf,
     token_file_next: Option<PathBuf>,
     max_running: max_running::MaxRunning,
+    memory_budget: Option<max_running::MemoryBudget>,
     labels: BTreeMap<String, String>,
     drain: service::Drain,
 }
@@ -299,6 +300,10 @@ fn options() -> Result<Options, String> {
         token_file: token_file_or_default,
         token_file_next,
         max_running: max_running::resolve(|name| std::env::var_os(name), max_running::host_memory)?,
+        memory_budget: max_running::memory_budget(
+            |name| std::env::var_os(name),
+            max_running::host_memory,
+        )?,
         labels: host::host_labels(std::env::var_os("KUMOBAD_HOST_LABELS"))?,
         drain: drain_on_start(std::env::var("KUMOBAD_DRAIN_ON_START").ok().as_deref())?,
     })
@@ -488,6 +493,7 @@ async fn run() -> Result<(), String> {
         RuntimeConfig::for_host(&options.worker, options.state_dir.join("runtime"))
             .map_err(|error| error.to_string())?;
     runtime_config.max_running = options.max_running.value;
+    runtime_config.memory_budget_mib = options.memory_budget.map(|budget| budget.budget_mib);
     runtime_config.boot_timeout = Duration::from_secs(120);
     let store = kumoba::SecretStore::new();
     runtime_config.secret_store = Some(store.clone());
@@ -554,6 +560,9 @@ async fn run() -> Result<(), String> {
         "maxRunning": options.max_running.value,
         "maxRunningSource": options.max_running.source,
     });
+    if let Some(budget) = options.memory_budget {
+        ready["memoryBudget"] = serde_json::json!(budget);
+    }
     if let Some(mode) = listening.tls {
         ready["tls"] = serde_json::json!(mode);
     }

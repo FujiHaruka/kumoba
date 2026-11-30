@@ -1,3 +1,4 @@
+use crate::admission::{Admission, Need, Slot};
 use crate::{Error, Result, RuntimeConfig, Sandbox, SandboxConfig, SandboxId};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -10,12 +11,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) struct Inner {
     pub config: RuntimeConfig,
-    pub capacity: Arc<Semaphore>,
-    pub macos_capacity: Arc<Semaphore>,
+    pub admission: Arc<Admission>,
     pub _lock: File,
     pub authority: Option<Arc<crate::secret_https::Authority>>,
 }
@@ -37,61 +36,36 @@ impl Inner {
         store.validate_bindings(&config.secrets, policy)
     }
 
-    pub(crate) fn slots(
-        &self,
-        machine: bool,
-        reservation: Option<Reservation>,
-    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
-        let (running, reserved_machine) = match reservation {
-            Some(reservation) if Arc::ptr_eq(reservation.running.semaphore(), &self.capacity) => {
-                (reservation.running, reservation.machine)
-            }
-            Some(_) => {
-                return Err(Error::InvalidInput(
-                    "the reservation belongs to another runtime".into(),
-                ));
-            }
-            None => (free_slot(&self.capacity)?, None),
+    pub(crate) fn slot(&self, need: Need, reservation: Option<Reservation>) -> Result<Slot> {
+        let Some(Reservation { slot }) = reservation else {
+            return self.admission.try_admit(need);
         };
-        let machine = match (machine, reserved_machine) {
-            (false, _) => None,
-            (true, Some(permit)) => Some(permit),
-            (true, None) => Some(free_slot(&self.macos_capacity)?),
-        };
-        Ok((running, machine))
-    }
-}
-
-fn free_slot(semaphore: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
-    semaphore
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Error::Capacity)
-}
-
-async fn slot_by(
-    semaphore: &Arc<Semaphore>,
-    deadline: tokio::time::Instant,
-) -> Result<OwnedSemaphorePermit> {
-    if let Ok(permit) = free_slot(semaphore) {
-        return Ok(permit);
-    }
-    match tokio::time::timeout_at(deadline, semaphore.clone().acquire_owned()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        _ => Err(Error::Capacity),
+        if !slot.belongs_to(&self.admission) {
+            return Err(Error::InvalidInput(
+                "the reservation belongs to another runtime".into(),
+            ));
+        }
+        let held = slot.need();
+        if held.macos != need.macos || held.memory_mib < need.memory_mib {
+            return Err(Error::InvalidInput(
+                "the reservation does not cover this sandbox's kind and memory".into(),
+            ));
+        }
+        Ok(slot)
     }
 }
 
 #[must_use = "a reservation holds a running slot until it is dropped or a start takes it"]
 pub struct Reservation {
-    running: OwnedSemaphorePermit,
-    machine: Option<OwnedSemaphorePermit>,
+    slot: Slot,
 }
 
 impl std::fmt::Debug for Reservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let need = self.slot.need();
         f.debug_struct("Reservation")
-            .field("macos", &self.machine.is_some())
+            .field("macos", &need.macos)
+            .field("memory_mib", &need.memory_mib)
             .finish()
     }
 }
@@ -102,6 +76,8 @@ pub struct Capacity {
     pub max_running: usize,
     pub macos_running: usize,
     pub macos_max_running: usize,
+    pub memory_mib_in_use: u64,
+    pub memory_mib_budget: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -133,6 +109,12 @@ pub(crate) fn is_machine(directory: &Path) -> bool {
     directory.join("machine.json").is_file()
 }
 
+fn machine_shape(directory: &Path) -> Result<MachineShape> {
+    Ok(serde_json::from_reader(File::open(
+        directory.join("machine.json"),
+    )?)?)
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Manifest {
     pub version: u32,
@@ -159,6 +141,14 @@ impl Runtime {
                 "capacity and timeouts must be positive".into(),
             ));
         }
+        if let Some(budget) = config.memory_budget_mib
+            && budget < u64::from(*crate::SANDBOX_MEMORY_MIB.start())
+        {
+            return Err(Error::InvalidInput(format!(
+                "a memory budget of {budget} MiB holds no sandbox; the smallest takes {} MiB",
+                crate::SANDBOX_MEMORY_MIB.start()
+            )));
+        }
         config.worker = std::fs::canonicalize(&config.worker)?;
         config.library = std::fs::canonicalize(&config.library)?;
         config.firmware = std::fs::canonicalize(&config.firmware)?;
@@ -181,7 +171,8 @@ impl Runtime {
                 remove_trash(&entry.path())?;
             }
         }
-        let capacity = Arc::new(Semaphore::new(config.max_running));
+        let admission =
+            Admission::new(config.max_running, MACOS_VM_LIMIT, config.memory_budget_mib);
         let authority = config
             .secret_store
             .as_ref()
@@ -191,8 +182,7 @@ impl Runtime {
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
-                capacity,
-                macos_capacity: Arc::new(Semaphore::new(MACOS_VM_LIMIT)),
+                admission,
                 _lock: lock,
                 authority,
             }),
@@ -207,38 +197,30 @@ impl Runtime {
         config.validate()?;
         self.inner.validate_secrets(config)?;
         let deadline = tokio::time::Instant::now() + wait;
-        if !is_machine(&config.image) {
-            let running = slot_by(&self.inner.capacity, deadline).await?;
-            return Ok(Reservation {
-                running,
-                machine: None,
-            });
-        }
-        loop {
-            let running = slot_by(&self.inner.capacity, deadline).await?;
-            if let Ok(machine) = free_slot(&self.inner.macos_capacity) {
-                return Ok(Reservation {
-                    running,
-                    machine: Some(machine),
-                });
+        let need = if is_machine(&config.image) {
+            Need {
+                memory_mib: machine_shape(&config.image)?.memory_mib.into(),
+                macos: true,
             }
-            drop(running);
-            let machine = slot_by(&self.inner.macos_capacity, deadline).await?;
-            if let Ok(running) = free_slot(&self.inner.capacity) {
-                return Ok(Reservation {
-                    running,
-                    machine: Some(machine),
-                });
+        } else {
+            Need {
+                memory_mib: config.memory_mib.into(),
+                macos: false,
             }
-        }
+        };
+        let slot = self.inner.admission.admit(need, deadline).await?;
+        Ok(Reservation { slot })
     }
 
     pub fn capacity(&self) -> Capacity {
+        let usage = self.inner.admission.usage();
         Capacity {
-            running: self.inner.config.max_running - self.inner.capacity.available_permits(),
+            running: usage.running,
             max_running: self.inner.config.max_running,
-            macos_running: MACOS_VM_LIMIT - self.inner.macos_capacity.available_permits(),
+            macos_running: usage.macos,
             macos_max_running: MACOS_VM_LIMIT,
+            memory_mib_in_use: usage.memory_mib,
+            memory_mib_budget: self.inner.admission.budget_mib(),
         }
     }
 
@@ -276,12 +258,12 @@ impl Runtime {
                         "host mounts are not supported in macOS sandboxes yet".into(),
                     ));
                 }
-                let shape: MachineShape =
-                    serde_json::from_reader(File::open(source.join("machine.json"))?)?;
+                let shape = machine_shape(&source)?;
                 config.vcpus = shape.cpus;
                 config.memory_mib = shape.memory_mib;
                 config.validate()?;
             }
+            inner.admission.check(config.memory_mib.into())?;
             let id = SandboxId(uuid::Uuid::new_v4());
             let parent = inner.config.state_dir.join("sandboxes");
             let staging = tempfile::Builder::new()

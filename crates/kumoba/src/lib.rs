@@ -1,3 +1,4 @@
+mod admission;
 mod agent;
 pub use agent::{Agent, ShellReceiver, ShellSender, Upload};
 pub use kumoba_protocol::{ShellInput, ShellOutput};

@@ -26,9 +26,17 @@ struct TestHost {
 
 impl TestHost {
     async fn new(max_running: usize, labels: &[(&str, &str)]) -> Self {
+        Self::within(max_running, labels, None).await
+    }
+
+    async fn within(
+        max_running: usize,
+        labels: &[(&str, &str)],
+        memory_budget_mib: Option<u64>,
+    ) -> Self {
         let daemon = Daemon::new();
         let runtime = daemon
-            .runtime_with(Duration::from_millis(300), max_running)
+            .runtime_within(Duration::from_millis(300), max_running, memory_budget_mib)
             .await;
         let labels = labels
             .iter()
@@ -514,6 +522,29 @@ async fn a_host_that_stops_answering_is_host_unavailable_while_the_other_works()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn capacity_sums_memory_budgets_only_when_every_host_has_one() {
+    let small = TestHost::within(4, &[], Some(4096)).await;
+    let large = TestHost::within(4, &[], Some(8192)).await;
+    let unbounded = TestHost::new(4, &[]).await;
+    let _held = (hold(&small, 1), hold(&unbounded, 1));
+    let mut fleet = TestFleet::new(&[small.new_host(None), large.new_host(None)]).await;
+    let (_, _, capacity) = fleet.call("GET", "/v1/capacity", Value::Null).await;
+    assert_eq!(
+        (
+            capacity["memoryMibInUse"].clone(),
+            capacity["memoryMibBudget"].clone()
+        ),
+        (512.into(), 12288.into())
+    );
+    let mut fleet = TestFleet::new(&[small.new_host(None), unbounded.new_host(None)]).await;
+    let (_, _, capacity) = fleet.call("GET", "/v1/capacity", Value::Null).await;
+    assert_eq!(capacity["memoryMibInUse"], 1024);
+    assert!(capacity.get("memoryMibBudget").is_none(), "{capacity}");
+    let listed = capacity["hosts"].as_array().unwrap();
+    assert!(listed.iter().any(|host| host["memoryMibBudget"] == 4096));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reads_merge_across_hosts() {
     let first = TestHost::new(2, &[]).await;
     let second = TestHost::new(3, &[]).await;
@@ -550,6 +581,8 @@ async fn reads_merge_across_hosts() {
         (capacity["running"].clone(), capacity["maxRunning"].clone()),
         (1.into(), 5.into())
     );
+    assert_eq!(capacity["memoryMibInUse"], 512);
+    assert!(capacity.get("memoryMibBudget").is_none(), "{capacity}");
     assert_eq!(capacity["draining"], false);
     assert_eq!(capacity["hosts"].as_array().unwrap().len(), 2);
     let (_, _, images) = fleet.call("GET", "/v1/images", Value::Null).await;
