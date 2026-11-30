@@ -562,7 +562,6 @@ describe("Sandbox extras", () => {
 
   it("drives the desktop helper and returns screenshot bytes", async () => {
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
-    let hasStream = true;
     fake.onExec = (call) => {
       const command = call.argv[2] ?? "";
       const args = [...command.matchAll(/'([^']*)'/g)].map((match) => match[1] ?? "");
@@ -574,8 +573,7 @@ describe("Sandbox extras", () => {
         return { stdout: '{"displays":[{"isActive":true,"width":1024,"height":768}]}\n' };
       if (args[0] === "start")
         return { stdout: '{"xvfb":true,"xfce4":true,"x11vnc":true,"novnc":true}\n' };
-      if (args[0] === "status" && hasStream) return { stdout: '{"running":true}\n' };
-      if (args[0] === "status") return { stdout: "", exitCode: 1 };
+      if (args[0] === "status") return { stdout: '{"running":true}\n' };
       return { stdout: "" };
     };
     const sandbox = await kumoba.create({ user: "kumoba" });
@@ -590,20 +588,17 @@ describe("Sandbox extras", () => {
         "/usr/local/bin/kumoba-desktop 'hotkey' 'ctrl+l'",
       ])
     );
+    fake.desktopRequests.length = 0;
     expect(await sandbox.desktop.liveView()).toMatchObject({
-      path: "/v1/preview/token-6090/",
-      url: "http://127.0.0.1:7789/v1/preview/token-6090/",
+      path: "/v1/preview/token-host/",
+      url: "http://127.0.0.1:7789/v1/preview/token-host/",
       viewer: "stream",
     });
-    expect(await sandbox.desktop.liveView({ viewer: "vnc" })).toMatchObject({
-      path: "/v1/preview/token-6080/",
-      viewer: "vnc",
-    });
-    hasStream = false;
-    expect(await sandbox.desktop.liveView()).toMatchObject({
-      path: "/v1/preview/token-6080/",
-      viewer: "vnc",
-    });
+    await sandbox.desktop.liveView({ viewer: "vnc", ttlSeconds: 60 });
+    expect(fake.desktopRequests).toEqual([
+      { ttlSeconds: 600, user: "kumoba" },
+      { ttlSeconds: 60, viewer: "vnc", user: "kumoba" },
+    ]);
   });
 
   it("raises a KumobaError when the desktop helper prints something unexpected", async () => {
@@ -646,7 +641,7 @@ describe("Desktop.liveView watchOnly", () => {
       url: "http://127.0.0.1:7789/v1/preview/token-watch/",
       viewer: "stream",
     });
-    expect(await sandbox.desktop.liveView()).toMatchObject({ path: "/v1/preview/token-6090/" });
+    expect(await sandbox.desktop.liveView()).toMatchObject({ path: "/v1/preview/token-host/" });
   });
 
   it("refuses rather than hand back a link that controls the desktop", async () => {

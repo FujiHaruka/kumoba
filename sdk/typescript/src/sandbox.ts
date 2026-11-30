@@ -47,7 +47,6 @@ export class Sandbox implements AsyncDisposable {
     this.desktop = new Desktop(
       async (command, options) => this.run(command, options),
       this.files,
-      async (port, options) => this.expose(port, options),
       async (options) => {
         const view = await context.api.desktop(
           this.id,

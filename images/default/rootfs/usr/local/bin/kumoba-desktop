@@ -17,7 +17,7 @@ VIEW = "/usr/local/bin/kumoba-view"
 STATE = Path.home() / ".kumoba-desktop"
 VIEW_TOKEN = STATE / "view.token"
 WATCH_TOKEN = STATE / "view-watch.token"
-HANDED_OVER = {"KUMOBA_DESKTOP_VIEW_TOKEN": VIEW_TOKEN, "KUMOBA_DESKTOP_WATCH_TOKEN": WATCH_TOKEN}
+HANDED_OVER = "KUMOBA_DESKTOP_VIEW_TOKENS"
 TOKEN_FLAGS = ["--token-file", str(VIEW_TOKEN), "--watch-token-file", str(WATCH_TOKEN)]
 PROCESSES = {
     "xvfb": ["Xvfb", DISPLAY, "-screen", "0", f"{WIDTH}x{HEIGHT}x24", "-ac", "-nolisten", "tcp"],
@@ -54,7 +54,7 @@ BUTTONS = {"left": "1", "middle": "2", "right": "3"}
 
 def env():
     values = dict(os.environ, DISPLAY=DISPLAY)
-    for name in ["KUMOBA_VIEW_TOKEN", "KUMOBA_VIEW_WATCH_TOKEN", *HANDED_OVER]:
+    for name in ["KUMOBA_VIEW_TOKEN", "KUMOBA_VIEW_WATCH_TOKEN", HANDED_OVER]:
         values.pop(name, None)
     bus = STATE / "dbus.env"
     if bus.is_file():
@@ -69,19 +69,44 @@ def running(name):
     return subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", PATTERNS[name]], capture_output=True).returncode == 0
 
 
+TOKENS = None
+
+
 def handed():
-    tokens = {path: os.environ.get(name, "") for name, path in HANDED_OVER.items()}
-    return tokens if all(tokens.values()) else None
+    global TOKENS
+    if TOKENS is None:
+        lines = sys.stdin.read().split() if os.environ.get(HANDED_OVER) == "stdin" else []
+        TOKENS = dict(zip([VIEW_TOKEN, WATCH_TOKEN], lines)) if len(lines) == 2 else {}
+    return TOKENS
 
 
 def command(name):
     return PROCESSES[name] + (TOKEN_FLAGS if name == "view" and handed() else [])
 
 
+def listening_sockets():
+    address = f"0100007F:{VIEW_PORT:04X}"
+    try:
+        rows = Path("/proc/net/tcp").read_text().splitlines()[1:]
+    except OSError:
+        return set()
+    return {f"socket:[{row.split()[9]}]" for row in rows if row.split()[1:4:2] == [address, "0A"]}
+
+
 def watching():
-    return VIEW_TOKEN.is_file() and WATCH_TOKEN.is_file() and subprocess.run(
-        ["pgrep", "-u", str(os.getuid()), "-f", " ".join(PROCESSES["view"] + TOKEN_FLAGS)], capture_output=True
-    ).returncode == 0
+    if not (VIEW_TOKEN.is_file() and WATCH_TOKEN.is_file()):
+        return False
+    found = subprocess.run(
+        ["pgrep", "-u", str(os.getuid()), "-f", " ".join(PROCESSES["view"] + TOKEN_FLAGS)], capture_output=True, text=True
+    )
+    sockets = listening_sockets()
+    for pid in found.stdout.split():
+        try:
+            if any(os.readlink(fd) in sockets for fd in Path(f"/proc/{pid}/fd").iterdir()):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def take_tokens():
@@ -121,6 +146,18 @@ def display_ready():
     return subprocess.run(["xdpyinfo"], env=env(), capture_output=True).returncode == 0
 
 
+def accessibility_bus_ready():
+    try:
+        reply = subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
+             "--method", "org.a11y.Bus.GetAddress", "--timeout", "5"],
+            env=env(), capture_output=True, text=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return reply.returncode == 0 and "unix:" in reply.stdout
+
+
 def start_process(name):
     if name == "xvfb":
         if not running("xvfb"):
@@ -140,6 +177,8 @@ def start_process(name):
         (STATE / "dbus.env").write_text("".join(f"{k}={v}\n" for k, v in pairs.items()) + "NO_AT_BRIDGE=0\nGTK_MODULES=gail:atk-bridge\n")
         if shutil.which("gsettings"):
             subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "toolkit-accessibility", "true"], env=env(), capture_output=True)
+        if shutil.which("gdbus") and not wait_for(accessibility_bus_ready, 15):
+            print("kumoba-desktop: the accessibility bus did not start; the accessibility tree may be empty", file=sys.stderr)
     spawn(name)
     wait_for(lambda: running(name), 10)
 
@@ -158,6 +197,8 @@ def start():
     for name in names:
         if not running(name):
             start_process(name)
+    if viewing and handed():
+        wait_for(watching, 10)
     print(json.dumps({**{name: running(name) for name in PROCESSES}, "watch": watching()}))
 
 

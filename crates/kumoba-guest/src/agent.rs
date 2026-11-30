@@ -101,7 +101,7 @@ pub(crate) async fn serve(
                 {
                     Ok(Ok(mut tcp)) => {
                         reply(stream, &Response::Connected).await?;
-                        tokio::io::copy_bidirectional(stream, &mut tcp).await?;
+                        crate::tunnel::relay(stream, &mut tcp, crate::tunnel::LIMITS).await?;
                     }
                     other => {
                         reply(
