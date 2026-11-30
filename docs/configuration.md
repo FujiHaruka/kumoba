@@ -29,15 +29,17 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_UPSTREAM_PROXY_CONNECT` | `address` | What the proxy `CONNECT` names: the checked `address`, or the `host` name |
 | `KUMOBAD_LIBKRUN`, `KUMOBAD_LIBKRUNFW` | `../lib` next to `kumobad`, then the system | libkrun and its firmware |
 
+Each listener (the Unix socket, the API and the preview listener) serves at most an eighth of kumobad's open-file limit in connections at once, between 8 and 1024, so a flood on one listener leaves the others and the files sandboxes need alone. kumobad raises its soft open-file limit to the hard limit at startup; raise the hard limit (`ulimit -Hn`, or `LimitNOFILE=` in a systemd unit) for more. A shell, live view or WebSocket holds its connection until it closes, and further connections wait until one closes. A client has 30 s to send a request's headers, a connection with no request in progress is closed after 30 s, and a TLS handshake must finish within 10 s.
+
 ## Clients (CLI and SDK)
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock` | The daemon: `unix:///path`, `http://127.0.0.1:port`, or `https://host:port` for one on another machine |
+| `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock` | The daemon: `unix:///path`, `http://127.0.0.1:port` (loopback or `localhost` only), or `https://host:port` for one on another machine |
 | `KUMOBA_TOKEN` | contents of `KUMOBA_TOKEN_FILE` | Bearer token |
 | `KUMOBA_TOKEN_FILE` | `$KUMOBA_HOME/token` | File holding the token |
 | `KUMOBA_CA_FILE` | the public CAs | PEM CA certificates to trust for an `https://` daemon instead of the public ones |
-| `KUMOBA_CERT_FILE`, `KUMOBA_KEY_FILE` | none | PEM client certificate and key, for a daemon that requires mutual TLS |
+| `KUMOBA_CERT_FILE`, `KUMOBA_KEY_FILE` | none | PEM client certificate and key, for a daemon that requires mutual TLS. These three apply only to an `https://` URL; with another URL the client stops with an error |
 | `KUMOBA_PUBLIC_URL` | none | SDK only: base URL browsers reach the preview listener at, used for `expose()` and `liveView()` links instead of the daemon's own |
 | `KUMOBA_USER` | the image's default user | SDK only: guest user for commands and files |
 

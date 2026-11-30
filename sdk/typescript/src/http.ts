@@ -5,6 +5,7 @@ import {
   type RequestOptions,
 } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { isIP } from "node:net";
 import { type Duplex, Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
@@ -90,8 +91,23 @@ export function parseEndpoint(url: string): Endpoint {
     );
   }
   const host = parsed.hostname.replace(/^\[(.*)\]$/, "$1");
-  if (parsed.protocol === "http:") return { host, port: Number(parsed.port || 80) };
-  return { host, port: Number(parsed.port || 443), secure: true };
+  if (parsed.protocol === "https:") return { host, port: Number(parsed.port || 443), secure: true };
+  if (!loopback(host)) {
+    throw new KumobaError(
+      `kumobad URL ${url} would send the token unencrypted to another machine: use https://host:port, or http:// only to 127.0.0.1 or localhost`,
+      { code: "config_invalid" }
+    );
+  }
+  return { host, port: Number(parsed.port || 80) };
+}
+
+function loopback(host: string): boolean {
+  if (host === "localhost" || host === "::1") return true;
+  return isIP(host) === 4 && host.startsWith("127.");
+}
+
+export function isSecure(endpoint: Endpoint): boolean {
+  return "host" in endpoint && endpoint.secure === true;
 }
 
 export async function readBody(
@@ -173,6 +189,13 @@ export class Http {
     private readonly tls: TlsOptions = {}
   ) {
     this.endpoint = parseEndpoint(url);
+    const given = (["ca", "cert", "key"] as const).find((name) => tls[name] !== undefined);
+    if (given && !isSecure(this.endpoint)) {
+      throw new KumobaError(
+        `\`${given}\` applies only to an https:// kumobad URL, and the URL is ${url}`,
+        { code: "config_invalid" }
+      );
+    }
   }
 
   private request(options: RequestOptions): ClientRequest {

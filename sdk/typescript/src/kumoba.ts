@@ -3,7 +3,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Api, toInfo } from "./api.js";
 import { KumobaError } from "./errors.js";
-import { CLEANUP_TIMEOUT_MS, deadline, type TlsOptions, withDeadline } from "./http.js";
+import {
+  CLEANUP_TIMEOUT_MS,
+  deadline,
+  isSecure,
+  parseEndpoint,
+  type TlsOptions,
+  withDeadline,
+} from "./http.js";
 import { toNetwork } from "./network.js";
 import { collectRun, execRequest, Sandbox, type SandboxContext } from "./sandbox.js";
 import type {
@@ -103,13 +110,22 @@ export function resolveOptions(options: KumobaOptions): ResolvedOptions {
   const publicUrl =
     options.publicUrl ?? (options.url === undefined ? env.KUMOBA_PUBLIC_URL : undefined);
   const defaultUser = options.defaultUser ?? env.KUMOBA_USER;
-  const tls: TlsOptions = url.startsWith("https://")
-    ? {
-        ca: pemFile(options.ca, "KUMOBA_CA_FILE", env),
-        cert: pemFile(options.cert, "KUMOBA_CERT_FILE", env),
-        key: pemFile(options.key, "KUMOBA_KEY_FILE", env),
-      }
-    : {};
+  if (!isSecure(parseEndpoint(url))) {
+    const variable = ["KUMOBA_CA_FILE", "KUMOBA_CERT_FILE", "KUMOBA_KEY_FILE"].find(
+      (name) => env[name]
+    );
+    if (variable) {
+      throw new KumobaError(
+        `${variable} is set, but it applies only to an https:// kumobad URL, and the URL is ${url}: use https:// or unset ${variable}`,
+        { code: "config_invalid" }
+      );
+    }
+  }
+  const tls: TlsOptions = {
+    ca: pemFile(options.ca, "KUMOBA_CA_FILE", env),
+    cert: pemFile(options.cert, "KUMOBA_CERT_FILE", env),
+    key: pemFile(options.key, "KUMOBA_KEY_FILE", env),
+  };
   if ((tls.cert === undefined) !== (tls.key === undefined)) {
     throw new KumobaError(
       "A client certificate needs both cert and key (KUMOBA_CERT_FILE and KUMOBA_KEY_FILE)",
