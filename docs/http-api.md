@@ -36,9 +36,15 @@ Earlier releases answered these three preview failures with `internal`. Later re
 
 ## Capacity
 
-`GET /v1/capacity` → `{"running": 3, "maxRunning": 4}`
+`GET /v1/capacity` → `{"running": 3, "maxRunning": 4, "maxRunningSource": {"mode": "fixed"}}`
 
-`running` counts the running slots in use: sandboxes that run, boot, or have a slot held for a create with `start` that is still copying its disk. `maxRunning` is `KUMOBAD_MAX_RUNNING`. On a Mac the reply also has `macosRunning` and `macosMaxRunning` for macOS sandboxes, which take a slot of each kind. Use it to wait or queue instead of creating blindly; the numbers can change before your next call, so a create can still answer 429.
+`running` counts the running slots in use: sandboxes that run, boot, or have a slot held for a create with `start` that is still copying its disk. `maxRunning` is the limit `KUMOBAD_MAX_RUNNING` sets, and `maxRunningSource` says how kumobad got it: `{"mode": "fixed"}` for a number or the default, or for `auto`
+
+```json
+{"mode": "auto", "hostMemoryMib": 65536, "memoryFrom": "host", "reservedMib": 2048, "sandboxMib": 8192}
+```
+
+where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` (a lower cgroup memory limit on Linux), and `reservedMib` and `sandboxMib` are `KUMOBAD_RESERVED_MEMORY_MIB` and `KUMOBAD_SANDBOX_MEMORY_MIB`. kumobad 0.9 leaves `maxRunningSource` out. On a Mac the reply also has `macosRunning` and `macosMaxRunning` for macOS sandboxes, which take a slot of each kind. Use it to wait or queue instead of creating blindly; the numbers can change before your next call, so a create can still answer 429.
 
 ## Host info
 
@@ -64,7 +70,7 @@ Earlier releases answered these three preview failures with `internal`. Later re
 - `hostId` is made once and kept in `KUMOBAD_STATE_DIR/host-id`, beside the sandboxes it names, so it survives restarts and upgrades and changes only with the state directory. It is lowercase letters, digits and `-`, never `.`. An admin may write their own id into that file; kumobad refuses to start if the file holds anything else. A copy of the state directory carries the id with it, so two hosts made from one VM or machine image that already ran kumobad, or from an rsync of the directory, report the same `hostId`. Leave `KUMOBAD_STATE_DIR` out of images you clone, or delete `host-id` before imaging, and each host makes its own on first start.
 - `version` is the kumoba version and `guestProtocolVersion` the guest agent protocol it speaks, so a client can refuse a host it does not support.
 - Each image's `digest` is `sha256:` of its disk file, or for a macOS image directory of the lines `<file> <sha256>` for `root.raw`, `aux.img` and `machine.json` in that order. kumobad hashes images one at a time in the background: every image when it starts, and an image whose files changed (size, modification or change time) on the next `/v1/info` after the change. It keeps the results in `KUMOBAD_STATE_DIR/image-digests.json`, so a restart does not hash again. `digest` is `null` while the image is being hashed or waits behind other images, and while its files are missing.
-- `platform.hypervisor` is `kvm` on Linux and `hvf` (Hypervisor.framework) on a Mac; `hypervisorAvailable` says whether kumobad can use it right now (`/dev/kvm` opens for reading and writing, or `kern.hv_support` is 1). `cpus` counts the CPUs kumobad may run on and `memoryMib` the host's physical memory.
+- `platform.hypervisor` is `kvm` on Linux and `hvf` (Hypervisor.framework) on a Mac; `hypervisorAvailable` says whether kumobad can use it right now (`/dev/kvm` opens for reading and writing, or `kern.hv_support` is 1). `cpus` counts the CPUs kumobad may run on and `memoryMib` the memory it may use: the host's, or on Linux a lower cgroup limit, as `KUMOBAD_MAX_RUNNING=auto` counts it.
 - `limits.maxRunning` is `KUMOBAD_MAX_RUNNING`; on a Mac `limits.macosMaxRunning` is the two-VM limit for macOS sandboxes. `defaults` is what a create without `cpu` or `memoryMib` gets, and `max` the most a create accepts. A macOS image ignores both: its sandboxes get the CPUs and memory its `machine.json` sets.
 - `labels` come from `KUMOBAD_HOST_LABELS`.
 

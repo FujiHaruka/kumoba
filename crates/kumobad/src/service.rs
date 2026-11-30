@@ -246,6 +246,7 @@ pub struct ServiceConfig {
     pub state_dir: PathBuf,
     pub images: BTreeMap<String, PathBuf>,
     pub view: PathBuf,
+    pub max_running_source: crate::max_running::Source,
     pub labels: BTreeMap<String, String>,
 }
 
@@ -487,6 +488,10 @@ impl Service {
             .map(|base| format!("{base}{path}"))
     }
 
+    pub fn max_running_source(&self) -> crate::max_running::Source {
+        self.config.max_running_source
+    }
+
     pub fn image_names(&self) -> Vec<String> {
         self.config.images.keys().cloned().collect()
     }
@@ -517,8 +522,8 @@ impl Service {
                     memory_mib: crate::model::DEFAULT_MEMORY_MIB,
                 },
                 max: Shape {
-                    cpu: *kumoba_protocol::VCPU_RANGE.end(),
-                    memory_mib: *kumoba_protocol::MEMORY_MIB_RANGE.end(),
+                    cpu: *kumoba::SANDBOX_VCPUS.end(),
+                    memory_mib: *kumoba::SANDBOX_MEMORY_MIB.end(),
                 },
             },
             labels: self.config.labels.clone(),
@@ -1168,6 +1173,7 @@ mod tests {
                 state_dir: root.join("daemon"),
                 images: BTreeMap::from([("test".to_string(), root.join("image.raw"))]),
                 view: root.join("kumoba-view"),
+                max_running_source: crate::max_running::Source::Fixed,
                 labels: BTreeMap::new(),
             },
             receiver,

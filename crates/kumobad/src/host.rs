@@ -128,20 +128,6 @@ fn hypervisor() -> (&'static str, bool) {
     ("kvm", usable)
 }
 
-#[cfg(target_os = "macos")]
-fn memory_bytes() -> u64 {
-    sysctl::<u64>(c"hw.memsize").unwrap_or(0)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn memory_bytes() -> u64 {
-    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    u64::try_from(pages)
-        .unwrap_or(0)
-        .saturating_mul(u64::try_from(size).unwrap_or(0))
-}
-
 pub fn platform() -> Platform {
     let (hypervisor, hypervisor_available) = hypervisor();
     Platform {
@@ -150,7 +136,7 @@ pub fn platform() -> Platform {
         hypervisor,
         hypervisor_available,
         cpus: std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
-        memory_mib: memory_bytes() / (1024 * 1024),
+        memory_mib: crate::max_running::host_memory().map_or(0, |memory| memory.mib),
     }
 }
 

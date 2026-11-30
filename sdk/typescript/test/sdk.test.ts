@@ -202,6 +202,31 @@ describe("running capacity", () => {
     expect(await kumoba.capacity()).toEqual({ running: 1, maxRunning: 3 });
   });
 
+  it("says how an automatic limit was derived", async () => {
+    const source = {
+      mode: "auto",
+      hostMemoryMib: 65536,
+      memoryFrom: "cgroup",
+      reservedMib: 2048,
+      sandboxMib: 8192,
+    } as const;
+    fake.maxRunning = 7;
+    fake.maxRunningSource = source;
+    expect(await kumoba.capacity()).toEqual({
+      running: 0,
+      maxRunning: 7,
+      maxRunningSource: source,
+    });
+    fake.maxRunningSource = { mode: "fixed" };
+    expect((await kumoba.capacity()).maxRunningSource).toEqual({ mode: "fixed" });
+  });
+
+  it("reads the limit when the daemon reports a derivation it does not know", async () => {
+    fake.maxRunning = 5;
+    fake.maxRunningSource = { mode: "fleet", hosts: 3 };
+    expect(await kumoba.capacity()).toEqual({ running: 0, maxRunning: 5 });
+  });
+
   it("asks only for a stopped sandbox when start is false", async () => {
     await kumoba.create({ start: false });
     expect(fake.createBodies[0]).not.toHaveProperty("start");
