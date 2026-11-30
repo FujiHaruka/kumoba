@@ -20,7 +20,9 @@ pub struct NetworkSpec {
     )]
     pub mode: NetworkMode,
     #[serde(default)]
-    #[schemars(description = "Hosts an allowlist permits; *.example.com matches subdomains")]
+    #[schemars(
+        description = "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port"
+    )]
     pub hosts: Vec<String>,
 }
 
