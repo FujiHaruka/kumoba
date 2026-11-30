@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- Guest agent: file reads, writes and uploads check what the path is before opening it, so a device such as `/dev/watchdog` or a tape drive, a FIFO or a socket is refused without being opened, and a terminal can no longer become the agent's controlling terminal. A socket on a macOS guest is refused with `only regular files are supported` instead of `Operation not supported on socket`.
+
 ## [0.7.1] - 2026-11-26
 
 ### Changed
