@@ -10,6 +10,7 @@ use std::time::Duration;
 pub const PREFIX: &str = "kfp1.";
 const DEFAULT_NAME: &str = "kumobad-fleet";
 const REPLY_LIMIT: usize = 64 * 1024;
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +56,29 @@ pub struct Paired {
     pub not_after_ms: u64,
 }
 
+impl Paired {
+    pub fn describe(&self) -> String {
+        let parsed = self.credentials.cert_pem.as_deref().and_then(|pem| {
+            let (_, pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).ok()?;
+            let certificate = pem.parse_x509().ok()?;
+            let name = certificate
+                .subject()
+                .iter_common_name()
+                .next()
+                .and_then(|name| name.as_str().ok())
+                .unwrap_or("")
+                .to_string();
+            Some((name, certificate.raw_serial_as_string()))
+        });
+        match parsed {
+            Some((name, serial)) => {
+                format!("client certificate CN={name} serial {serial}")
+            }
+            None => "a client certificate".into(),
+        }
+    }
+}
+
 fn refusal(status: u16, reply: &Value) -> String {
     let message = reply["message"].as_str().unwrap_or("");
     match (status, reply["error"].as_str()) {
@@ -77,6 +101,20 @@ fn refusal(status: u16, reply: &Value) -> String {
 }
 
 pub async fn pair(code: &Code, url: &str, name: Option<&str>) -> Result<Paired, String> {
+    pair_within(code, url, name, REPLY_TIMEOUT).await
+}
+
+pub async fn pair_within(
+    code: &Code,
+    url: &str,
+    name: Option<&str>,
+    timeout: Duration,
+) -> Result<Paired, String> {
+    if !url.starts_with("https://") {
+        return Err(format!(
+            "{url}: pairing needs an https:// URL, since the code's fingerprint is checked only over TLS"
+        ));
+    }
     let name = name.unwrap_or(DEFAULT_NAME);
     if !valid_name(name) {
         return Err(format!(
@@ -108,16 +146,29 @@ pub async fn pair(code: &Code, url: &str, name: Option<&str>) -> Result<Paired, 
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
         .map_err(|error| error.to_string())?;
-    let response = tokio::time::timeout(Duration::from_secs(30), sender.send_request(request))
+    let exchange = async {
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|error| format!("the pairing request to {url} failed: {error}"))?;
+        let status = response.status().as_u16();
+        let bytes = Limited::new(response.into_body(), REPLY_LIMIT)
+            .collect()
+            .await
+            .map_err(|error| {
+                format!("the pairing reply from {url} broke off or is too large: {error}")
+            })?
+            .to_bytes();
+        Ok::<_, String>((status, bytes))
+    };
+    let (status, bytes) = tokio::time::timeout(timeout, exchange)
         .await
-        .map_err(|_| format!("{url} did not answer the pairing request"))?
-        .map_err(|error| format!("the pairing request to {url} failed: {error}"))?;
-    let status = response.status().as_u16();
-    let bytes = Limited::new(response.into_body(), REPLY_LIMIT)
-        .collect()
-        .await
-        .map_err(|error| format!("the pairing reply from {url} broke off: {error}"))?
-        .to_bytes();
+        .map_err(|_| {
+            format!(
+                "{url} did not finish answering the pairing request within {} s",
+                timeout.as_secs_f32()
+            )
+        })??;
     let reply: Value = serde_json::from_slice(&bytes)
         .map_err(|_| format!("{url} sent an unreadable pairing reply (HTTP {status})"))?;
     if status != 200 {
@@ -134,7 +185,7 @@ pub async fn pair(code: &Code, url: &str, name: Option<&str>) -> Result<Paired, 
         not_after_ms: reply["notAfterMs"].as_u64().unwrap_or(0),
         credentials: Credentials {
             token: field("token")?,
-            ca_pem: Some(field("caCertificate")?),
+            ca_pem: None,
             fingerprint: Some(code.fingerprint.clone()),
             cert_pem: Some(field("certificate")?),
             key_pem: Some(key.serialize_pem()),

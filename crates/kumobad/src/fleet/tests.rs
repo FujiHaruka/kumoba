@@ -1283,22 +1283,35 @@ async fn the_event_feed_reads_every_host_with_one_cursor() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_macos_image_goes_to_the_host_with_a_free_macos_slot() {
-    let info = |id: &str, macos_running: u64| {
+    let host = |id: &str, kind: Option<&str>, running: u64, max: u64, macos_running: u64| {
+        let mut image = json!({"name": "macos"});
+        if let Some(kind) = kind {
+            image["kind"] = kind.into();
+        }
         (
+            id.to_string(),
             json!({
                 "hostId": id, "version": super::health::VERSION, "labels": {}, "draining": false,
-                "images": [{"name": "macos", "kind": "macos"}]
+                "images": [image]
             }),
-            macos_running,
+            json!({
+                "running": running, "maxRunning": max,
+                "macosRunning": macos_running, "macosMaxRunning": 2
+            }),
         )
     };
     let mut hosts = Vec::new();
     let mut dirs = Vec::new();
-    for (id, (info, macos_running)) in [("busy", info("busy", 2)), ("idle", info("idle", 0))] {
-        let (socket, dir) = macos_host(info, macos_running).await;
+    for (id, info, capacity) in [
+        host("busy", Some("macos"), 2, 10, 2),
+        host("roomy", Some("macos"), 1, 10, 1),
+        host("idle", Some("macos"), 0, 3, 0),
+        host("older", None, 0, 1, 2),
+    ] {
+        let (socket, dir) = macos_host(info, capacity).await;
         dirs.push(dir);
         hosts.push(NewHost {
-            host_id: id.into(),
+            host_id: id,
             url: format!("unix://{}", socket.display()),
             preview_url: None,
             labels: BTreeMap::new(),
@@ -1318,19 +1331,15 @@ async fn a_macos_image_goes_to_the_host_with_a_free_macos_slot() {
         .collect();
     assert_eq!(
         order,
-        ["idle", "busy"],
-        "the host with more Linux slots but no macOS slot came first"
+        ["idle", "older", "roomy"],
+        "busy has no free macOS slot; idle has 2, roomy 1; older reports no kind, so its own 429 decides"
     );
 }
 
-async fn macos_host(info: Value, macos_running: u64) -> (PathBuf, tempfile::TempDir) {
+async fn macos_host(info: Value, capacity: Value) -> (PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("mac.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    let capacity = json!({
-        "running": macos_running, "maxRunning": if macos_running > 0 { 10 } else { 3 },
-        "macosRunning": macos_running, "macosMaxRunning": 2
-    });
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let (info, capacity) = (info.clone(), capacity.clone());
@@ -1365,6 +1374,10 @@ struct PairingHost {
 
 impl PairingHost {
     async fn new(host_id: &str) -> Self {
+        Self::running(host_id, super::health::VERSION).await
+    }
+
+    async fn running(host_id: &str, version: &'static str) -> Self {
         use rcgen::{
             BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
             IsCa, KeyPair, KeyUsagePurpose, SanType,
@@ -1481,7 +1494,7 @@ impl PairingHost {
                                     "/v1/info" => (
                                         200,
                                         json!({
-                                            "hostId": id, "version": super::health::VERSION,
+                                            "hostId": id, "version": version,
                                             "images": [{"name": "default", "kind": "linux"}],
                                             "labels": {}, "draining": false
                                         }),
@@ -1564,11 +1577,22 @@ async fn a_pairing_code_adds_a_host_that_is_then_reached_over_mutual_tls() {
     let reused = super::add_host(&store, pairing_options(code))
         .await
         .unwrap_err();
-    assert!(reused.contains("kumobad host pair-code"), "{reused}");
-    let duplicate = super::add_host(&store, pairing_options(host.code()))
+    assert!(reused.contains("already in this fleet"), "{reused}");
+    let unspent = host.code();
+    let duplicate = super::add_host(&store, pairing_options(unspent))
         .await
         .unwrap_err();
-    assert!(duplicate.contains("already in this fleet"), "{duplicate}");
+    assert!(
+        duplicate.contains("kumobad fleet repair paired-host")
+            && duplicate.contains("nothing was paired"),
+        "{duplicate}"
+    );
+    assert_eq!(
+        host.tokens.lock().unwrap().len(),
+        1,
+        "a code for a known host was spent"
+    );
+    host.tokens.lock().unwrap().clear();
 
     let before = store.credentials(&store.load().unwrap()[0]).unwrap();
     let repaired = super::repair_host(&store, "paired-host", pairing_options(host.code()))
@@ -1585,6 +1609,169 @@ async fn a_pairing_code_adds_a_host_that_is_then_reached_over_mutual_tls() {
         .await
         .unwrap_err();
     assert!(error.contains("pairs host someone-else"), "{error}");
+    assert!(
+        error.contains("client certificate CN=kumobad-fleet serial"),
+        "the issued certificate is not named: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checks_that_need_no_pairing_run_before_the_code_is_spent() {
+    let host = PairingHost::new("checked").await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("hosts.json"), &dir.path().join("key")).unwrap();
+    for (url, preview) in [
+        (Some("http://127.0.0.1:1"), None),
+        (Some("unix:///tmp/kumobad.sock"), None),
+        (None, Some("http://10.0.0.9:7789")),
+        (None, Some("ftp://nowhere")),
+    ] {
+        let options = super::AddOptions {
+            code: Some(host.code()),
+            url: url.map(str::to_string),
+            preview_url: preview.map(str::to_string),
+            ..super::AddOptions::default()
+        };
+        let error = super::add_host(&store, options).await.unwrap_err();
+        assert!(
+            error.contains("https://") || error.contains("preview URL"),
+            "{url:?} {preview:?}: {error}"
+        );
+    }
+    assert_eq!(
+        host.tokens.lock().unwrap().len(),
+        4,
+        "a refused code was spent"
+    );
+    let old = PairingHost::running("old", "0.1.0").await;
+    let error = super::add_host(&store, pairing_options(old.code()))
+        .await
+        .unwrap_err();
+    assert!(error.starts_with("host runs kumoba 0.1.0"), "{error}");
+    assert!(
+        error.contains("client certificate CN=kumobad-fleet serial"),
+        "{error}"
+    );
+}
+
+#[test]
+fn explicit_flags_then_the_new_code_then_the_saved_entry_set_a_repairs_urls() {
+    let code = super::pairing::Code {
+        url: "https://new:7788".into(),
+        preview_url: None,
+        fingerprint: "ab".repeat(32),
+        pairing_token: "t".into(),
+    };
+    let saved: super::hosts::HostRecord = serde_json::from_value(json!({
+        "hostId": "h", "url": "https://old:7788", "previewUrl": "https://old:7789",
+        "labels": {}, "addedAtMs": 0, "sealed": ""
+    }))
+    .unwrap();
+    let options = |url: Option<&str>, preview: Option<&str>| super::AddOptions {
+        url: url.map(str::to_string),
+        preview_url: preview.map(str::to_string),
+        ..super::AddOptions::default()
+    };
+    assert_eq!(
+        super::endpoints(&options(None, None), &code, Some(&saved)),
+        (
+            "https://new:7788".to_string(),
+            Some("https://old:7789".to_string())
+        )
+    );
+    let with_preview = super::pairing::Code {
+        preview_url: Some("https://new:7789".into()),
+        ..code.clone()
+    };
+    assert_eq!(
+        super::endpoints(&options(None, None), &with_preview, Some(&saved))
+            .1
+            .as_deref(),
+        Some("https://new:7789")
+    );
+    assert_eq!(
+        super::endpoints(
+            &options(Some("https://flag:1"), Some("https://flag:2")),
+            &with_preview,
+            Some(&saved)
+        ),
+        (
+            "https://flag:1".to_string(),
+            Some("https://flag:2".to_string())
+        )
+    );
+}
+
+async fn slow_pairing_host(reply: &'static [u8], stall: bool) -> (String, String) {
+    use rcgen::{CertificateParams, KeyPair, SanType};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use sha2::Digest;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress([127, 0, 0, 1].into()));
+    let cert = params.self_signed(&key).unwrap();
+    let fingerprint: String = sha2::Sha256::digest(cert.der().as_ref())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::dial::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let Ok(mut stream) = acceptor.accept(stream).await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                let _ = stream.read(&mut chunk).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    reply.len() + usize::from(stall)
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(reply).await;
+                if stall {
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                }
+            });
+        }
+    });
+    (format!("https://127.0.0.1:{port}"), fingerprint)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_or_oversized_pairing_reply_is_refused() {
+    static HUGE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| vec![b' '; 200 * 1024]);
+    for (reply, stall, expected) in [
+        (&b"{"[..], true, "did not finish answering"),
+        (&HUGE[..], false, "too large"),
+    ] {
+        let (url, fingerprint) = slow_pairing_host(reply, stall).await;
+        let code = super::pairing::Code {
+            url: url.clone(),
+            preview_url: None,
+            fingerprint,
+            pairing_token: "t".into(),
+        };
+        let error = super::pairing::pair_within(&code, &url, None, Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

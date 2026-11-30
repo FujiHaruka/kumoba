@@ -29,13 +29,15 @@ On the fleet machine, add each host with the pairing code it printed:
 kumobad fleet add kfp1.eyJ1cmwiOiJodHRwczovLz... --label rack=r1
 ```
 
-The fleet dials the URL in the code, accepts only the certificate whose SHA-256 fingerprint the code carries, and sends the code's one-time token with a certificate signing request. The host signs a client certificate for the fleet and returns it with its bearer token; the fleet keeps them, the client key it made and the pinned fingerprint, and uses mutual TLS from then on. A code works once and for about an hour; `kumobad host pair-code` on the host prints a new one. When the fleet reaches the host at another address than the code names, such as through NAT, add `--url https://...:7788` (and `--preview-url`). `--name` sets the name in the client certificate (default `kumobad-fleet`). The output says when the client certificate expires (one year after pairing); before then, or to rotate the fleet's credentials, pair again with a new code:
+The fleet dials the URL in the code, accepts only the certificate whose SHA-256 fingerprint the code carries, and sends the code's one-time token with a certificate signing request. The host signs a client certificate for the fleet and returns it with its bearer token; the fleet keeps them, the client key it made and the pinned fingerprint, and uses mutual TLS from then on. A code works once and for about an hour; `kumobad host pair-code` on the host prints a new one. When the fleet reaches the host at another address than the code names, such as through NAT, add `--url https://...:7788` (and `--preview-url`); with a code the URL must be `https://`, since the fingerprint is checked only over TLS. `--name` sets the name in the client certificate (default `kumobad-fleet`). The output says when the client certificate expires (one year after pairing); before then, or to rotate the fleet's credentials, pair again with a new code:
 
 ```sh
 kumobad fleet repair HOST_ID kfp1.eyJ1cmwiOiJodHRwczovLz...
 ```
 
-`repair` replaces the fleet's certificate, key and token for that host and keeps its labels. It refuses a code that pairs a different host.
+`repair` replaces the fleet's certificate, key and token for that host and keeps its labels. It refuses a code that pairs a different host. Its URL comes from `--url` or else the new code; its preview URL from `--preview-url`, else the new code, else the one saved for the host.
+
+The fleet checks what it can before it uses a code: the URL and preview URL, and whether the code's fingerprint belongs to a host already in the fleet (then `add` points you to `repair`, and the code stays unused). A check that needs the host's answer, such as its version or the `hostId` it reports, can only fail after pairing; the error then names the client certificate the host issued (its CN and serial), which stays valid until it expires or `kumobad host init --force` on the host replaces its client CA.
 
 To add a host whose credentials you copied yourself, give its API URL and token instead. Trust its certificate with its CA (`--ca`) or by its SHA-256 fingerprint (`--fingerprint`), and present a client certificate with `--cert` and `--key` when it asks for one:
 
@@ -78,7 +80,7 @@ A create with `"start": true` and `POST /v1/run` go to a host that:
 - serves the image;
 - carries every label in the request's `placement`, such as `"placement": {"zone": "a"}`.
 
-Among those it takes the one with the most free running slots. When that host answers 429 because it filled up meanwhile, the fleet tries the next one at once. When all are full it answers 429 `capacity` with `Retry-After: 5`, or, with `waitMs`, keeps trying every 250 ms until then (with a single matching host it hands `waitMs` to that host, which serves waiting requests in order). A create without `start` goes to the host with the most free slots. For a macOS image the fleet counts the host's free macOS slots too, from the image's `kind` in `/v1/info`; a host whose macOS slots are taken answers 429 and the fleet moves on.
+Among those it takes the one with the most free running slots. When that host answers 429 because it filled up meanwhile, the fleet tries the next one at once. When all are full it answers 429 `capacity` with `Retry-After: 5`, or, with `waitMs`, keeps trying every 250 ms until then (with a single matching host it hands `waitMs` to that host, which serves waiting requests in order). A create without `start` goes to the host with the most free slots. For a macOS image the fleet skips hosts whose macOS slots are all taken and ranks the rest by their free macOS slots, from the image's `kind` in `/v1/info`. A host on the previous kumoba version reports no `kind`; the fleet ranks it by its running slots and lets its own 429 move the request on.
 
 ## Health, drain and versions
 

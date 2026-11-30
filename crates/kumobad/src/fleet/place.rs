@@ -96,8 +96,10 @@ pub fn candidates(
     if active.is_empty() {
         return Err(Refusal::AllDraining);
     }
+    let macos = |host: &Arc<Host>| host.image_kind(image).as_deref() == Some("macos");
+    active.retain(|host| !macos(host) || host.free_macos_slots() > 0);
     let free = |host: &Arc<Host>| {
-        if host.image_kind(image).as_deref() == Some("macos") {
+        if macos(host) {
             host.free_slots().min(host.free_macos_slots())
         } else {
             host.free_slots()
@@ -244,7 +246,7 @@ pub async fn create(
             object.insert("waitMs".into(), u64::try_from(wait).unwrap_or(0).into());
         }
         let mut outcome = Refusal::AllDraining.error();
-        let mut full = false;
+        let mut full = candidates.is_empty();
         for host in &candidates {
             match try_host(host, fleet.unhealthy_after, path, &body, run, start).await? {
                 Tried::Placed(response) => return Ok(response),

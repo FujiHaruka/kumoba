@@ -392,20 +392,97 @@ struct Reached {
     credentials: Credentials,
     info: Value,
     certificate_expires_at_ms: Option<u64>,
+    issued: Option<String>,
 }
 
-async fn reach(options: &AddOptions) -> Result<Reached, String> {
+impl Reached {
+    fn blame(&self, error: String) -> String {
+        match &self.issued {
+            Some(issued) => format!(
+                "{error}. Pairing already spent the code and the host issued {issued} to this fleet; it stays valid until it expires or `kumobad host init --force` on the host replaces its client CA"
+            ),
+            None => error,
+        }
+    }
+}
+
+fn endpoints(
+    options: &AddOptions,
+    code: &pairing::Code,
+    saved: Option<&hosts::HostRecord>,
+) -> (String, Option<String>) {
+    let url = options.url.clone().unwrap_or_else(|| code.url.clone());
+    let preview_url = options
+        .preview_url
+        .clone()
+        .or_else(|| code.preview_url.clone())
+        .or_else(|| saved.and_then(|record| record.preview_url.clone()));
+    (url, preview_url)
+}
+
+fn check_before_pairing(
+    store: &Store,
+    code: &pairing::Code,
+    url: &str,
+    preview_url: Option<&str>,
+    repairing: Option<&str>,
+) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err(format!(
+            "{url}: pairing needs an https:// URL, since the code's fingerprint is checked only over TLS"
+        ));
+    }
+    if let Some(preview_url) = preview_url {
+        upstream::Target::new(preview_url, &Credentials::default(), false)
+            .map_err(|error| format!("the preview URL is not usable: {error}"))?;
+    }
+    for record in store.load()? {
+        if Some(record.host_id.as_str()) == repairing {
+            continue;
+        }
+        let Ok(saved) = store.credentials(&record) else {
+            continue;
+        };
+        let same = saved
+            .fingerprint
+            .as_deref()
+            .and_then(|known| upstream::parse_fingerprint(known).ok())
+            .zip(upstream::parse_fingerprint(&code.fingerprint).ok())
+            .is_some_and(|(known, offered)| known == offered);
+        if same {
+            return Err(match repairing {
+                Some(host_id) => format!(
+                    "that code is for host {}, not {host_id}: nothing was paired",
+                    record.host_id
+                ),
+                None => format!(
+                    "that code is for host {}, already in this fleet: use `kumobad fleet repair {} <code>` to pair it again; nothing was paired",
+                    record.host_id, record.host_id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+async fn reach(
+    store: &Store,
+    options: &AddOptions,
+    repairing: Option<&hosts::HostRecord>,
+) -> Result<Reached, String> {
     let (url, preview_url, credentials, paired) = match &options.code {
         Some(code) => {
             let code = pairing::decode(code)?;
-            let url = options.url.clone().unwrap_or_else(|| code.url.clone());
-            let preview_url = options
-                .preview_url
-                .clone()
-                .or_else(|| code.preview_url.clone());
+            let (url, preview_url) = endpoints(options, &code, repairing);
+            check_before_pairing(
+                store,
+                &code,
+                &url,
+                preview_url.as_deref(),
+                repairing.map(|record| record.host_id.as_str()),
+            )?;
             let paired = pairing::pair(&code, &url, options.name.as_deref()).await?;
-            let identity = (paired.host_id, paired.not_after_ms);
-            (url, preview_url, paired.credentials, Some(identity))
+            (url, preview_url, paired.credentials.clone(), Some(paired))
         }
         None => {
             let read = |path: &Option<PathBuf>| path.as_deref().map(read_text).transpose();
@@ -423,37 +500,50 @@ async fn reach(options: &AddOptions) -> Result<Reached, String> {
             (url, options.preview_url.clone(), credentials, None)
         }
     };
-    let info = identify(&url, preview_url.as_deref(), &credentials).await?;
-    let host_id = info["hostId"]
-        .as_str()
-        .ok_or("the host's /v1/info has no hostId")?
-        .to_string();
-    if let Some((paired, _)) = &paired
-        && *paired != host_id
-    {
-        return Err(format!(
-            "pairing answered for host {paired}, but {url} reports hostId {host_id}"
-        ));
-    }
-    Ok(Reached {
-        host_id,
+    let mut reached = Reached {
+        host_id: String::new(),
         url,
         preview_url,
         credentials,
-        info,
-        certificate_expires_at_ms: paired.map(|(_, not_after_ms)| not_after_ms),
-    })
+        info: Value::Null,
+        certificate_expires_at_ms: paired.as_ref().map(|paired| paired.not_after_ms),
+        issued: paired.as_ref().map(pairing::Paired::describe),
+    };
+    let info = identify(
+        &reached.url,
+        reached.preview_url.as_deref(),
+        &reached.credentials,
+    )
+    .await
+    .map_err(|error| reached.blame(error))?;
+    let host_id = info["hostId"]
+        .as_str()
+        .ok_or_else(|| reached.blame("the host's /v1/info has no hostId".into()))?
+        .to_string();
+    if let Some(paired) = &paired
+        && paired.host_id != host_id
+    {
+        return Err(reached.blame(format!(
+            "pairing answered for host {}, but {} reports hostId {host_id}",
+            paired.host_id, reached.url
+        )));
+    }
+    reached.host_id = host_id;
+    reached.info = info;
+    Ok(reached)
 }
 
 async fn add_host(store: &Store, options: AddOptions) -> Result<Value, String> {
-    let reached = reach(&options).await?;
-    let record = store.add(NewHost {
-        host_id: reached.host_id,
-        url: reached.url,
-        preview_url: reached.preview_url,
-        labels: options.labels,
-        credentials: reached.credentials,
-    })?;
+    let reached = reach(store, &options, None).await?;
+    let record = store
+        .add(NewHost {
+            host_id: reached.host_id.clone(),
+            url: reached.url.clone(),
+            preview_url: reached.preview_url.clone(),
+            labels: options.labels,
+            credentials: reached.credentials.clone(),
+        })
+        .map_err(|error| reached.blame(error))?;
     Ok(json!({
         "added": record.host_id,
         "url": record.url,
@@ -471,23 +561,21 @@ async fn repair_host(store: &Store, host_id: &str, options: AddOptions) -> Resul
     if options.code.is_none() {
         return Err("give the new pairing code: kumobad fleet repair HOST CODE".into());
     }
-    let mut options = options;
-    if options.preview_url.is_none() && options.url.is_none() {
-        options.preview_url.clone_from(&existing.preview_url);
-    }
-    let reached = reach(&options).await?;
+    let reached = reach(store, &options, Some(&existing)).await?;
     if reached.host_id != host_id {
-        return Err(format!(
+        return Err(reached.blame(format!(
             "that code pairs host {}, not {host_id}: use `kumobad fleet add` for another host",
             reached.host_id
-        ));
+        )));
     }
-    store.replace(
-        host_id,
-        &reached.url,
-        reached.preview_url,
-        &reached.credentials,
-    )?;
+    store
+        .replace(
+            host_id,
+            &reached.url,
+            reached.preview_url.clone(),
+            &reached.credentials,
+        )
+        .map_err(|error| reached.blame(error))?;
     Ok(json!({
         "repaired": host_id,
         "url": reached.url,
