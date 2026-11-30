@@ -353,6 +353,17 @@ fn log_reload(event: &str, result: Result<serde_json::Value, String>) {
     stderr::line(line);
 }
 
+fn warn_readable_tokens(tokens: &tokens::Tokens) {
+    for (path, mode) in tokens.readable_by_others() {
+        stderr::line(serde_json::json!({
+            "type": "kumobad",
+            "event": "token_file_readable",
+            "path": path,
+            "mode": format!("{mode:04o}"),
+        }));
+    }
+}
+
 fn reload(tls: Option<&tls::Tls>, tokens: &tokens::Tokens) {
     if let Some(tls) = tls {
         log_reload("tls_reloaded", tls.reload().map(|()| serde_json::json!({})));
@@ -363,6 +374,7 @@ fn reload(tls: Option<&tls::Tls>, tokens: &tokens::Tokens) {
             .reload()
             .map(|reloaded| serde_json::json!({"next": reloaded.next})),
     );
+    warn_readable_tokens(tokens);
 }
 
 async fn reload_on_hangup(mut hangup: tokio::signal::unix::Signal, reload: impl Fn()) {
@@ -413,6 +425,7 @@ async fn run() -> Result<(), String> {
     .await
     .map_err(|error| error.to_string())?;
     let tokens = Arc::new(options.tokens);
+    warn_readable_tokens(&tokens);
     let reloading = tokens.clone();
     tokio::spawn(reload_on_hangup(hangup, move || {
         reload(tls.as_deref(), &reloading);

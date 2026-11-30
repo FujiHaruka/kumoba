@@ -1,5 +1,5 @@
 use std::{
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
 };
@@ -116,6 +116,19 @@ impl Tokens {
             .clone()
     }
 
+    pub fn readable_by_others(&self) -> Vec<(PathBuf, u32)> {
+        let Some(files) = &self.files else {
+            return Vec::new();
+        };
+        std::iter::once(&files.current)
+            .chain(files.next.as_ref())
+            .filter_map(|path| {
+                let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+                (mode & 0o077 != 0).then(|| (path.clone(), mode))
+            })
+            .collect()
+    }
+
     pub fn has_next(&self) -> bool {
         self.accepted().next.is_some()
     }
@@ -151,6 +164,28 @@ impl Tokens {
 mod tests {
     use super::{Reloaded, Tokens};
     use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn names_token_files_that_others_can_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (current, next) = (dir.path().join("token"), dir.path().join("next"));
+        write(&current, OLD);
+        chmod(&current, 0o600);
+        let tokens = Tokens::open(current.clone(), false, Some(next.clone())).unwrap();
+        assert_eq!(tokens.readable_by_others(), Vec::new());
+        write(&next, NEW);
+        chmod(&next, 0o640);
+        chmod(&current, 0o604);
+        assert_eq!(
+            tokens.readable_by_others(),
+            vec![(current, 0o604), (next, 0o640)]
+        );
+        assert!(Tokens::fixed(b"token").readable_by_others().is_empty());
+    }
 
     const OLD: &str = "0123456789abcdef0123456789abcdef";
     const NEW: &str = "fedcba9876543210fedcba9876543210";
