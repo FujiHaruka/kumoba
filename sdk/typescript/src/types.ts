@@ -7,7 +7,9 @@ export type Network = { mode: NetworkMode; hosts: string[] };
  * How a new sandbox may reach the network.
  * - `"open"` lets it reach any public host (private and link-local ranges are always blocked).
  * - `"blocked"` gives it no network at all.
- * - `{ allow: [...] }` permits only the listed hosts.
+ * - `{ allow: [...] }` permits only the listed hosts: names, `*.example.com` subdomains,
+ *   IP addresses and CIDR ranges, on ports 80 and 443 or the one given as `:port`
+ *   (`git.example.com:7999`, `10.20.0.0/16`, `[2001:db8::/32]:443`).
  */
 export type NetworkOption = "open" | "blocked" | { allow: string[] };
 
@@ -155,6 +157,16 @@ export type PruneResult = {
   dryRun: boolean;
   sandboxes: PrunedSandbox[];
   freedBytes: number;
+};
+
+export type StopOptions = CallOptions & {
+  /**
+   * Stop only if the sandbox has no open operation and no activity for this many
+   * milliseconds when kumobad takes it, the test `list({ idle: true })` uses. Otherwise
+   * the call throws a `KumobaError` with code `not_idle`, which is not retryable, and the
+   * sandbox keeps running. kumobad 0.10 and earlier refuse it with `invalid_request`.
+   */
+  ifIdleForMs?: number;
 };
 
 export type ListOptions = CallOptions & {

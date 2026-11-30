@@ -31,9 +31,9 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_HOST_LABELS` | none | `key=value[,key2=value2]` labels `GET /v1/info` reports for this host, for clients that place sandboxes across hosts. A key follows the sandbox label rules (not empty, no `:`); a malformed entry or a key set twice stops kumobad at startup |
 | `KUMOBAD_DISK_MODE` | `auto` | How a sandbox gets its disk. `auto` clones a shared copy of the image where the state directory's filesystem can clone files, and otherwise, on Linux, gives each sandbox a copy-on-write layer over that shared copy (see [Disks](/architecture#disks)). `copy` makes a full copy for every sandbox, as kumobad 0.10 did. Any other value stops kumobad at startup |
 | `KUMOBAD_DRAIN_ON_START` | `0` | `1` starts kumobad [draining](/http-api#drain): it creates no sandboxes until `DELETE /v1/drain` (`kumoba undrain`). `strict` also refuses to start stopped sandboxes. Any other value stops kumobad at startup. Without it a restart ends a drain |
-| `KUMOBAD_ALLOW_PRIVATE_HOSTS` | none | Intranet host names and IPv4 CIDRs sandboxes may reach |
+| `KUMOBAD_ALLOW_PRIVATE_HOSTS` | none | Intranet host names and IPv4 or IPv6 CIDRs sandboxes may reach, on ports 80 and 443 unless an entry adds `:port` or `:*` (`10.20.0.0/16:5432`, `[2600:1f18:abcd::/56]:*`). IPv6 destinations are reachable only through an entry here |
 | `KUMOBAD_UPSTREAM_PROXY` | none | `http://[user:pass@]host[:port]` proxy for outbound traffic |
-| `KUMOBAD_NO_PROXY` | none | Host names reached directly instead of through the proxy |
+| `KUMOBAD_NO_PROXY` | none | Host names, and IP addresses for connections to an address, reached directly instead of through the proxy |
 | `KUMOBAD_UPSTREAM_PROXY_CONNECT` | `address` | What the proxy `CONNECT` names: the checked `address`, or the `host` name |
 | `KUMOBAD_LIBKRUN`, `KUMOBAD_LIBKRUNFW` | `../lib` next to `kumobad`, then the system | libkrun and its firmware |
 

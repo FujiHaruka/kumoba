@@ -182,7 +182,7 @@
             "properties": {
               "hosts": {
                 "default": [],
-                "description": "Hosts an allowlist permits; *.example.com matches subdomains",
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
                 "items": {
                   "type": "string"
                 },
@@ -304,7 +304,7 @@
             "properties": {
               "hosts": {
                 "default": [],
-                "description": "Hosts an allowlist permits; *.example.com matches subdomains",
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
                 "items": {
                   "type": "string"
                 },
@@ -491,7 +491,7 @@
             "properties": {
               "hosts": {
                 "default": [],
-                "description": "Hosts an allowlist permits; *.example.com matches subdomains",
+                "description": "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port",
                 "items": {
                   "type": "string"
                 },
@@ -566,7 +566,8 @@
     },
     {
       "in": {
-        "id": "path"
+        "id": "path",
+        "ifIdleForMs": "query"
       },
       "input": "none",
       "inputSchema": {
@@ -574,6 +575,10 @@
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "ifIdleForMs": {
+            "description": "Stop only if the sandbox has no open operations and no activity for at least this many milliseconds, checked when the stop takes the sandbox; otherwise answer 409 not_idle and leave it running",
+            "type": "integer"
           }
         },
         "required": ["id"],

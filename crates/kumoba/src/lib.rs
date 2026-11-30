@@ -15,7 +15,9 @@ mod disk_space;
 pub use disk_space::{DiskClaim, DiskSpace, disk_space};
 mod egress;
 mod layer;
-pub use egress::{AccessDecision, AccessRecord, EgressConfig, PrivateAllow, UpstreamProxy};
+pub use egress::{
+    AccessDecision, AccessRecord, EgressConfig, PrivateAllow, PrivatePorts, UpstreamProxy,
+};
 mod execution;
 mod public_http;
 mod runtime;

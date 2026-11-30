@@ -124,6 +124,8 @@ for await (const entry of kumoba.accessLog({ since: new Date(Date.now() - 3_600_
 
 `list({ idle: true, idleForMs })` returns only started sandboxes with no open operation and no activity for `idleForMs` milliseconds, the test kumobad's auto-stop uses. Each sandbox's `info.activeOperations` counts its open commands, shells, file transfers and preview or live view connections, and `info.openPreviews` the preview and live view ones; a kumobad from 0.9 or earlier leaves both out and refuses `idle`.
 
+`sandbox.stop({ ifIdleForMs })` stops the sandbox only if it is still idle when kumobad takes it, by the same test, so a command or preview that began after your `list()` is never cut off. Otherwise it throws a `KumobaError` with code `not_idle` and status 409, which is not retryable, and the sandbox keeps running. kumobad 0.10 and earlier refuse `ifIdleForMs` with `invalid_request`.
+
 `list()` and `listPage()` throw a `KumobaError` with code `invalid_request`, before asking the daemon, when a `labels` key is empty or contains `:`, since a filter cannot express it, or when `limit` is not a whole number of 0 or more.
 
 ## Follow sandbox events

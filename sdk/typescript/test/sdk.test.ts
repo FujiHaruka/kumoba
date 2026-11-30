@@ -1026,6 +1026,41 @@ describe("idle sandboxes", () => {
     }
     expect(fake.listIdle.length).toBe(asked);
   });
+
+  it("stops a sandbox only while it is idle when asked to", async () => {
+    const busy = await kumoba.create({ labels: { role: "stop-idle-test" } });
+    const quiet = await kumoba.create({ labels: { role: "stop-idle-test" } });
+    const stored = (sandbox: Sandbox) => {
+      const found = fake.sandboxes.get(sandbox.id);
+      if (!found) throw new Error("missing");
+      return found;
+    };
+    Object.assign(stored(busy), { state: "started", activeOperations: 1 });
+    Object.assign(stored(quiet), {
+      state: "started",
+      activeOperations: 0,
+      lastActivityAtMs: Date.now() - 60_000,
+    });
+    fake.stopIdle = [];
+
+    await expect(busy.stop({ ifIdleForMs: 0 })).rejects.toMatchObject({
+      status: 409,
+      code: "not_idle",
+      retryable: false,
+    });
+    expect(stored(busy).state).toBe("started");
+    await quiet.stop({ ifIdleForMs: 30_000 });
+    expect(quiet.info.state).toBe("stopped");
+    expect(fake.stopIdle).toEqual(["0", "30000"]);
+
+    for (const ifIdleForMs of [-1, 1.5, Number.NaN]) {
+      await expect(busy.stop({ ifIdleForMs })).rejects.toMatchObject({ code: "invalid_request" });
+    }
+    expect(fake.stopIdle).toEqual(["0", "30000"]);
+    await busy.stop();
+    expect(busy.info.state).toBe("stopped");
+    expect(fake.stopIdle).toEqual(["0", "30000"]);
+  });
 });
 
 describe("Kumoba.accessLog", () => {

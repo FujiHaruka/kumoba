@@ -21,6 +21,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 408 | `request_timeout` | The request body did not arrive in time: 30 s for a JSON or preview body, and an upload that sends nothing for 60 s |
 | 409 | `conflict` | The sandbox is in the wrong state for the call: not started, busy with another operation, or started when its network is changed |
 | 409 | `draining` | The host is [draining](#drain): it creates no sandboxes, and with `strict` starts no stopped ones |
+| 409 | `not_idle` | A [stop with `ifIdleForMs`](#start-and-stop) found the sandbox in use or recently active, and left it running |
 | 413 | `request_too_large` | The request body is over its limit: 1 MiB for a JSON body, 10 MiB for a preview |
 | 422 | `exceeds_host_memory` | With `KUMOBAD_ADMIT_BY_MEMORY=1`, the sandbox asks for more memory than the host's whole memory budget, so it can never run there. The message names the budget. Retrying does not help; ask for less memory or use a bigger host |
 | 422 | `guest_error` | The command or file operation failed inside the VM, or the image lacks what the call needs, such as a desktop or shell support |
@@ -117,7 +118,24 @@ A drain lasts until `DELETE /v1/drain` or until kumobad stops; it is not written
 }
 ```
 
-Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` holds exact host names and `*.domain` wildcards (which match subdomains, not the domain itself), reachable on ports 80 and 443. `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it. A `labels` key must not be empty or contain `:`, since a `label` filter could never match it; create, `PATCH` and `/v1/run` answer such a key with 400 `invalid_request`.
+Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` lists what the sandbox may reach; see [Allowlist entries](#allowlist-entries). `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it. A `labels` key must not be empty or contain `:`, since a `label` filter could never match it; create, `PATCH` and `/v1/run` answer such a key with 400 `invalid_request`.
+
+#### Allowlist entries
+
+| Entry | Matches |
+| --- | --- |
+| `git.example.com` | That host name |
+| `*.example.com` | Its subdomains, not `example.com` itself |
+| `203.0.113.7`, `2001:db8::7` | That address |
+| `10.20.0.0/16`, `2001:db8::/32` | Addresses in that range |
+
+An entry without a port allows ports 80 and 443. Add `:port` to allow that one port instead: `git.example.com:7999`, `*.example.com:8443`, `10.20.0.0/16:8443`. An IPv6 entry with a port goes in brackets: `[2001:db8::7]:8443`, `[2001:db8::/32]:443`. Host names are matched case-insensitively and a trailing `.` is ignored. A range must name its first address (`10.20.0.0/16`, not `10.20.0.1/16`), and an address written as IPv4-mapped IPv6 (`::ffff:10.20.0.1`) counts as the IPv4 address. An allowlist holds up to 128 grants of each kind: host names, `*.domain` wildcards without a port, `*.domain:port` wildcards, and addresses and ranges. A host name, address or range without a port counts as two grants, one per port, and repeated entries count before duplicates are merged. Anything else, such as a port outside 1 to 65535, a prefix too long for the address, an IPv6 zone (`fe80::1%eth0`) or a numeric host like `2130706433`, is 400 `invalid_request` naming the entry.
+
+Programs in the guest reach these through the proxy at `127.0.0.1:3128` that `HTTPS_PROXY` names; a program that does not use an HTTP proxy, such as `ssh` or a database client, has to open its connection with an HTTP `CONNECT` through it.
+
+Names and addresses are matched separately. A host name or `*.domain` entry matches a connection the guest makes to a name, and an address or range entry matches one it makes to an IP address (`CONNECT 10.20.1.5:443`, `https://[2001:db8::7]/`). A name is never allowed because it resolves into a listed range, so an address entry never makes kumobad look up a name the allowlist does not cover, and the host's DNS cannot be used to send data to a name the sandbox was not given. To reach an internal service by name, list the name.
+
+Entries never widen the host's rules. A sandbox reaches a public IPv4 address on whatever port its allowlist names, so `0.0.0.0/0:25` reaches port 25 everywhere on the public internet. Every other destination also needs the operator's `KUMOBAD_ALLOW_PRIVATE_HOSTS`, which applies to every sandbox on the host: a private IPv4 address, and any IPv6 address at all, is reachable only when that setting and the sandbox's allowlist both allow the address and the port. An operator entry without a port opens ports 80 and 443 only; `10.20.0.0/16:5432` opens one port and `10.20.0.0/16:*` every port. This holds for names too: a name entry such as `db.corp.example:5432` that resolves into `10.20.0.0/16` needs the operator to open port 5432 there. Loopback, link-local and cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`), the IPv6 forms that embed an IPv4 address (IPv4-compatible, NAT64 `64:ff9b::/96`, 6to4, Teredo), multicast and the host's own addresses stay blocked even when the operator opens a range that contains them. kumobad resolves names to IPv4 only, so IPv6 is reached by address. In `open` mode the guest still reaches hosts by name only; a connection to an IP address is denied.
 
 Without `start` the new sandbox is **stopped**. With `"start": true` kumobad holds a running slot before it copies the image's disk, then boots the sandbox and answers once it has started. When no slot is free it answers 429 `capacity` at once, with nothing created. `waitMs` (only with `start`, at most 600000) waits up to that many milliseconds for a slot first; slots go to waiting requests in the order they asked, and with `KUMOBAD_ADMIT_BY_MEMORY=1` a large sandbox that waits for memory is not passed by smaller ones behind it. A sandbox that asks for more memory than the whole memory budget answers 422 `exceeds_host_memory` at once, with or without `start`. If the boot fails, or the client disconnects before the answer, kumobad deletes the sandbox, so a failed create with `start` leaves no disk behind. A client that disconnects while its disk is still copying gives its slot back at once, and the copy is deleted when it finishes. Until the answer has been handed to the client, the sandbox is recorded as `"ephemeral": true`, so if kumobad stops before then it deletes the sandbox when it starts again. A macOS image waits for both kinds of slot without holding one while it waits for the other. On a Mac a macOS sandbox can still fail its boot with 429 when VMs of other apps hold Apple's two-VM limit; that is only known once the VM starts. A kumobad from 0.8 or earlier answers `start` and `waitMs` with 400 `invalid_request` and the message `` unknown field `start` ``.
 
@@ -169,6 +187,7 @@ listing what it deleted, with `bytes` as `stoppedSandboxBytes` counts them; on a
 
 - `POST /v1/sandboxes/{id}/start` → summary with `"state": "started"`. Boots the VM and waits for the guest agent. With no running slot free it answers 429 `capacity` at once. While it boots, listing and getting the sandbox answer at once with `"state": "stopped"`; it reads `started` once the boot completes. Stopping or deleting it, or running a command in it, waits for the boot to finish first.
 - `POST /v1/sandboxes/{id}/stop` → summary with `"state": "stopped"`. The disk is kept.
+- `POST /v1/sandboxes/{id}/stop?ifIdleForMs=600000` stops the sandbox only if it is still idle when the stop takes it: no open operation and no activity for at least `ifIdleForMs` milliseconds, the test `GET /v1/sandboxes?idle=true` and auto-stop use. Otherwise it answers 409 `not_idle` and leaves the sandbox running. A command, shell, file transfer, preview or live view counts from the moment it takes the sandbox, so a stop taken after it never cuts it off, even with `ifIdleForMs=0`; one that asks for the sandbox after the stop waits for it and finds the sandbox stopped. Use it to free a slot without the race between an idle listing and a plain stop. A sandbox that is already stopped answers 200 as with a plain stop. A kumobad from 0.10 or earlier answers 400 `invalid_request` for the parameter.
 
 Every exec, file or preview call counts as activity for auto-stop.
 
@@ -281,7 +300,7 @@ Every connection the egress proxy handled, in the order it was recorded (close t
 }
 ```
 
-`decision` is `denied` for allowlist misses and for attempts at private, link-local or metadata addresses, and `failed` when the destination was allowed but could not be reached: its DNS lookup failed or got no answer within 5 seconds, the connection failed, or the upstream proxy failed. Both carry zero bytes. A sandbox gets at most 10000 records per hour; beyond that, and whenever the daemon cannot keep up, the gap is reported as a `dropped` marker (`"decision": "dropped"`, empty host, port 0, `"dropped": <count>`) rather than lost silently. `bytesIn` is what reached the guest, `bytesOut` what it sent. Defaults: the last two hours, 10000 entries; `limit` caps at 50000. When `truncated` is true, repeat the call with `cursor=<nextCursor>` and the same window to get the next page; the cursor is a position in the log, so pages never skip or repeat entries. The cap is 10000 records per decision (`allowed`, `denied`, `failed`) per sandbox per hour, so a flood of permitted traffic cannot push denials out of the log. kumobad keeps 72 hours of entries as hourly files under `<state>/access`.
+`host` is the name the guest asked for, or the address for a connection to an IP address (`10.20.1.5`, `2001:db8::7`, an IPv4-mapped address shown as IPv4). `decision` is `denied` for allowlist misses and for attempts at private, link-local or metadata addresses, and `failed` when the destination was allowed but could not be reached: its DNS lookup failed or got no answer within 5 seconds, the connection failed, or the upstream proxy failed. Both carry zero bytes. A sandbox gets at most 10000 records per hour; beyond that, and whenever the daemon cannot keep up, the gap is reported as a `dropped` marker (`"decision": "dropped"`, empty host, port 0, `"dropped": <count>`) rather than lost silently. `bytesIn` is what reached the guest, `bytesOut` what it sent. Defaults: the last two hours, 10000 entries; `limit` caps at 50000. When `truncated` is true, repeat the call with `cursor=<nextCursor>` and the same window to get the next page; the cursor is a position in the log, so pages never skip or repeat entries. The cap is 10000 records per decision (`allowed`, `denied`, `failed`) per sandbox per hour, so a flood of permitted traffic cannot push denials out of the log. kumobad keeps 72 hours of entries as hourly files under `<state>/access`.
 
 ## Events
 
@@ -315,6 +334,39 @@ Every sandbox being created, started, stopped or deleted, in the order kumobad r
 
 `GET /healthz` → `{"ok": true}`, no authentication, on every listener. kumobad closes the connection after this reply, after a 401, after a preview link it refuses (403) and after the preview listener's 404, so a client without a token or a valid link cannot hold a connection open.
 
+## Metrics
+
+`GET /metrics` → the host's metrics in the Prometheus text format (`text/plain; version=0.0.4`). It needs the bearer token like every other call, so it is served on the same listeners with the same rules: loopback TCP and the Unix socket by default, and TLS on any other address. Point Prometheus at the API listener with the token in a file:
+
+```yaml
+scrape_configs:
+  - job_name: kumobad
+    authorization:
+      credentials_file: /etc/prometheus/kumobad.token
+    static_configs:
+      - targets: ["127.0.0.1:7788"]
+```
+
+With TLS, add `scheme: https` and a `tls_config` with `ca_file`, and with client certificates `cert_file` and `key_file` too.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `kumobad_info{version, host_id}` | gauge | Always 1 |
+| `kumobad_running`, `kumobad_max_running` | gauge | Running slots in use and the limit, as in `/v1/capacity` (macOS adds `kumobad_macos_running` and `kumobad_macos_max_running`) |
+| `kumobad_sandboxes{state}` | gauge | Sandboxes by `state`: `running` or `stopped` |
+| `kumobad_active_operations`, `kumobad_open_previews` | gauge | The sums of every sandbox's `activeOperations` and `openPreviews` |
+| `kumobad_draining`, `kumobad_drain_strict` | gauge | 1 while the host drains, and while that drain is strict |
+| `kumobad_disk_free_bytes`, `kumobad_disk_total_bytes` | gauge | Free and total bytes of the filesystem that holds `KUMOBAD_STATE_DIR`; absent when it cannot be read |
+| `kumobad_sandboxes_created_total`, `kumobad_sandboxes_started_total`, `kumobad_sandboxes_deleted_total` | counter | The `created`, `started` and `deleted` events of the event feed |
+| `kumobad_sandboxes_stopped_total{reason}` | counter | `stopped` events by `reason`: `api`, `auto_stop`, `guest_exit`, `crash` or `shutdown`. Crashes are `reason="crash"` |
+| `kumobad_capacity_refusals_total` | counter | Requests answered 429 `capacity` |
+| `kumobad_boot_failures_total` | counter | Starts that failed while booting the guest, such as a boot timeout. A start refused before it booted (429, a pending disk operation) is not counted |
+| `kumobad_boot_cancellations_total` | counter | Boots abandoned because the request that began them ended first, such as a client that hung up |
+| `kumobad_boot_seconds` | histogram | From the start of a boot to a running guest, for starts that succeeded |
+| `kumobad_disk_copy_seconds` | histogram | Preparing a new sandbox's disk from its image, for every create. A create with `start` takes this plus a boot |
+
+Counters start at 0 when kumobad starts. No metric carries a sandbox id or a sandbox's labels.
+
 ## Fleet
 
 `kumobad fleet` ([Run a fleet of hosts](/guide/fleet)) answers this API for many hosts, with these differences:
@@ -329,6 +381,12 @@ Every sandbox being created, started, stopped or deleted, in the order kumobad r
 - **`POST /v1/secrets/delete`** goes to every host. When one did not answer it answers 503 `host_unavailable` with `deletedNames`, `deletedOnHosts` and `failedHosts` (each with `hostId` and `message`); repeat the call to delete the rest.
 - **Merged reads** (`/v1/capacity`, `/v1/sandboxes`, `/v1/access-log`, `/v1/events`, `/v1/secrets/delete`) wait at most 30 s for each host, and treat a host that has not answered by then as unavailable.
 - **`GET /v1/images`** lists every image a healthy host serves.
+- **`GET /metrics`** reads every active or draining host's `/metrics` (5 s per host) and serves those series with a `host` label, the host's id, beside the fleet's own:
+  - `kumobad_fleet_host_state{host, state}`: 1 for the host's current state (`active`, `draining`, `unhealthy` or `refused`) and 0 for the others.
+  - `kumobad_fleet_host_running`, `kumobad_fleet_host_max_running` and `kumobad_fleet_host_draining`: each active or draining host's capacity and drain as of its last health check, so they are there for hosts that serve no `/metrics` too.
+  - `kumobad_fleet_host_metrics_up{host}`: 1 when the fleet read that host's `/metrics` for this scrape. A host on 0.10.0 has none, and an unhealthy or refused one is not asked. The fleet checks each host's answer before using it and leaves out the whole answer, with 0 here, when it is not `text/plain`, is larger than 4 MiB, does not parse as the Prometheus text format, or names a `kumobad_fleet_` family. A `host` label a host sends itself becomes `exported_host`. When hosts disagree on a family's type, the first host's type wins and the others' samples of that family are left out.
+  - `kumobad_fleet_capacity_refusals_total`: creates and runs the fleet answered 429 `capacity` because no host could take them. A 429 a host gives on a call the fleet forwards, such as a start, counts only in that host's `kumobad_capacity_refusals_total`, which also counts the 429s it gave the fleet before the fleet placed the sandbox on another host.
+  - `kumobad_fleet_info{version}`: always 1.
 - **`GET /v1/info`, `POST /v1/drain` and `DELETE /v1/drain`** answer 400 `invalid_request`. Read the hosts with `GET /v1/fleet/hosts` instead, and drain one with `kumobad fleet drain`.
 - **`GET /v1/fleet/hosts`** (fleet only) → `{"hosts": [...]}`, one entry per host:
 

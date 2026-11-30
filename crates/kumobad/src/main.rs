@@ -9,6 +9,7 @@ mod hourly;
 mod http;
 mod listen;
 mod max_running;
+mod metrics;
 mod model;
 mod pairing;
 mod preview;
@@ -407,10 +408,13 @@ Environment, all optional:
                         DELETE /v1/drain (kumoba undrain); strict also refuses to start
                         stopped ones
   KUMOBAD_ALLOW_PRIVATE_HOSTS  intranet destinations sandboxes may reach: host names (with
-                        subdomains) and IPv4 CIDRs, comma separated. Loopback, link-local
-                        and this host's own addresses stay blocked
+                        subdomains) and IPv4 or IPv6 CIDRs, comma separated, on ports 80
+                        and 443 unless an entry adds :port or :* ([v6/cidr]:port for IPv6).
+                        IPv6 is reachable only through these. Loopback, link-local,
+                        metadata and this host's own addresses stay blocked
   KUMOBAD_UPSTREAM_PROXY  http://[user:pass@]host[:port] corporate proxy to tunnel through
-  KUMOBAD_NO_PROXY      host names reached directly instead of through the upstream proxy
+  KUMOBAD_NO_PROXY      host names, and IP addresses for connections to an address, reached
+                        directly instead of through the upstream proxy
   KUMOBAD_UPSTREAM_PROXY_CONNECT  what the proxy CONNECT names: address (the checked IP,
                         default) or host (the name, for proxies with domain rules)
   KUMOBAD_DISK_MODE     auto (default) gives each sandbox a clone of its image where the
