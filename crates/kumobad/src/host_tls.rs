@@ -241,6 +241,62 @@ fn private_dir(dir: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot create {}: {error}", dir.display()))
 }
 
+fn beside(dir: &Path, suffix: &str) -> PathBuf {
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    dir.with_file_name(name)
+}
+
+fn io(what: &str, path: &Path) -> impl FnOnce(std::io::Error) -> String {
+    let path = path.display().to_string();
+    let what = what.to_string();
+    move |error| format!("cannot {what} {path}: {error}")
+}
+
+fn sync_parent(dir: &Path) -> Result<(), String> {
+    let parent = dir.parent().unwrap_or(Path::new("."));
+    std::fs::File::open(parent)
+        .and_then(|parent| parent.sync_all())
+        .map_err(io("sync", parent))
+}
+
+fn recover(files: &HostFiles) -> Result<(), String> {
+    let (staged, previous) = (beside(&files.dir, ".new"), beside(&files.dir, ".old"));
+    if !files.dir.exists() && previous.exists() {
+        std::fs::rename(&previous, &files.dir).map_err(io("restore", &previous))?;
+        sync_parent(&files.dir)?;
+    }
+    for leftover in [staged, previous] {
+        if leftover.exists() {
+            std::fs::remove_dir_all(&leftover).map_err(io("remove", &leftover))?;
+        }
+    }
+    Ok(())
+}
+
+fn replace(files: &HostFiles, contents: [(PathBuf, String); 5]) -> Result<(), String> {
+    let staged = HostFiles {
+        dir: beside(&files.dir, ".new"),
+    };
+    let previous = beside(&files.dir, ".old");
+    if let Some(parent) = files.dir.parent() {
+        std::fs::create_dir_all(parent).map_err(io("create", parent))?;
+    }
+    private_dir(&staged.dir)?;
+    for (path, text) in &contents {
+        write(&staged.dir.join(path.file_name().unwrap_or_default()), text)?;
+    }
+    if files.dir.exists() {
+        std::fs::rename(&files.dir, &previous).map_err(io("move aside", &files.dir))?;
+    }
+    std::fs::rename(&staged.dir, &files.dir).map_err(io("move into place", &staged.dir))?;
+    sync_parent(&files.dir)?;
+    if previous.exists() {
+        std::fs::remove_dir_all(&previous).map_err(io("remove", &previous))?;
+    }
+    Ok(())
+}
+
 pub fn init(
     files: &HostFiles,
     requested: &[String],
@@ -251,6 +307,7 @@ pub fn init(
         .iter()
         .map(|address| parse_address(address))
         .collect::<Result<Vec<_>, _>>()?;
+    recover(files)?;
     let present: Vec<PathBuf> = files
         .all()
         .into_iter()
@@ -296,17 +353,19 @@ pub fn init(
     };
     let (server_pem, server_key) = server_certificate(&config)?;
     let (ca_pem, ca_key) = client_authority(&config)?;
-    private_dir(&files.dir)?;
-    write(&files.server_key(), &server_key)?;
-    write(&files.server_cert(), &server_pem)?;
-    write(&files.client_ca_key(), &ca_key)?;
-    write(&files.client_ca(), &ca_pem)?;
-    write(
-        &files.config_path(),
-        &format!(
-            "{}\n",
-            serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?
-        ),
+    let host_json = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?
+    );
+    replace(
+        files,
+        [
+            (files.server_key(), server_key),
+            (files.server_cert(), server_pem),
+            (files.client_ca_key(), ca_key),
+            (files.client_ca(), ca_pem),
+            (files.config_path(), host_json),
+        ],
     )?;
     Ok(Initialized {
         config,
@@ -410,6 +469,65 @@ mod tests {
         assert_eq!(forced.config.address, "other.example");
         assert_ne!(std::fs::read(files.server_key()).unwrap(), key);
         assert_ne!(std::fs::read(files.client_ca_key()).unwrap(), ca);
+    }
+
+    fn snapshot(files: &HostFiles) -> Vec<Vec<u8>> {
+        files
+            .all()
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn force_swaps_the_whole_directory_and_leaves_nothing_behind() {
+        let home = tempfile::tempdir().unwrap();
+        let files = HostFiles::in_home(home.path());
+        init(&files, &[], &known(), false).unwrap();
+        let before = snapshot(&files);
+        init(&files, &[], &known(), true).unwrap();
+        let after = snapshot(&files);
+        assert!(
+            before[..4]
+                .iter()
+                .zip(&after[..4])
+                .all(|(old, new)| old != new)
+        );
+        assert_eq!(before[4], after[4], "host.json");
+        crate::tls::load(&files.tls_files()).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(home.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["tls"]);
+        let mode = std::fs::metadata(&files.dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn an_interrupted_force_is_undone_by_the_next_init() {
+        let home = tempfile::tempdir().unwrap();
+        let files = HostFiles::in_home(home.path());
+        init(&files, &[], &known(), false).unwrap();
+        let before = snapshot(&files);
+        let previous = home.path().join("tls.old");
+        let staged = home.path().join("tls.new");
+        std::fs::rename(&files.dir, &previous).unwrap();
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("server.key"), "half written").unwrap();
+        let resumed = init(&files, &[], &known(), false).unwrap();
+        assert!(!resumed.created);
+        assert_eq!(snapshot(&files), before);
+        assert!(!previous.exists() && !staged.exists());
+        crate::tls::load(&files.tls_files()).unwrap();
+
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(staged.join("server.key"), "half written").unwrap();
+        let kept = init(&files, &[], &known(), false).unwrap();
+        assert!(!kept.created);
+        assert_eq!(snapshot(&files), before);
+        assert!(!staged.exists());
     }
 
     #[test]

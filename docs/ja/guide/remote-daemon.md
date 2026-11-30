@@ -130,7 +130,7 @@ jq -n --arg token "$TOKEN" --rawfile csr fleet.csr \
     https://sandboxes.example.com:7788/v1/pair
 ```
 
-応答には`certificate`、`caCertificate`、ベアラートークンの`token`、`hostId`、`name`、`notAfterMs`が入ります。kumobadは証明書にクライアントCAで署名します。有効期間は1年、用途はクライアント認証だけで、共通名は`name`です。CSRからは公開鍵だけを使います。証明書、`fleet.key`、トークンは[クライアント証明書を必須にする](#クライアント証明書を必須にする)と同じように使います。kumobadは名前つきで`paired`を記録します。間違った、使用済みの、または期限切れのトークンには403で答えて`pair_refused`を記録し、1分以内にそれが5回あると、その1分が過ぎるまでペアリングの試みにはすべて`Retry-After`つきの429 `rate_limited`で答えます。ペアリングしたフリートの証明書を無効にするには、`kumobad host init --force`を実行して`SIGHUP`を送ります。残すフリートはペアリングし直します。
+応答には`certificate`、`caCertificate`、ベアラートークンの`token`、`hostId`、`name`、`notAfterMs`が入ります。kumobadは証明書にクライアントCAで署名します。有効期間は1年、用途はクライアント認証だけで、共通名は`name`です。CSRからは公開鍵だけを使います。証明書、`fleet.key`、トークンは[クライアント証明書を必須にする](#クライアント証明書を必須にする)と同じように使います。kumobadは名前つきで`paired`を記録します。間違った、使用済みの、または期限切れのトークンには403で答えて`pair_refused`を記録します。1つのアドレス(IPv6では1つの/64)から1分以内にそれが5回あると、その1分が過ぎるまで、そこからの間違ったトークンには`Retry-After`つきの429 `rate_limited`で答えます。有効なトークンは常にペアリングできます。ペアリングしたフリートの証明書を無効にするには、`kumobad host init --force`を実行して`SIGHUP`を送ります。残すフリートはペアリングし直します。kumobadが新しいファイルを読み込むまで、ペアリングは503 `unavailable`で答えてコードを使わずに残すので、リスナーが拒否する証明書を渡すことはありません。`--force`は新しいファイルを`tls`の隣の`tls.new`に書いてからディレクトリを入れ替えるので、途中で止まっても古いファイルが残り、次の`host init`が後始末をします。
 
 ## プレビューとライブビューを開く
 
