@@ -75,6 +75,10 @@ export function readSource(value: string, stdin: () => Buffer): Buffer {
   return Buffer.from(value);
 }
 
+const TRUE_WORDS = ["true", "1", "yes"];
+const FALSE_WORDS = ["false", "0", "no"];
+const BOOLEAN_WORDS = [...TRUE_WORDS, ...FALSE_WORDS];
+
 function scalar(schema: JsonSchema, raw: string, name: string): unknown {
   if (raw === "null" && types(schema).includes("null")) return null;
   const invalid = (kind: string) => new UsageError(`${name} must be ${kind}, got ${raw}`);
@@ -86,8 +90,8 @@ function scalar(schema: JsonSchema, raw: string, name: string): unknown {
       if (raw.trim() === "" || Number.isNaN(Number(raw))) throw invalid("a number");
       return Number(raw);
     case "boolean":
-      if (["true", "1", "yes"].includes(raw)) return true;
-      if (["false", "0", "no"].includes(raw)) return false;
+      if (TRUE_WORDS.includes(raw)) return true;
+      if (FALSE_WORDS.includes(raw)) return false;
       throw invalid("true or false");
     default:
       if (schema.enum && !schema.enum.includes(raw)) {
@@ -240,7 +244,7 @@ export function parseArgs(
       if (eq >= 0) raw = flag.slice(eq + 1);
       else if (
         primary(schema) === "boolean" &&
-        (before[index + 1] === undefined || (before[index + 1] as string).startsWith("--"))
+        !BOOLEAN_WORDS.includes(before[index + 1] as string)
       ) {
         raw = "true";
       } else raw = next();

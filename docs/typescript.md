@@ -76,6 +76,8 @@ await sandbox.start();
 await sandbox.delete();
 ```
 
+`create()` creates and boots the sandbox in one request. When every running slot is in use (`KUMOBAD_MAX_RUNNING`) it throws a `KumobaError` with code `capacity` and `retryable: true` at once, before kumobad copies any disk, and nothing is left to delete. `waitMs` makes kumobad wait up to that many milliseconds (at most 600000) for a free slot first, and `kumoba.run()` takes it too; keep `timeoutMs`, if you set one, above it. `kumoba.capacity()` returns `{ running, maxRunning }`, plus `macosRunning` and `macosMaxRunning` on a Mac, to wait or queue instead of trying blindly. Against kumobad 0.8 or earlier `create()` creates and then starts in two requests as before, deleting the sandbox when the start fails, and remembers that for the client; `waitMs` is refused there with `invalid_request`, and `capacity()` throws `not_found`.
+
 `await using sandbox = await kumoba.create()` deletes the sandbox when the scope ends. It needs TypeScript 5.2 or later, or Node 24 for plain JavaScript.
 
 ## Ports, secrets and the desktop
@@ -132,7 +134,7 @@ await sandbox.desktop.click(200, 300, { timeoutMs: 10_000 });
 - Neither is set by default and calls wait as long as kumobad takes. kumobad bounds a boot itself, at 2 minutes for Linux and 5 for macOS.
 - `files.stream()` resolves once the download starts, so `timeoutMs` covers only opening it; `signal` still stops it partway, and the stream then emits the `aborted` error. `files.read()`, `files.download()` and `files.write()` count the whole transfer.
 - `kumoba.accessLog()` counts its time limit across every page, from the first one to the last.
-- When `create()` is aborted or times out while the sandbox boots, the SDK asks kumobad to delete the sandbox before it throws, and waits up to 10 seconds for that. `desktop.screenshot()` and `desktop.accessibilityTree()` remove their temporary file in the guest the same way. When `create()` stops before kumobad has replied to the create request itself, kumobad may have made a sandbox whose id the SDK never received; find it with `list()` and delete it.
+- When `create()` is aborted or times out, kumobad sees the request close and deletes the sandbox it was copying or booting. Against kumobad 0.8 or earlier the SDK asks kumobad to delete the sandbox before it throws, and waits up to 10 seconds for that; there, a `create()` that stops before kumobad has replied to the create request itself may leave a sandbox whose id the SDK never received; find it with `list()` and delete it. With `start: false` nothing boots, and the same holds for the create request. `desktop.screenshot()` and `desktop.accessibilityTree()` remove their temporary file in the guest when they are aborted.
 - `run()` already takes `signal`. Its `timeoutMs` is different: kumobad kills the command when it passes, and `run()` resolves with `timedOut: true` instead of throwing.
 
 ## Errors

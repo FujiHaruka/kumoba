@@ -38,7 +38,7 @@ The commands the daemon serves:
 | Command | What it does |
 | --- | --- |
 | `run` | Run one command in a fresh sandbox, stream its output, delete the sandbox |
-| `create`, `start`, `stop`, `delete` | Sandbox lifecycle; `create` leaves it stopped |
+| `create`, `start`, `stop`, `delete` | Sandbox lifecycle; `create` leaves it stopped unless you pass `--start` |
 | `list`, `get`, `update` | Find sandboxes by label, show one, change labels, timers or network |
 | `exec` | Run a command in a started sandbox and stream its output |
 | `shell` | Open an interactive shell in a started sandbox ([Open a shell](/guide/shell)) |
@@ -47,6 +47,7 @@ The commands the daemon serves:
 | `desktop` | Start the desktop and link to a live view in the browser |
 | `set-secrets`, `delete-secrets` | Secrets that never enter the guest |
 | `images`, `access-log` | Bootable images, and every proxied network connection |
+| `capacity` | Running slots in use and the `KUMOBAD_MAX_RUNNING` limit |
 | `commands` | Every command the daemon serves, with its JSON Schema |
 
 ## Arguments
@@ -103,13 +104,14 @@ An agent with a shell needs nothing beyond the CLI:
 
 ```sh
 kumoba commands --json | jq '.commands[] | {name, summary}'
-id=$(kumoba create --image default --labels task=fix-tests -q)
-kumoba start "$id" -q
+id=$(kumoba create --image default --labels task=fix-tests --start -q)
 kumoba exec "$id" --cwd /workspace -- pytest -q; echo "exit $?"
 kumoba list --label task:fix-tests --json
 ```
 
 Each command's `inputSchema` in `kumoba commands --json` is a JSON Schema, so it can be handed to a model as a tool definition as is.
+
+`create --start` boots the sandbox in the same call. When every running slot is in use it exits 1 at once, before any disk is copied, with `running sandbox capacity exhausted`; `--wait-ms 60000` waits up to a minute for a slot first, and `kumoba capacity` shows how many slots are in use.
 
 ## Examples
 
@@ -117,7 +119,7 @@ Each command's `inputSchema` in `kumoba commands --json` is a JSON Schema, so it
 kumoba run --image default --network.mode blocked -- python3 -c 'print(sum(range(10)))'
 kumoba run --timeout-ms 2000 -- sleep 5; echo $?          # 124
 
-id=$(kumoba create --image default -q); kumoba start "$id" -q
+id=$(kumoba create --image default --start -q)
 kumoba write-file "$id" --path /workspace/data.csv content=@./data.csv
 kumoba exec "$id" --cwd /workspace -- python3 -c 'import csv; print(sum(1 for _ in open("data.csv")))'
 kumoba read-file "$id" --path /workspace/out.png -o out.png

@@ -78,6 +78,9 @@ export type FakeKumobad = {
   stall: (method: string, path: string) => boolean;
   stalled: string[];
   stalledClosed: number;
+  maxRunning: number;
+  olderDaemon: boolean;
+  createBodies: Record<string, unknown>[];
   onExec: (call: FakeExecCall) => FakeExecReply;
   close(): Promise<void>;
 };
@@ -119,6 +122,17 @@ function link(fake: FakeKumobad, path: string) {
   return { url: fake.previewUrl === null ? null : `${fake.previewUrl}${path}`, path };
 }
 
+function running(fake: FakeKumobad): number {
+  return [...fake.sandboxes.values()].filter((each) => each.state === "started").length;
+}
+
+function capacityExhausted(response: ServerResponse): void {
+  response.writeHead(429, { "content-type": "application/json", "retry-after": "5" });
+  response.end(
+    JSON.stringify({ error: "capacity", message: "running sandbox capacity exhausted" })
+  );
+}
+
 function summary(sandbox: FakeSandbox) {
   const { files: _files, secrets: _secrets, ...rest } = sandbox;
   return rest;
@@ -152,6 +166,9 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     stall: () => false,
     stalled: [],
     stalledClosed: 0,
+    maxRunning: Number.POSITIVE_INFINITY,
+    olderDaemon: false,
+    createBodies: [],
     onExec: () => ({ stdout: "", exitCode: 0 }),
     close: async () => {
       const closed = Promise.all(
@@ -240,8 +257,26 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         send(response, 200, { images: ["default", "test"] });
         return;
       }
+      if (method === "GET" && url.pathname === "/v1/capacity" && !fake.olderDaemon) {
+        send(response, 200, { running: running(fake), maxRunning: fake.maxRunning });
+        return;
+      }
       if (method === "POST" && url.pathname === "/v1/sandboxes") {
-        const input = JSON.parse((await body(request)).toString()) as Partial<FakeSandbox>;
+        const raw = JSON.parse((await body(request)).toString()) as Record<string, unknown>;
+        fake.createBodies.push(raw);
+        const input = raw as Partial<FakeSandbox>;
+        const unknown = ["start", "waitMs"].find((field) => field in raw);
+        if (fake.olderDaemon && unknown !== undefined) {
+          send(response, 400, {
+            error: "invalid_request",
+            message: `unknown field \`${unknown}\`, expected one of \`image\`, \`labels\` at line 1 column 9`,
+          });
+          return;
+        }
+        if (raw.start === true && running(fake) >= fake.maxRunning) {
+          capacityExhausted(response);
+          return;
+        }
         counter += 1;
         const created: FakeSandbox = {
           id: `sbx-${counter}`,
@@ -254,7 +289,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           network: input.network ?? { mode: "open", hosts: [] },
           createdAtMs: Date.now() + counter,
           lastActivityAtMs: Date.now(),
-          state: "stopped",
+          state: raw.start === true ? "started" : "stopped",
           files: new Map(),
           secrets: [],
         };
@@ -328,6 +363,13 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       } else if (method === "DELETE" && action === undefined) {
         fake.sandboxes.delete(sandbox.id);
         send(response, 200, { deleted: true });
+      } else if (
+        method === "POST" &&
+        action === "start" &&
+        sandbox.state !== "started" &&
+        running(fake) >= fake.maxRunning
+      ) {
+        capacityExhausted(response);
       } else if (method === "POST" && (action === "start" || action === "stop")) {
         sandbox.state = action === "start" ? "started" : "stopped";
         send(response, 200, summary(sandbox));

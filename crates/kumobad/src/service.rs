@@ -1,10 +1,10 @@
 use crate::model::{
-    CreateRequest, Meta, NetworkMode, SecretSpec, Summary, UpdateRequest, check_label_keys,
-    labels_match,
+    CreateRequest, MAX_WAIT_MS, Meta, NetworkMode, SecretSpec, Summary, UpdateRequest,
+    check_label_keys, labels_match,
 };
 use kumoba::{
-    EgressEndpoint, HttpConnectPolicy, Network, Runtime, Sandbox, SandboxConfig, SecretId,
-    SecretStore, SecretValue, State,
+    EgressEndpoint, HttpConnectPolicy, Network, Reservation, Runtime, Sandbox, SandboxConfig,
+    SecretId, SecretStore, SecretValue, State,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -505,13 +505,30 @@ impl Service {
         })
     }
 
-    pub async fn create(&self, request: CreateRequest, ephemeral: bool) -> ApiResult<Summary> {
+    fn sandbox_config(&self, request: &CreateRequest) -> ApiResult<SandboxConfig> {
         check_label_keys(&request.labels).map_err(ApiError::bad_request)?;
-        let image = self.image_path(&request.image)?;
-        let mut config = SandboxConfig::new(image);
+        let mut config = SandboxConfig::new(self.image_path(&request.image)?);
         config.vcpus = request.cpu;
         config.memory_mib = request.memory_mib;
         config.network = network_policy(&request.network)?;
+        Ok(config)
+    }
+
+    pub async fn reserve(&self, request: &CreateRequest) -> ApiResult<Reservation> {
+        if request.wait_ms > MAX_WAIT_MS {
+            return Err(ApiError::bad_request(format!(
+                "waitMs is at most {MAX_WAIT_MS}"
+            )));
+        }
+        let config = self.sandbox_config(request)?;
+        Ok(self
+            .runtime
+            .reserve(&config, Duration::from_millis(request.wait_ms))
+            .await?)
+    }
+
+    pub async fn create(&self, request: CreateRequest, ephemeral: bool) -> ApiResult<Summary> {
+        let config = self.sandbox_config(&request)?;
         let sandbox = self.runtime.create(config).await?;
         let meta = Meta {
             id: sandbox.id().to_string(),
@@ -584,11 +601,22 @@ impl Service {
     }
 
     pub async fn start(&self, id: &str) -> ApiResult<Summary> {
+        self.boot(id, None).await
+    }
+
+    pub async fn start_reserved(&self, id: &str, reservation: Reservation) -> ApiResult<Summary> {
+        self.boot(id, Some(reservation)).await
+    }
+
+    async fn boot(&self, id: &str, reservation: Option<Reservation>) -> ApiResult<Summary> {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
             if sandbox.state()? != State::Running {
-                sandbox.start().await?;
+                match reservation {
+                    Some(reservation) => sandbox.start_reserved(reservation).await?,
+                    None => sandbox.start().await?,
+                }
             }
             entry.started.store(true, Ordering::SeqCst);
             entry.stopped_at_ms.store(0, Ordering::SeqCst);
@@ -1099,6 +1127,8 @@ mod tests {
                     auto_stop_minutes: 1,
                     auto_delete_minutes: Some(1),
                     network: crate::model::NetworkSpec::default(),
+                    start: false,
+                    wait_ms: 0,
                 },
                 false,
             )

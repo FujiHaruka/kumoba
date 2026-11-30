@@ -162,6 +162,20 @@ describe("kumoba CLI", () => {
     expect(fake.execs.at(-1)).toMatchObject({ sandboxId: id, argv: ["sh", "-c", "exit 7"] });
   });
 
+  it("creates a started sandbox with --start and reads the running capacity", async () => {
+    fake.maxRunning = 1;
+    expect(
+      await main(["create", "--image", "test", "--start", "-q", "--wait-ms", "2000"], io())
+    ).toBe(0);
+    expect(fake.createBodies.at(-1)).toMatchObject({ start: true, waitMs: 2000 });
+    out = [];
+    expect(await main(["capacity"], io())).toBe(0);
+    expect(JSON.parse(text())).toEqual({ running: 1, maxRunning: 1 });
+    expect(await main(["create", "--image", "test", "--start", "-q"], io())).not.toBe(0);
+    expect(err.join("")).toContain("capacity");
+    expect(fake.sandboxes.size).toBe(1);
+  });
+
   it("runs a one-shot command through /v1/run", async () => {
     fake.onExec = () => ({ stdout: "aarch64\n", exitCode: 0 });
     expect(await main(["run", "--image", "test", "--", "uname", "-m"], io())).toBe(0);

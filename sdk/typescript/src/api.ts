@@ -26,6 +26,12 @@ const summarySchema = z.object({
 
 const listSchema = z.object({ sandboxes: z.array(summarySchema), truncated: z.boolean() });
 const imagesSchema = z.object({ images: z.array(z.string()) });
+const capacitySchema = z.object({
+  running: z.number(),
+  maxRunning: z.number(),
+  macosRunning: z.number().optional(),
+  macosMaxRunning: z.number().optional(),
+});
 
 const execEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.enum(["stdout", "stderr"]), data: z.string() }),
@@ -82,6 +88,7 @@ const deletedSchema = z.object({ deletedNames: z.array(z.string()) });
 const anySchema = z.unknown();
 
 export type Summary = z.infer<typeof summarySchema>;
+export type CapacitySummary = z.infer<typeof capacitySchema>;
 export type AccessEntrySummary = z.infer<typeof accessEntrySchema>;
 export type ExecEvent = z.infer<typeof execEventSchema>;
 
@@ -93,6 +100,8 @@ export type CreateRequest = {
   autoStopMinutes: number;
   autoDeleteMinutes: number | null;
   network: Network;
+  start?: boolean;
+  waitMs?: number;
 };
 
 export type ExecRequest = {
@@ -109,6 +118,7 @@ export type RunRequest = ExecRequest & {
   memoryMib?: number;
   labels?: Record<string, string>;
   network?: Network;
+  waitMs?: number;
 };
 
 const MAX_EXEC_LINE = 1024 * 1024;
@@ -140,6 +150,10 @@ export class Api {
   async images(signal?: AbortSignal): Promise<string[]> {
     return (await this.http.json(imagesSchema, { method: "GET", path: "/v1/images", signal }))
       .images;
+  }
+
+  async capacity(signal?: AbortSignal): Promise<CapacitySummary> {
+    return this.http.json(capacitySchema, { method: "GET", path: "/v1/capacity", signal });
   }
 
   async create(request: CreateRequest, signal?: AbortSignal): Promise<Summary> {

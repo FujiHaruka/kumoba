@@ -8,12 +8,14 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) struct Inner {
     pub config: RuntimeConfig,
-    pub capacity: Arc<tokio::sync::Semaphore>,
-    pub macos_capacity: Arc<tokio::sync::Semaphore>,
+    pub capacity: Arc<Semaphore>,
+    pub macos_capacity: Arc<Semaphore>,
     pub _lock: File,
     pub authority: Option<Arc<crate::secret_https::Authority>>,
 }
@@ -34,6 +36,72 @@ impl Inner {
         };
         store.validate_bindings(&config.secrets, policy)
     }
+
+    pub(crate) fn slots(
+        &self,
+        machine: bool,
+        reservation: Option<Reservation>,
+    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
+        let (running, reserved_machine) = match reservation {
+            Some(reservation) if Arc::ptr_eq(reservation.running.semaphore(), &self.capacity) => {
+                (reservation.running, reservation.machine)
+            }
+            Some(_) => {
+                return Err(Error::InvalidInput(
+                    "the reservation belongs to another runtime".into(),
+                ));
+            }
+            None => (free_slot(&self.capacity)?, None),
+        };
+        let machine = match (machine, reserved_machine) {
+            (false, _) => None,
+            (true, Some(permit)) => Some(permit),
+            (true, None) => Some(free_slot(&self.macos_capacity)?),
+        };
+        Ok((running, machine))
+    }
+}
+
+fn free_slot(semaphore: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
+    semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Error::Capacity)
+}
+
+async fn slot_by(
+    semaphore: &Arc<Semaphore>,
+    deadline: tokio::time::Instant,
+) -> Result<OwnedSemaphorePermit> {
+    if let Ok(permit) = free_slot(semaphore) {
+        return Ok(permit);
+    }
+    match tokio::time::timeout_at(deadline, semaphore.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(Error::Capacity),
+    }
+}
+
+#[must_use = "a reservation holds a running slot until it is dropped or a start takes it"]
+pub struct Reservation {
+    running: OwnedSemaphorePermit,
+    machine: Option<OwnedSemaphorePermit>,
+}
+
+impl std::fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reservation")
+            .field("macos", &self.machine.is_some())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capacity {
+    pub running: usize,
+    pub max_running: usize,
+    pub macos_running: usize,
+    pub macos_max_running: usize,
 }
 
 #[derive(Clone)]
@@ -112,7 +180,7 @@ impl Runtime {
                 remove_trash(&entry.path())?;
             }
         }
-        let capacity = Arc::new(tokio::sync::Semaphore::new(config.max_running));
+        let capacity = Arc::new(Semaphore::new(config.max_running));
         let authority = config
             .secret_store
             .as_ref()
@@ -123,7 +191,7 @@ impl Runtime {
             inner: Arc::new(Inner {
                 config,
                 capacity,
-                macos_capacity: Arc::new(tokio::sync::Semaphore::new(MACOS_VM_LIMIT)),
+                macos_capacity: Arc::new(Semaphore::new(MACOS_VM_LIMIT)),
                 _lock: lock,
                 authority,
             }),
@@ -132,6 +200,28 @@ impl Runtime {
 
     pub async fn create(&self, config: SandboxConfig) -> Result<Sandbox> {
         self.create_verified(config, None).await
+    }
+
+    pub async fn reserve(&self, config: &SandboxConfig, wait: Duration) -> Result<Reservation> {
+        config.validate()?;
+        self.inner.validate_secrets(config)?;
+        let deadline = tokio::time::Instant::now() + wait;
+        let machine = if is_machine(&config.image) {
+            Some(slot_by(&self.inner.macos_capacity, deadline).await?)
+        } else {
+            None
+        };
+        let running = slot_by(&self.inner.capacity, deadline).await?;
+        Ok(Reservation { running, machine })
+    }
+
+    pub fn capacity(&self) -> Capacity {
+        Capacity {
+            running: self.inner.config.max_running - self.inner.capacity.available_permits(),
+            max_running: self.inner.config.max_running,
+            macos_running: MACOS_VM_LIMIT - self.inner.macos_capacity.available_permits(),
+            macos_max_running: MACOS_VM_LIMIT,
+        }
     }
 
     pub(crate) async fn create_verified(

@@ -1,7 +1,7 @@
 use crate::{
     Command, Error, ExecOutput, ExecSummary, GuestPath, Network, Result, SandboxId, State,
     StopOutcome, Termination,
-    runtime::{Inner, Manifest, Snapshot, save_manifest},
+    runtime::{Inner, Manifest, Reservation, Snapshot, save_manifest},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use kumoba_protocol::{Request, Response, VERSION, WorkerConfig, receive, send};
@@ -185,6 +185,12 @@ impl Sandbox {
         Ok(())
     }
     pub async fn start(&mut self) -> Result<()> {
+        self.boot(None).await
+    }
+    pub async fn start_reserved(&mut self, reservation: Reservation) -> Result<()> {
+        self.boot(Some(reservation)).await
+    }
+    async fn boot(&mut self, reservation: Option<Reservation>) -> Result<()> {
         self.available()?;
         self.manifest.config.validate()?;
         self.inner.validate_secrets(&self.manifest.config)?;
@@ -200,22 +206,7 @@ impl Sandbox {
                 "host mounts are not supported in macOS sandboxes yet".into(),
             ));
         }
-        let permit = self
-            .inner
-            .capacity
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Capacity)?;
-        let machine_permit = match machine {
-            Some(_) => Some(
-                self.inner
-                    .macos_capacity
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| Error::Capacity)?,
-            ),
-            None => None,
-        };
+        let (permit, machine_permit) = self.inner.slots(machine.is_some(), reservation)?;
         let machine_vm = machine.is_some();
         let boot_timeout = if machine_vm {
             self.inner.config.boot_timeout.max(MACOS_BOOT_TIMEOUT)
