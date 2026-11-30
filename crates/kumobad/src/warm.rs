@@ -1,12 +1,9 @@
 use crate::stderr::Level;
 use std::{
     collections::HashSet,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-
-pub const RESERVE_BYTES: u64 = 2 << 30;
 
 pub struct Warmer {
     pending: Mutex<HashSet<PathBuf>>,
@@ -14,7 +11,7 @@ pub struct Warmer {
 }
 
 impl Warmer {
-    pub fn start(runtime: kumoba::Runtime, state_dir: PathBuf, reserve: u64) -> Arc<Self> {
+    pub fn start(runtime: kumoba::Runtime) -> Arc<Self> {
         let (queue, mut requests) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
         let warmer = Arc::new(Self {
             pending: Mutex::default(),
@@ -24,7 +21,7 @@ impl Warmer {
         tokio::spawn(async move {
             let mut skipped = HashSet::new();
             while let Some(image) = requests.recv().await {
-                warm(&runtime, &state_dir, reserve, &image, &mut skipped).await;
+                warm(&runtime, &image, &mut skipped).await;
                 let Some(warmer) = handle.upgrade() else {
                     break;
                 };
@@ -48,57 +45,35 @@ impl Warmer {
     }
 }
 
-pub fn fits(free: u64, needed: u64, reserve: u64) -> bool {
-    free.checked_sub(needed).is_some_and(|left| left >= reserve)
-}
-
-fn needed(mode: kumoba::DiskMode, image: &Path, state_dir: &Path) -> std::io::Result<u64> {
-    let image = std::fs::metadata(image)?;
-    let clones = mode == kumoba::DiskMode::Reflink
-        && std::fs::metadata(state_dir).is_ok_and(|state| state.dev() == image.dev());
-    Ok(if clones { 0 } else { image.blocks() * 512 })
-}
-
-async fn warm(
-    runtime: &kumoba::Runtime,
-    state_dir: &Path,
-    reserve: u64,
-    image: &Path,
-    skipped: &mut HashSet<PathBuf>,
-) {
+async fn warm(runtime: &kumoba::Runtime, image: &Path, skipped: &mut HashSet<PathBuf>) {
     if runtime.base_ready(image) != Some(false) {
         return;
     }
-    let space = needed(runtime.disk_mode(), image, state_dir)
-        .and_then(|needed| Ok((fs2::available_space(state_dir)?, needed)));
-    match space {
-        Ok((free, needed)) if fits(free, needed, reserve) => {
+    match runtime.prepare_base(image).await {
+        Ok(()) => {
             skipped.remove(image);
-            if let Err(error) = runtime.prepare_base(image).await {
-                crate::stderr::event(
-                    Level::Error,
-                    "base_failed",
-                    serde_json::json!({"image": image, "error": error.to_string()}),
-                );
-            }
         }
-        Ok((free, needed)) => {
+        Err(kumoba::Error::DiskFull {
+            needed_bytes,
+            free_bytes,
+            min_free_bytes,
+        }) => {
             if skipped.insert(image.to_path_buf()) {
                 crate::stderr::event(
                     Level::Warn,
                     "base_skipped",
                     serde_json::json!({
                         "image": image,
-                        "neededMib": needed >> 20,
-                        "leftMib": free.saturating_sub(needed) >> 20,
-                        "reserveMib": reserve >> 20,
+                        "neededMib": needed_bytes >> 20,
+                        "freeMib": free_bytes >> 20,
+                        "minFreeMib": min_free_bytes >> 20,
                     }),
                 );
             }
         }
         Err(error) => crate::stderr::event(
             Level::Error,
-            "base_skipped",
+            "base_failed",
             serde_json::json!({"image": image, "error": error.to_string()}),
         ),
     }
@@ -108,41 +83,43 @@ async fn warm(
 mod tests {
     use super::*;
 
-    #[test]
-    fn warming_keeps_the_reserve_free() {
-        assert!(fits(10 << 30, 4 << 30, 2 << 30));
-        assert!(fits(6 << 30, 4 << 30, 2 << 30));
-        assert!(!fits(6 << 30, (4 << 30) + 1, 2 << 30));
-        assert!(!fits(1 << 30, 4 << 30, 0));
-        assert!(fits(0, 0, 0));
-    }
-
     #[tokio::test]
     async fn a_requested_image_gets_its_base_once_there_is_room() {
         let root = tempfile::Builder::new()
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()
             .unwrap();
-        let state = std::fs::canonicalize(root.path()).unwrap().join("state");
-        let image = state.with_file_name("image.raw");
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let image = root.join("image.raw");
         std::fs::write(&image, b"disk").unwrap();
-        let mut config = kumoba::RuntimeConfig::new(
-            "/usr/bin/false",
-            "/usr/bin/false",
-            "/usr/bin/false",
-            &state,
-        );
-        config.disk_mode = Some(kumoba::DiskMode::Layer);
-        let runtime = kumoba::Runtime::open(config).await.unwrap();
-        let full = Warmer::start(runtime.clone(), state.clone(), u64::MAX);
-        full.request(&image);
-        full.request(&image);
+        let runtime = |state: &str, min_free_disk_bytes: u64| {
+            let mut config = kumoba::RuntimeConfig::new(
+                "/usr/bin/false",
+                "/usr/bin/false",
+                "/usr/bin/false",
+                root.join(state),
+            );
+            config.disk_mode = Some(kumoba::DiskMode::Layer);
+            config.min_free_disk_bytes = min_free_disk_bytes;
+            kumoba::Runtime::open(config)
+        };
+        let full = runtime("full", u64::MAX).await.unwrap();
+        let warmer = Warmer::start(full.clone());
+        warmer.request(&image);
+        warmer.request(&image);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert_eq!(runtime.base_ready(&image), Some(false));
-        let roomy = Warmer::start(runtime.clone(), state.clone(), 0);
-        roomy.request(&image);
+        assert_eq!(full.base_ready(&image), Some(false));
+        assert_eq!(
+            crate::stderr::recorded::matching(
+                |line| line["event"] == "base_skipped" && line["image"] == image.to_str().unwrap()
+            )
+            .len(),
+            1
+        );
+        let roomy = runtime("roomy", 0).await.unwrap();
+        Warmer::start(roomy.clone()).request(&image);
         for _ in 0..100 {
-            if runtime.base_ready(&image) == Some(true) {
+            if roomy.base_ready(&image) == Some(true) {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

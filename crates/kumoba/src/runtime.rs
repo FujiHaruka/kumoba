@@ -409,9 +409,7 @@ impl Runtime {
                             if !inner.uses_bases() || is_machine(&source) || inner.pinned(&source) {
                                 return Ok(());
                             }
-                            inner
-                                .bases
-                                .with_base(
+                            inner.bases.with_base(
                                 &source,
                                 &mut |from, to| {
                                     inner.copy_claimed(crate::disk_copy::copy_disk, from, to)
@@ -650,7 +648,11 @@ pub(crate) fn snapshot(
     let target = temp.path().join("root.raw");
     match disk {
         Disk::Raw => {
-            inner.copy_claimed(crate::disk_copy::copy_disk, &directory.join("root.raw"), &target)?;
+            inner.copy_claimed(
+                crate::disk_copy::copy_disk,
+                &directory.join("root.raw"),
+                &target,
+            )?;
         }
         Disk::Layer => {
             let layer = directory.join(crate::layer::LAYER_FILE);

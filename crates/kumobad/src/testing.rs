@@ -279,7 +279,6 @@ impl Daemon {
                 max_running_source,
                 labels,
                 drain,
-                warm_reserve: 0,
             },
             access,
             exits,

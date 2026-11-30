@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) type CopyFn = fn(&Path, &Path) -> std::io::Result<u64>;
+pub(crate) type CopyFn<'a> = &'a mut dyn FnMut(&Path, &Path) -> Result<u64>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
@@ -84,7 +84,7 @@ impl Bases {
     pub(crate) fn with_base<T>(
         &self,
         source: &Path,
-        copy: CopyFn,
+        copy: CopyFn<'_>,
         place: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<T> {
         let stamp = Stamp::of(source)?;
@@ -101,7 +101,7 @@ impl Bases {
         placed
     }
 
-    fn build(&self, source: &Path, stamp: &Stamp, base: &Path, copy: CopyFn) -> Result<()> {
+    fn build(&self, source: &Path, stamp: &Stamp, base: &Path, copy: CopyFn<'_>) -> Result<()> {
         let staging = tempfile::Builder::new()
             .prefix(".creating-")
             .tempdir_in(&self.dir)?;
@@ -234,9 +234,9 @@ mod tests {
 
     static COPIES: AtomicUsize = AtomicUsize::new(0);
 
-    fn counting_copy(source: &Path, target: &Path) -> std::io::Result<u64> {
+    fn counting_copy(source: &Path, target: &Path) -> Result<u64> {
         COPIES.fetch_add(1, Ordering::SeqCst);
-        crate::disk_copy::copy_disk(source, target)
+        crate::disk_copy::copy_disk(source, target, &mut || Ok(()))
     }
 
     fn store() -> (tempfile::TempDir, Bases, PathBuf) {
@@ -263,10 +263,10 @@ mod tests {
         let before = COPIES.load(Ordering::SeqCst);
         assert!(!bases.ready(&image));
         let first = bases
-            .with_base(&image, counting_copy, |base| Ok(base.to_path_buf()))
+            .with_base(&image, &mut counting_copy, |base| Ok(base.to_path_buf()))
             .unwrap();
         let second = bases
-            .with_base(&image, counting_copy, |base| Ok(base.to_path_buf()))
+            .with_base(&image, &mut counting_copy, |base| Ok(base.to_path_buf()))
             .unwrap();
         assert_eq!(first, second);
         assert!(bases.ready(&image));
@@ -282,7 +282,7 @@ mod tests {
         std::fs::rename(image.with_extension("next"), &image).unwrap();
         assert!(!bases.ready(&image));
         let third = bases
-            .with_base(&image, counting_copy, |base| Ok(base.to_path_buf()))
+            .with_base(&image, &mut counting_copy, |base| Ok(base.to_path_buf()))
             .unwrap();
         assert_ne!(third, first);
         assert_eq!(std::fs::read(&third).unwrap(), b"version two");
@@ -294,11 +294,11 @@ mod tests {
     #[test]
     fn a_failed_copy_leaves_no_base() {
         let (_dir, bases, image) = store();
-        fn failing(_: &Path, target: &Path) -> std::io::Result<u64> {
+        fn failing(_: &Path, target: &Path) -> Result<u64> {
             std::fs::write(target, b"partial")?;
-            Err(std::io::Error::from_raw_os_error(libc::EIO))
+            Err(std::io::Error::from_raw_os_error(libc::EIO).into())
         }
-        assert!(bases.with_base(&image, failing, |_| Ok(())).is_err());
+        assert!(bases.with_base(&image, &mut failing, |_| Ok(())).is_err());
         assert!(!bases.ready(&image));
         assert!(
             names(&bases.dir).iter().all(|name| name.ends_with(".lock")),
@@ -310,10 +310,14 @@ mod tests {
     #[test]
     fn collect_drops_bases_of_changed_or_missing_images_and_stale_staging() {
         let (_dir, bases, image) = store();
-        bases.with_base(&image, counting_copy, |_| Ok(())).unwrap();
+        bases
+            .with_base(&image, &mut counting_copy, |_| Ok(()))
+            .unwrap();
         let other = image.with_file_name("other.raw");
         std::fs::write(&other, b"other").unwrap();
-        bases.with_base(&other, counting_copy, |_| Ok(())).unwrap();
+        bases
+            .with_base(&other, &mut counting_copy, |_| Ok(()))
+            .unwrap();
         std::fs::create_dir(bases.dir.join(".creating-stale")).unwrap();
         std::fs::write(bases.dir.join("orphan.raw"), b"no record").unwrap();
         std::fs::remove_file(&other).unwrap();
@@ -328,7 +332,7 @@ mod tests {
     fn verify_hashes_once_and_rejects_a_wrong_digest() {
         let (_dir, bases, image) = store();
         let base = bases
-            .with_base(&image, counting_copy, |base| Ok(base.to_path_buf()))
+            .with_base(&image, &mut counting_copy, |base| Ok(base.to_path_buf()))
             .unwrap();
         let digest = crate::runtime::hash_file(&base).unwrap();
         assert!(matches!(

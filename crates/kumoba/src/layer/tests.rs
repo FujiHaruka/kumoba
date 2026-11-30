@@ -79,8 +79,12 @@ fn whole(disk: &Disk, size: u64) -> Vec<u8> {
     contents
 }
 
-fn damaged(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("damaged")
+fn damaged(error: &impl ToString) -> bool {
+    error.to_string().contains("sandbox disk layer is damaged")
+}
+
+fn copy(source: &Path, target: &Path) -> crate::Result<u64> {
+    crate::disk_copy::copy_disk(source, target, &mut || Ok(()))
 }
 
 #[test]
@@ -144,13 +148,7 @@ fn flatten_produces_the_disk_the_guest_sees() {
     let expected = whole(&disk, size);
     drop(disk);
     let target = fixture.layer.with_file_name("flat.raw");
-    flatten(
-        &fixture.layer,
-        &fixture.base,
-        &target,
-        crate::disk_copy::copy_disk,
-    )
-    .unwrap();
+    flatten(&fixture.layer, &fixture.base, &target, copy).unwrap();
     let flat = std::fs::read(&target).unwrap();
     assert_eq!(flat.len() as u64, size);
     assert!(
@@ -163,13 +161,7 @@ fn flatten_produces_the_disk_the_guest_sees() {
 fn flatten_of_an_untouched_layer_is_the_base() {
     let fixture = fixture(3 * CLUSTER + 100);
     let target = fixture.layer.with_file_name("flat.raw");
-    flatten(
-        &fixture.layer,
-        &fixture.base,
-        &target,
-        crate::disk_copy::copy_disk,
-    )
-    .unwrap();
+    flatten(&fixture.layer, &fixture.base, &target, copy).unwrap();
     assert_eq!(
         std::fs::read(&target).unwrap(),
         std::fs::read(&fixture.base).unwrap()
@@ -304,13 +296,7 @@ fn an_unexpected_layout_fails_closed() {
         assert!(damaged(&error), "{name}: {error}");
         assert_eq!(std::fs::read(&fixture.layer).unwrap(), before, "{name}");
         let target = fixture.layer.with_file_name("flat.raw");
-        let error = flatten(
-            &fixture.layer,
-            &fixture.base,
-            &target,
-            crate::disk_copy::copy_disk,
-        )
-        .unwrap_err();
+        let error = flatten(&fixture.layer, &fixture.base, &target, copy).unwrap_err();
         assert!(damaged(&error), "{name}: {error}");
         assert!(!target.exists(), "{name}");
     }
@@ -327,13 +313,7 @@ fn a_layer_whose_base_changed_size_is_not_flattened() {
         .set_len(8 * MIB)
         .unwrap();
     let target = fixture.layer.with_file_name("flat.raw");
-    let error = flatten(
-        &fixture.layer,
-        &fixture.base,
-        &target,
-        crate::disk_copy::copy_disk,
-    )
-    .unwrap_err();
+    let error = flatten(&fixture.layer, &fixture.base, &target, copy).unwrap_err();
     assert!(damaged(&error), "{error}");
 }
 

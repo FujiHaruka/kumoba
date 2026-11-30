@@ -340,8 +340,8 @@ pub(crate) fn flatten(
     layer: &Path,
     base: &Path,
     target: &Path,
-    copy: fn(&Path, &Path) -> io::Result<u64>,
-) -> io::Result<()> {
+    copy: impl FnOnce(&Path, &Path) -> crate::Result<u64>,
+) -> crate::Result<()> {
     let source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -367,7 +367,8 @@ pub(crate) fn flatten(
         output.write_all_at(&buffer[..length], offset)?;
     }
     output.set_len(layout.size)?;
-    output.sync_all()
+    output.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]

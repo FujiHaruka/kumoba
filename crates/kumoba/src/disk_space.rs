@@ -38,7 +38,7 @@ pub(crate) fn directory_bytes(directory: &Path) -> io::Result<u64> {
         let metadata = std::fs::symlink_metadata(entry.path())?;
         if metadata.is_dir() {
             total = total.saturating_add(directory_bytes(&entry.path())?);
-        } else if metadata.is_file() {
+        } else if metadata.is_file() && metadata.nlink() == 1 {
             total = total.saturating_add(metadata.blocks().saturating_mul(512));
         }
     }
@@ -276,5 +276,9 @@ mod tests {
         let bytes = directory_bytes(dir.path()).unwrap();
         assert!(bytes >= 3 << 20, "{bytes}");
         assert!(bytes < 64 << 20, "{bytes}");
+        let shared = tempfile::tempdir().unwrap();
+        std::fs::write(shared.path().join("base"), vec![7u8; 8 << 20]).unwrap();
+        std::fs::hard_link(shared.path().join("base"), dir.path().join("base.raw")).unwrap();
+        assert_eq!(directory_bytes(dir.path()).unwrap(), bytes);
     }
 }

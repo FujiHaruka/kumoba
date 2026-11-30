@@ -559,7 +559,6 @@ async fn run() -> Result<(), String> {
             max_running_source: options.max_running.source,
             labels: options.labels,
             drain: options.drain,
-            warm_reserve: warm::RESERVE_BYTES,
         },
         access_rx,
         exit_rx,
