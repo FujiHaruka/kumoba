@@ -273,12 +273,12 @@ export class Desktop {
   }
 
   /**
-   * A time-limited link to the live view, and which viewer it opens. `stream` is kumoba's
-   * own viewer and the link is its page. `vnc` is the noVNC bridge, where `vnc.html` under
-   * the link is the page; an image without the stream viewer gets it, and so does
-   * `viewer: "vnc"`. kumobad starts the desktop of a Linux sandbox when it isn't running. A
-   * macOS sandbox has no desktop helper inside it: kumobad reads its screen on the host, and
-   * the link is always the `stream` viewer. `watchOnly: true` asks kumobad for a link that can only watch,
+   * A time-limited link to the live view, ready to open, and which viewer it opens. `stream`
+   * is kumoba's own viewer. `vnc` is the noVNC bridge, and the link is its `vnc.html` page,
+   * connected and sized to the desktop; an image without the stream viewer gets it, and so
+   * does `viewer: "vnc"`. kumobad starts the desktop of a Linux sandbox when it isn't
+   * running. A macOS sandbox has no desktop helper inside it: kumobad reads its screen on the
+   * host, and the link is always the `stream` viewer. `watchOnly: true` asks kumobad for a link that can only watch,
    * and throws `upgrade_required` when the sandbox's image or kumobad has none, rather than
    * returning a link that controls the desktop.
    */

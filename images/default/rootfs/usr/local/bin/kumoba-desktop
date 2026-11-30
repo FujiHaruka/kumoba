@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import fcntl
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ NOVNC_PORT = 6080
 VIEW_PORT = 6090
 VIEW = "/usr/local/bin/kumoba-view"
 STATE = Path.home() / ".kumoba-desktop"
+PROC = Path("/proc")
 VIEW_TOKEN = STATE / "view.token"
 WATCH_TOKEN = STATE / "view-watch.token"
 HANDED_OVER = "KUMOBA_DESKTOP_VIEW_TOKENS"
@@ -54,7 +56,7 @@ BUTTONS = {"left": "1", "middle": "2", "right": "3"}
 
 def env():
     values = dict(os.environ, DISPLAY=DISPLAY)
-    for name in ["KUMOBA_VIEW_TOKEN", "KUMOBA_VIEW_WATCH_TOKEN", HANDED_OVER]:
+    for name in ["KUMOBA_VIEW_TOKEN", "KUMOBA_VIEW_WATCH_TOKEN", "KUMOBA_DESKTOP_VIEW_TOKEN", "KUMOBA_DESKTOP_WATCH_TOKEN", HANDED_OVER]:
         values.pop(name, None)
     bus = STATE / "dbus.env"
     if bus.is_file():
@@ -87,7 +89,7 @@ def command(name):
 def listening_sockets():
     address = f"0100007F:{VIEW_PORT:04X}"
     try:
-        rows = Path("/proc/net/tcp").read_text().splitlines()[1:]
+        rows = (PROC / "net" / "tcp").read_text().splitlines()[1:]
     except OSError:
         return set()
     return {f"socket:[{row.split()[9]}]" for row in rows if row.split()[1:4:2] == [address, "0A"]}
@@ -102,7 +104,7 @@ def watching():
     sockets = listening_sockets()
     for pid in found.stdout.split():
         try:
-            if any(os.readlink(fd) in sockets for fd in Path(f"/proc/{pid}/fd").iterdir()):
+            if any(os.readlink(fd) in sockets for fd in (PROC / pid / "fd").iterdir()):
                 return True
         except OSError:
             continue
@@ -175,6 +177,13 @@ def stop_process(name):
 
 
 def start():
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "start.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        start_locked()
+
+
+def start_locked():
     viewing = os.access(VIEW, os.X_OK)
     changed = viewing and take_tokens()
     if viewing and running("view") and (changed or (handed() and not watching())):
@@ -184,7 +193,7 @@ def start():
         if not running(name):
             start_process(name)
     if viewing and handed():
-        wait_for(watching, 10)
+        wait_for(lambda: watching() or not running("view"), 10)
     print(json.dumps({**{name: running(name) for name in PROCESSES}, "watch": watching()}))
 
 
