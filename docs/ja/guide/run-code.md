@@ -26,7 +26,7 @@
 kumoba run --network.mode blocked -- python3 untrusted.py
 ```
 
-特定のホストだけを許可するには、ホストを並べます。`*.example.com`はサブドメインにも一致します:
+特定のホストだけを許可するには、ホストを並べます。`*.example.com`はサブドメインに、`10.20.0.0/16`はそのアドレス範囲に一致し、`host:7999`のようにポートを書くと80と443の代わりにそのポートだけを許可します:
 
 ```sh
 kumoba run --network.mode allowlist --network.hosts example.com -- curl -sS https://example.com

@@ -407,20 +407,7 @@ pub fn network_policy(spec: &crate::model::NetworkSpec) -> ApiResult<Network> {
     Ok(match spec.mode {
         NetworkMode::Blocked => Network::Disabled,
         NetworkMode::Open => Network::HttpConnect(HttpConnectPolicy::public_web()),
-        NetworkMode::Allowlist => {
-            let mut endpoints = Vec::new();
-            let mut domains = Vec::new();
-            for host in &spec.hosts {
-                if let Some(domain) = host.strip_prefix("*.") {
-                    domains.push(domain.to_string());
-                    continue;
-                }
-                for port in [80, 443] {
-                    endpoints.push(EgressEndpoint::new(host.clone(), port)?);
-                }
-            }
-            Network::HttpConnect(HttpConnectPolicy::with_domains(endpoints, domains)?)
-        }
+        NetworkMode::Allowlist => Network::HttpConnect(HttpConnectPolicy::allowlist(&spec.hosts)?),
     })
 }
 
@@ -1470,6 +1457,36 @@ fn newest_first(mut matched: Vec<Summary>, limit: usize) -> (Vec<Summary>, bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn allowlist(hosts: &[&str]) -> ApiResult<Network> {
+        network_policy(&crate::model::NetworkSpec {
+            mode: NetworkMode::Allowlist,
+            hosts: hosts.iter().map(ToString::to_string).collect(),
+        })
+    }
+
+    #[test]
+    fn allowlists_take_address_ranges_and_ports() {
+        let Network::HttpConnect(policy) =
+            allowlist(&["10.20.0.0/16", "git.example.com:7999"]).unwrap()
+        else {
+            panic!("allowlist is an HTTP CONNECT policy");
+        };
+        assert_eq!(
+            policy,
+            HttpConnectPolicy::allowlist(["10.20.0.0/16", "git.example.com:7999"]).unwrap()
+        );
+        for (hosts, status) in [
+            (vec!["10.20.0.1/16"], 400),
+            (vec!["git.example.com:0"], 400),
+            (vec!["git.example.com:65536"], 400),
+            (vec!["fe80::1%eth0"], 400),
+            (vec!["10.0.0.0/33"], 400),
+        ] {
+            let error = allowlist(&hosts).unwrap_err();
+            assert_eq!(error.status(), status, "{hosts:?}");
+        }
+    }
 
     fn logged(event: &str, id: &str) -> Vec<serde_json::Value> {
         crate::stderr::recorded::matching(|line| line["event"] == event && line["sandboxId"] == id)

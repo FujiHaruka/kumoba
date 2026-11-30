@@ -135,6 +135,20 @@ describe("argument parsing", () => {
       network: { hosts: [] },
     });
   });
+
+  it("takes address, range and port entries in a host list", () => {
+    expect(
+      parseArgs(spec("create"), [
+        "--network.hosts",
+        "10.20.0.0/16,git.example.com:7999,[2001:db8::/32]:443",
+      ]).values
+    ).toEqual({
+      network: { hosts: ["10.20.0.0/16", "git.example.com:7999", "[2001:db8::/32]:443"] },
+    });
+    expect(parseArgs(spec("create"), ["--network.hosts", '["[2001:db8::7]:8443"]']).values).toEqual(
+      { network: { hosts: ["[2001:db8::7]:8443"] } }
+    );
+  });
 });
 
 describe("kumoba CLI", () => {
