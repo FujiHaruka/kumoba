@@ -1,8 +1,10 @@
 mod access_log;
 mod catalog;
 mod dial;
+mod events;
 mod fleet;
 mod host;
+mod hourly;
 mod http;
 mod listen;
 mod max_running;
@@ -16,7 +18,7 @@ mod testing;
 mod tls;
 mod tokens;
 
-use kumoba::{AccessSink, Runtime, RuntimeConfig};
+use kumoba::{AccessSink, ExitSink, Runtime, RuntimeConfig};
 use service::{Service, ServiceConfig};
 use std::{
     collections::BTreeMap,
@@ -369,6 +371,10 @@ async fn run() -> Result<(), String> {
             overflow.add(&id.to_string(), 1);
         }
     }));
+    let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel();
+    runtime_config.exit_sink = Some(ExitSink::new(move |id| {
+        let _ = exit_tx.send(id);
+    }));
     let runtime = Runtime::open(runtime_config)
         .await
         .map_err(|error| error.to_string())?;
@@ -384,6 +390,7 @@ async fn run() -> Result<(), String> {
             drain: options.drain,
         },
         access_rx,
+        exit_rx,
         dropped,
     )
     .await

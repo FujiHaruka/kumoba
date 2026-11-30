@@ -20,6 +20,8 @@ import type {
   Capacity,
   CreateOptions,
   DrainOptions,
+  EventsOptions,
+  EventsPage,
   HostInfo,
   ListOptions,
   RunOptions,
@@ -349,6 +351,29 @@ export class Kumoba {
     } finally {
       clear();
     }
+  }
+
+  /**
+   * One page of sandbox lifecycle events across every sandbox, oldest first. kumobad keeps
+   * 72 hours, deleted sandboxes included. Poll with the returned `nextCursor` to follow
+   * new events; cursors stay valid across daemon restarts.
+   */
+  async events(options: EventsOptions = {}): Promise<EventsPage> {
+    const page = await withDeadline(options, (signal) =>
+      this.api.events({ cursor: options.cursor, limit: options.limit }, signal)
+    );
+    return {
+      events: page.events.map(({ atMs, reason, dropped, ...rest }) => ({
+        ...rest,
+        at: new Date(atMs),
+        ...(reason === undefined ? {} : { reason }),
+        ...(dropped === undefined ? {} : { dropped }),
+      })),
+      truncated: page.truncated,
+      nextCursor: page.nextCursor,
+      reset: page.reset ?? false,
+      gap: page.gap ?? false,
+    };
   }
 
   /** Forget secrets by name across every sandbox. Returns the names that existed. */

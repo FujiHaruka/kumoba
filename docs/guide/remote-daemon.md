@@ -93,6 +93,16 @@ To replace the token without a moment when clients are refused, start kumobad wi
 
 Anyone who can reach the preview port can try links, and only a valid, unexpired link opens anything. Still, let only the machines that need them reach port 7788 and port 7789, with a firewall or security group. See the [Security model](/security).
 
+## Follow the sandboxes on machine B
+
+A client that tracks several machines, for example to bill sandbox time, can read each machine's event feed instead of listing every sandbox again and again:
+
+```sh
+kumoba events --limit 100
+```
+
+It lists every sandbox being created, started, stopped (with the reason) and deleted, with exact times. kumobad keeps 72 hours of them, those of deleted sandboxes included. Next time pass the `nextCursor` it returned as `--cursor` to get only what is new; the cursor stays valid when kumobad restarts. Each machine's feed is in the order that machine recorded it, not `atMs` order, and a cursor only reads on in the feed it came from: given another machine's cursor, kumobad starts from its oldest event and says `"reset": true`. See [Events](/http-api#events).
+
 ## What kumobad refuses
 
 - A `KUMOBAD_LISTEN` or `KUMOBAD_PREVIEW_LISTEN` that is not a loopback address while TLS is off. kumobad stops at startup and names `KUMOBAD_TLS_CERT` and `KUMOBAD_TLS_KEY`.

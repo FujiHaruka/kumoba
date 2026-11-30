@@ -131,6 +131,8 @@ Returns a summary, `"state": "started"` with `start` and `"stopped"` without:
 }
 ```
 
+`startedAtMs` is when the sandbox last finished booting; it appears after the first start. `stoppedAtMs` is when it last stopped, exact also when the guest shut down or crashed on its own; it appears only while the sandbox is stopped after a start. kumobad saves both with the sandbox, so they survive a restart. [Events](#events) has the full history.
+
 ### List, get, update, delete
 
 - `GET /v1/sandboxes?label=key:value&label=k2:v2&limit=100` → `{"sandboxes": [...], "truncated": false}`. Every `label` filter must match. Newest first, by creation time; with more matches than `limit` (default 1000), the newest `limit` come back and `truncated` is true. A `label` that is not `key:value` with a non-empty key, such as `key=value`, is answered with 400 `invalid_request`. So are a `limit` that is not a whole number of 0 or more and any other query parameter, such as `labels`.
@@ -255,6 +257,30 @@ Every connection the egress proxy handled, in the order it was recorded (close t
 ```
 
 `decision` is `denied` for allowlist misses and for attempts at private, link-local or metadata addresses, and `failed` when the destination was allowed but could not be reached: its DNS lookup failed or got no answer within 5 seconds, the connection failed, or the upstream proxy failed. Both carry zero bytes. A sandbox gets at most 10000 records per hour; beyond that, and whenever the daemon cannot keep up, the gap is reported as a `dropped` marker (`"decision": "dropped"`, empty host, port 0, `"dropped": <count>`) rather than lost silently. `bytesIn` is what reached the guest, `bytesOut` what it sent. Defaults: the last two hours, 10000 entries; `limit` caps at 50000. When `truncated` is true, repeat the call with `cursor=<nextCursor>` and the same window to get the next page; the cursor is a position in the log, so pages never skip or repeat entries. The cap is 10000 records per decision (`allowed`, `denied`, `failed`) per sandbox per hour, so a flood of permitted traffic cannot push denials out of the log. kumobad keeps 72 hours of entries as hourly files under `<state>/access`.
+
+## Events
+
+`GET /v1/events[?cursor=<token>][&limit=<n>]` → `{"events": [...], "truncated": false, "nextCursor": "9f3c2a1b7d4e6f80:1760000000000:12", "reset": false, "gap": false}`
+
+Every sandbox being created, started, stopped or deleted, in the order kumobad recorded it:
+
+```json
+{
+  "type": "stopped",
+  "sandboxId": "6a0b...",
+  "labels": {"project": "demo"},
+  "atMs": 1760000000412,
+  "reason": "auto_stop"
+}
+```
+
+- `started` is when the boot finished. `stopped` carries a `reason`: `api` (a stop call, or a delete of a running sandbox), `auto_stop`, `guest_exit` (the guest shut down cleanly and its VM process exited with status 0), `crash` (the VM process ended any other way, with another exit status or a signal, for example when it was killed on the host) or `shutdown` (kumobad stopped it while shutting down on SIGTERM or Ctrl-C). A stop call keeps its `api` reason, and finishes, when the client disconnects or gives up first. A sandbox that was running when kumobad itself died gets `crash` at kumobad's next start, stamped with the last time its VM process wrote to its `worker.log` (on Linux it writes there as soon as kumobad goes away), or the start time when that file is missing.
+- `atMs` is when it happened. For a stop it is when the VM process exited, taken the moment kumobad sees the exit rather than at its next check. `labels` are the sandbox's labels at that time.
+- The feed is in recorded order, not `atMs` order: a stop is stamped with the moment the VM exited and can be recorded just after a later event, and a clock change on the host moves `atMs` but never the order. Order by the feed, and use `atMs` for durations.
+- Without `cursor` the feed starts at the oldest kept event. Pass `nextCursor` back as `cursor` to read on. It is a position in this host's feed, so pages never skip or repeat events, and it stays valid across kumobad restarts. A page with no new events returns the cursor you sent, so a client can keep polling with it; `nextCursor` is `null` only when a page is empty and there is no cursor to return, as before the first event. `truncated` is true when more events are waiting. `limit` defaults to 1000 and caps at 10000. A `cursor` kumobad cannot read is 400 `invalid_request`.
+- Each cursor names the event log it came from. A cursor from another host, or from before the state directory was recreated, is not read as a position: the page starts at the oldest kept event and says `"reset": true`. A cursor older than the retention reads on from the oldest kept event and says `"gap": true`, since events in between may be gone.
+- kumobad keeps 72 hours of events, those of deleted sandboxes included, as hourly files under `<state>/events`, and syncs each event to disk as it writes it. If an event cannot be written, the call that caused it still succeeds, and a `dropped` marker for that sandbox (`"type": "dropped"`, `"dropped": <count>`) takes its place once writing works again. When kumobad starts, a sandbox's saved start and stop times are checked against its last event, so a run whose saved state was not updated is neither left open nor closed twice.
+- Once kumobad begins shutting down it answers create and start with 503 `unavailable`, so no sandbox starts after the final `stopped` events.
 
 ## Health
 

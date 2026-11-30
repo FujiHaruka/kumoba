@@ -1,14 +1,13 @@
+pub use crate::hourly::Cursor;
+use crate::hourly::{Durability, HOUR_MS, HourlyLog, hour_of};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Write},
     path::PathBuf,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const HOUR_MS: u64 = 3_600_000;
 pub const RETENTION: Duration = Duration::from_secs(72 * 3600);
 pub const MAX_QUERY: usize = 50_000;
 pub const MAX_PER_SANDBOX_HOUR: u64 = 10_000;
@@ -86,41 +85,14 @@ pub(crate) fn epoch_ms(time: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-fn hour_of(ms: u64) -> u64 {
-    ms / HOUR_MS * HOUR_MS
-}
-
 pub struct AccessLog {
-    dir: PathBuf,
-    current: Mutex<Option<(u64, File)>>,
+    log: HourlyLog,
     written: Mutex<HashMap<(String, String, u64), u64>>,
 }
 
 pub enum Appended {
     Written,
     OverCap,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cursor {
-    pub hour: u64,
-    pub line: u64,
-}
-
-impl Cursor {
-    pub fn parse(value: &str) -> Option<Self> {
-        let (hour, line) = value.split_once(':')?;
-        Some(Self {
-            hour: hour.parse().ok()?,
-            line: line.parse().ok()?,
-        })
-    }
-}
-
-impl std::fmt::Display for Cursor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.hour, self.line)
-    }
 }
 
 pub struct Page {
@@ -131,16 +103,10 @@ pub struct Page {
 
 impl AccessLog {
     pub fn open(dir: PathBuf) -> std::io::Result<Self> {
-        std::fs::create_dir_all(&dir)?;
         Ok(Self {
-            dir,
-            current: Mutex::new(None),
+            log: HourlyLog::open(dir, Durability::Buffered)?,
             written: Mutex::new(HashMap::new()),
         })
-    }
-
-    fn file_for(&self, hour: u64) -> PathBuf {
-        self.dir.join(format!("{hour}.jsonl"))
     }
 
     pub fn append(&self, entry: &AccessEntry) -> std::io::Result<Appended> {
@@ -157,42 +123,8 @@ impl AccessLog {
             }
             *count += 1;
         }
-        self.write(hour, entry)?;
+        self.log.append(hour, entry)?;
         Ok(Appended::Written)
-    }
-
-    fn write(&self, hour: u64, entry: &AccessEntry) -> std::io::Result<()> {
-        let mut line = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
-        line.push(b'\n');
-        let mut current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if current.as_ref().is_none_or(|(open, _)| *open != hour) {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.file_for(hour))?;
-            *current = Some((hour, file));
-        }
-        let (_, file) = current.as_mut().expect("opened above");
-        file.write_all(&line)
-    }
-
-    fn hours(&self) -> std::io::Result<Vec<u64>> {
-        let mut hours = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
-            let name = entry?.file_name();
-            if let Some(hour) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".jsonl"))
-                .and_then(|stem| stem.parse().ok())
-            {
-                hours.push(hour);
-            }
-        }
-        hours.sort_unstable();
-        Ok(hours)
     }
 
     pub fn query(
@@ -202,72 +134,23 @@ impl AccessLog {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> std::io::Result<Page> {
-        let limit = limit.clamp(1, MAX_QUERY);
-        let mut entries = Vec::new();
-        let mut last = cursor;
-        let mut truncated = false;
-        'hours: for hour in self.hours()? {
-            if hour + HOUR_MS <= since_ms || hour >= until_ms {
-                continue;
-            }
-            if cursor.is_some_and(|cursor| hour < cursor.hour) {
-                continue;
-            }
-            let reader = BufReader::new(File::open(self.file_for(hour))?);
-            for (index, line) in reader.lines().enumerate() {
-                let line = line?;
-                let position = Cursor {
-                    hour,
-                    line: index as u64,
-                };
-                if cursor.is_some_and(|cursor| hour == cursor.hour && position.line <= cursor.line)
-                {
-                    continue;
-                }
-                let Ok(entry) = serde_json::from_str::<AccessEntry>(&line) else {
-                    last = Some(position);
-                    continue;
-                };
-                if entry.completed_at_ms < since_ms || entry.completed_at_ms >= until_ms {
-                    last = Some(position);
-                    continue;
-                }
-                if entries.len() >= limit {
-                    truncated = true;
-                    break 'hours;
-                }
-                entries.push(entry);
-                last = Some(position);
-            }
-        }
+        let scan = self.log.scan::<AccessEntry>(
+            cursor,
+            limit.clamp(1, MAX_QUERY),
+            |hour| hour + HOUR_MS > since_ms && hour < until_ms,
+            |entry| entry.completed_at_ms >= since_ms && entry.completed_at_ms < until_ms,
+        )?;
         Ok(Page {
-            entries,
-            truncated,
-            next_cursor: truncated.then_some(last).flatten(),
+            entries: scan.items,
+            truncated: scan.truncated,
+            next_cursor: scan.truncated.then_some(scan.last).flatten(),
         })
     }
 
     pub fn prune(&self, now_ms: u64, retention: Duration) -> std::io::Result<usize> {
+        let removed = self.log.prune(now_ms, retention)?;
         let cutoff =
             now_ms.saturating_sub(u64::try_from(retention.as_millis()).unwrap_or(u64::MAX));
-        let mut removed = 0;
-        for hour in self.hours()? {
-            if hour + HOUR_MS <= cutoff {
-                std::fs::remove_file(self.file_for(hour))?;
-                removed += 1;
-            }
-        }
-        let mut current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if current
-            .as_ref()
-            .is_some_and(|(hour, _)| hour + HOUR_MS <= cutoff)
-        {
-            *current = None;
-        }
-        drop(current);
         let mut written = self
             .written
             .lock()
@@ -310,7 +193,7 @@ mod tests {
         log.append(&entry(10 * HOUR_MS + 5, "a.example")).unwrap();
         log.append(&entry(11 * HOUR_MS + 1, "b.example")).unwrap();
         log.append(&entry(10 * HOUR_MS + 50, "c.example")).unwrap();
-        assert_eq!(log.hours().unwrap(), vec![10 * HOUR_MS, 11 * HOUR_MS]);
+        assert_eq!(log.log.hours().unwrap(), vec![10 * HOUR_MS, 11 * HOUR_MS]);
 
         let all = log.query(0, 12 * HOUR_MS, 100, None).unwrap();
         assert_eq!(hosts(&all), ["a.example", "c.example", "b.example"]);
@@ -404,7 +287,7 @@ mod tests {
         log.append(&entry(80 * HOUR_MS + 5, "new.example")).unwrap();
         let removed = log.prune(84 * HOUR_MS, RETENTION).unwrap();
         assert_eq!(removed, 1);
-        assert_eq!(log.hours().unwrap(), vec![80 * HOUR_MS]);
+        assert_eq!(log.log.hours().unwrap(), vec![80 * HOUR_MS]);
         log.append(&entry(80 * HOUR_MS + 9, "after.example"))
             .unwrap();
         assert_eq!(

@@ -112,8 +112,18 @@ pub struct Meta {
     pub auto_delete_minutes: Option<u32>,
     pub network: NetworkSpec,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+}
+
+impl Meta {
+    pub fn running(&self) -> bool {
+        self.started_at_ms.is_some() && self.stopped_at_ms.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
