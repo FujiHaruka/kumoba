@@ -34,8 +34,11 @@ fn widen(value: impl Into<u64>) -> u64 {
 pub(crate) fn directory_bytes(directory: &Path) -> io::Result<u64> {
     let mut total = 0u64;
     for entry in std::fs::read_dir(directory)? {
-        let metadata = entry?.metadata()?;
-        if metadata.is_file() {
+        let entry = entry?;
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if metadata.is_dir() {
+            total = total.saturating_add(directory_bytes(&entry.path())?);
+        } else if metadata.is_file() {
             total = total.saturating_add(metadata.blocks().saturating_mul(512));
         }
     }
@@ -72,6 +75,18 @@ pub struct DiskClaim {
 }
 
 impl DiskClaim {
+    pub fn grow(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut pending = self.guard.pending();
+        self.guard.check(&pending.1, bytes)?;
+        if let Some(own) = pending.1.get_mut(&self.id) {
+            own.bytes = own.bytes.saturating_add(bytes);
+        }
+        Ok(())
+    }
+
     pub fn writing_into(&self, directory: &Path) {
         if let Some(pending) = self.guard.pending().1.get_mut(&self.id) {
             pending.directory = Some(directory.to_path_buf());
@@ -121,10 +136,14 @@ impl DiskGuard {
         (self.measure)(&self.directory)
     }
 
-    pub fn claim(self: &Arc<Self>, bytes: u64) -> Result<DiskClaim> {
-        let mut pending = self.pending();
-        let still_to_write: u64 = pending.1.values().map(Pending::remaining).sum();
-        let free_bytes = self.space()?.free_bytes.saturating_sub(still_to_write);
+    fn check(&self, pending: &HashMap<u64, Pending>, bytes: u64) -> Result<()> {
+        let space = match self.space() {
+            Ok(space) => space,
+            Err(_) if self.min_free_bytes == 0 => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let still_to_write: u64 = pending.values().map(Pending::remaining).sum();
+        let free_bytes = space.free_bytes.saturating_sub(still_to_write);
         if free_bytes < bytes.saturating_add(self.min_free_bytes) {
             return Err(Error::DiskFull {
                 needed_bytes: bytes,
@@ -132,6 +151,12 @@ impl DiskGuard {
                 min_free_bytes: self.min_free_bytes,
             });
         }
+        Ok(())
+    }
+
+    pub fn claim(self: &Arc<Self>, bytes: u64) -> Result<DiskClaim> {
+        let mut pending = self.pending();
+        self.check(&pending.1, bytes)?;
         let id = pending.0;
         pending.0 += 1;
         pending.1.insert(
@@ -197,6 +222,30 @@ mod tests {
         assert!(guard.claim(1).is_err());
     }
 
+    fn unreadable(_: &Path) -> io::Result<DiskSpace> {
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    #[test]
+    fn an_unreadable_disk_blocks_creates_only_when_a_minimum_is_set() {
+        let open = DiskGuard::measured_by(PathBuf::from("/"), 0, unreadable);
+        let claim = open.claim(10 * GIB).unwrap();
+        assert!(claim.grow(GIB).is_ok());
+        let guarded = DiskGuard::measured_by(PathBuf::from("/"), 1, unreadable);
+        assert!(matches!(guarded.claim(0), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn a_claim_grows_only_while_the_disk_has_room() {
+        let guard = DiskGuard::measured_by(PathBuf::from("/"), GIB, ten_gib_free);
+        let claim = guard.claim(0).unwrap();
+        assert!(claim.grow(9 * GIB).is_ok());
+        assert!(matches!(claim.grow(1), Err(Error::DiskFull { .. })));
+        assert!(guard.claim(1).is_err());
+        drop(claim);
+        assert!(guard.claim(9 * GIB).is_ok());
+    }
+
     #[test]
     fn a_minimum_alone_refuses_even_a_free_copy() {
         let guard = DiskGuard::measured_by(PathBuf::from("/"), 11 * GIB, ten_gib_free);
@@ -221,9 +270,11 @@ mod tests {
         std::fs::write(dir.path().join("data"), vec![7u8; 1 << 20]).unwrap();
         let sparse = std::fs::File::create(dir.path().join("sparse")).unwrap();
         sparse.set_len(1 << 30).unwrap();
-        std::fs::create_dir(dir.path().join("nested")).unwrap();
+        std::fs::create_dir_all(dir.path().join("nested/deeper")).unwrap();
+        std::fs::write(dir.path().join("nested/deeper/more"), vec![7u8; 2 << 20]).unwrap();
+        std::os::unix::fs::symlink("/", dir.path().join("link")).unwrap();
         let bytes = directory_bytes(dir.path()).unwrap();
-        assert!(bytes >= 1 << 20, "{bytes}");
+        assert!(bytes >= 3 << 20, "{bytes}");
         assert!(bytes < 64 << 20, "{bytes}");
     }
 }

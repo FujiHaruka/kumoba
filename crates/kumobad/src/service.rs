@@ -413,6 +413,7 @@ pub struct Service {
     pairing: std::sync::OnceLock<Arc<crate::pairing::Pairing>>,
     entries: RwLock<HashMap<String, Arc<Entry>>>,
     shutting_down: AtomicBool,
+    disk_unreadable: AtomicBool,
     host_id: String,
     digests: crate::host::ImageDigests,
     drain: tokio::sync::watch::Sender<Drain>,
@@ -489,6 +490,7 @@ impl Service {
             pairing: std::sync::OnceLock::new(),
             entries: RwLock::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
+            disk_unreadable: AtomicBool::new(false),
             host_id,
             digests,
             drain,
@@ -1392,9 +1394,16 @@ impl Service {
 
     pub async fn disk(&self) -> Option<crate::host::Disk> {
         let space = match self.runtime.disk_space() {
-            Ok(space) => space,
+            Ok(space) => {
+                if self.disk_unreadable.swap(false, Ordering::SeqCst) {
+                    log("disk_space_readable", "", None);
+                }
+                space
+            }
             Err(error) => {
-                log("disk_space_unreadable", "", Some(error.into()));
+                if !self.disk_unreadable.swap(true, Ordering::SeqCst) {
+                    log("disk_space_unreadable", "", Some(error.into()));
+                }
                 return None;
             }
         };

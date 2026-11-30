@@ -16,7 +16,7 @@ pub(crate) struct Inner {
     pub config: RuntimeConfig,
     pub admission: Arc<Admission>,
     pub disk: Arc<crate::disk_space::DiskGuard>,
-    pub clones: bool,
+    pub clones: std::sync::Mutex<Option<bool>>,
     pub _lock: File,
     pub authority: Option<Arc<crate::secret_https::Authority>>,
 }
@@ -36,6 +36,33 @@ impl Inner {
             ));
         };
         store.validate_bindings(&config.secrets, policy)
+    }
+
+    pub(crate) fn clones(&self) -> bool {
+        let mut known = self
+            .clones
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.is_none() {
+            *known = crate::disk_copy::clones_in(&self.config.state_dir.join("sandboxes"));
+        }
+        known.unwrap_or(false)
+    }
+
+    pub(crate) fn copy_into(
+        &self,
+        claim: &crate::DiskClaim,
+        copy: crate::disk_copy::CopyHook,
+        source: &Path,
+        target: &Path,
+        clones: bool,
+    ) -> Result<u64> {
+        let directory = target.parent().unwrap_or(Path::new("/"));
+        let estimated = crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, clones)?;
+        let full = crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, false)?;
+        copy(source, target, &mut || {
+            claim.grow(full.saturating_sub(estimated))
+        })
     }
 
     pub(crate) fn slot(&self, need: Need, reservation: Option<Reservation>) -> Result<Slot> {
@@ -160,7 +187,9 @@ impl Runtime {
         let lock = locked(&config.state_dir.join("owner.lock"))?;
         private_dir(&config.state_dir.join("sandboxes"))?;
         private_dir(&config.state_dir.join("snapshots"))?;
-        let clones = crate::disk_copy::clones_in(&config.state_dir.join("sandboxes"));
+        let clones = std::sync::Mutex::new(crate::disk_copy::clones_in(
+            &config.state_dir.join("sandboxes"),
+        ));
         let disk =
             crate::disk_space::DiskGuard::new(config.state_dir.clone(), config.min_free_disk_bytes);
         let trash = config.state_dir.join("trash");
@@ -249,17 +278,15 @@ impl Runtime {
         config: SandboxConfig,
         digest: Option<String>,
     ) -> Result<Sandbox> {
-        self.create_verified_with_copy(config, digest, |source, target| {
-            crate::disk_copy::copy_disk(source, target)
-        })
-        .await
+        self.create_verified_with_copy(config, digest, crate::disk_copy::copy_disk)
+            .await
     }
 
     pub(crate) async fn create_verified_with_copy(
         &self,
         mut config: SandboxConfig,
         digest: Option<String>,
-        copy: fn(&Path, &Path) -> std::io::Result<u64>,
+        copy: crate::disk_copy::CopyHook,
     ) -> Result<Sandbox> {
         config.validate()?;
         self.inner.validate_secrets(&config)?;
@@ -291,11 +318,10 @@ impl Runtime {
             } else {
                 vec![source.clone()]
             };
-            let claim = inner.disk.claim(crate::disk_copy::bytes_needed(
-                &sources,
-                &parent,
-                inner.clones,
-            )?)?;
+            let clones = inner.clones();
+            let claim = inner
+                .disk
+                .claim(crate::disk_copy::bytes_needed(&sources, &parent, clones)?)?;
             let staging = tempfile::Builder::new()
                 .prefix(".creating-")
                 .permissions(std::fs::Permissions::from_mode(0o700))
@@ -303,10 +329,22 @@ impl Runtime {
             claim.writing_into(staging.path());
             if machine {
                 for name in MACHINE_FILES {
-                    copy(&source.join(name), &staging.path().join(name))?;
+                    inner.copy_into(
+                        &claim,
+                        copy,
+                        &source.join(name),
+                        &staging.path().join(name),
+                        clones,
+                    )?;
                 }
             } else {
-                copy(&source, &staging.path().join("root.raw"))?;
+                inner.copy_into(
+                    &claim,
+                    copy,
+                    &source,
+                    &staging.path().join("root.raw"),
+                    clones,
+                )?;
             }
             if let Some(digest) = digest
                 && hash_file(&staging.path().join("root.raw"))? != digest
@@ -445,10 +483,11 @@ pub(crate) fn snapshot(
     config: SandboxConfig,
 ) -> Result<Snapshot> {
     let parent = inner.config.state_dir.join("snapshots");
+    let clones = inner.clones();
     let claim = inner.disk.claim(crate::disk_copy::bytes_needed(
         &[source.to_path_buf()],
         &parent,
-        inner.clones,
+        clones,
     )?)?;
     let temp = tempfile::Builder::new()
         .prefix(".creating-")
@@ -456,7 +495,7 @@ pub(crate) fn snapshot(
         .tempdir_in(&parent)?;
     claim.writing_into(temp.path());
     let target = temp.path().join("root.raw");
-    crate::disk_copy::copy_disk(source, &target)?;
+    inner.copy_into(&claim, crate::disk_copy::copy_disk, source, &target, clones)?;
     File::open(&target)?.sync_all()?;
     let manifest = SnapshotManifest {
         version: 2,
