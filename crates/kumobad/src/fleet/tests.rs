@@ -156,14 +156,26 @@ impl TestFleet {
         } else {
             Bytes::from(body.to_string())
         };
-        let request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
-            .header("content-type", "application/json")
-            .body(Full::new(body))
-            .unwrap();
-        reply(&mut self.sender, request).await
+        let request = || {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Full::new(body.clone()))
+                .unwrap()
+        };
+        if self.sender.ready().await.is_err() {
+            self.sender = connect(self.fleet.clone(), Listener::Api).await;
+        }
+        match self.sender.send_request(request()).await {
+            Ok(response) => read(response).await,
+            Err(error) if error.is_canceled() => {
+                self.sender = connect(self.fleet.clone(), Listener::Api).await;
+                reply(&mut self.sender, request()).await
+            }
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -180,7 +192,10 @@ async fn reply(
     sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
     request: Request<Full<Bytes>>,
 ) -> (u16, Option<String>, Value) {
-    let response = sender.send_request(request).await.unwrap();
+    read(sender.send_request(request).await.unwrap()).await
+}
+
+async fn read(response: hyper::Response<hyper::body::Incoming>) -> (u16, Option<String>, Value) {
     let status = response.status().as_u16();
     let retry = response
         .headers()
