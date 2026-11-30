@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const MAX_INCOMING: usize = 256 * 1024;
 const MAX_BUFFERED: usize = 1024 * 1024;
+const _: () = assert!(MAX_BUFFERED >= MAX_INCOMING + 14);
 const MAX_CONTROL: usize = 125;
 
 pub fn accept_key(key: &str) -> String {
@@ -62,14 +63,15 @@ impl Reader {
     pub fn fill(&mut self, stream: &mut impl Read) -> io::Result<bool> {
         let mut chunk = [0u8; 16 * 1024];
         loop {
-            match stream.read(&mut chunk) {
+            let room = MAX_BUFFERED
+                .saturating_sub(self.buffer.len())
+                .min(chunk.len());
+            if room == 0 {
+                return Ok(true);
+            }
+            match stream.read(&mut chunk[..room]) {
                 Ok(0) => return Ok(false),
-                Ok(count) => {
-                    if self.buffer.len() + count > MAX_BUFFERED {
-                        return Err(io::Error::other("the client sent too much at once"));
-                    }
-                    self.buffer.extend_from_slice(&chunk[..count]);
-                }
+                Ok(count) => self.buffer.extend_from_slice(&chunk[..count]),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(true),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
@@ -282,6 +284,46 @@ mod tests {
             ..Reader::default()
         };
         assert!(reader.next().is_err());
+    }
+
+    struct Trickle {
+        data: Vec<u8>,
+        at: usize,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.at == self.data.len() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let count = out.len().min(self.data.len() - self.at);
+            out[..count].copy_from_slice(&self.data[self.at..self.at + count]);
+            self.at += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn more_than_the_buffer_waiting_on_the_socket_is_read_in_turns() {
+        let bodies: Vec<Vec<u8>> = (0..12u8).map(|index| vec![index; 200_000]).collect();
+        let mut stream = Trickle {
+            data: bodies.iter().flat_map(|body| masked(body)).collect(),
+            at: 0,
+        };
+        assert!(stream.data.len() > 2 * MAX_BUFFERED);
+        let mut reader = Reader::default();
+        let mut received = Vec::new();
+        while received.len() < bodies.len() {
+            assert!(reader.fill(&mut stream).unwrap());
+            assert!(reader.buffer.len() <= MAX_BUFFERED);
+            while let Some(message) = reader.next().unwrap() {
+                match message {
+                    Message::Binary(payload) => received.push(payload),
+                    _ => panic!("expected a message"),
+                }
+            }
+        }
+        assert_eq!(received, bodies);
     }
 
     fn control(first: u8, body: &[u8]) -> Reader {
