@@ -423,6 +423,17 @@ async fn run() -> Result<(), String> {
         ready["tls"] = serde_json::json!(mode);
     }
     eprintln!("{ready}");
+    if max_running::short_of_one_sandbox(&options.max_running.source) {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "type": "kumobad",
+                "event": "max_running_short_of_memory",
+                "maxRunning": options.max_running.value,
+                "maxRunningSource": options.max_running.source,
+            })
+        );
+    }
     let socket = listening.socket.clone();
 
     let reaper = service.clone();

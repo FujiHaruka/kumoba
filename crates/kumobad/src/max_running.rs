@@ -88,6 +88,18 @@ fn mib(
         })
 }
 
+pub fn short_of_one_sandbox(source: &Source) -> bool {
+    match source {
+        Source::Fixed => false,
+        Source::Auto {
+            host_memory_mib,
+            reserved_mib,
+            sandbox_mib,
+            ..
+        } => host_memory_mib.saturating_sub(*reserved_mib) < *sandbox_mib,
+    }
+}
+
 pub fn resolve(
     lookup: impl Fn(&str) -> Option<OsString>,
     host_memory: impl FnOnce() -> Result<HostMemory, String>,
@@ -518,6 +530,20 @@ mod tests {
                 "sandboxMib": 8192,
             })
         );
+    }
+
+    #[test]
+    fn a_host_smaller_than_one_sandbox_is_flagged() {
+        let auto = |host| Source::Auto {
+            host_memory_mib: host,
+            memory_from: MemoryFrom::Host,
+            reserved_mib: 2048,
+            sandbox_mib: 4096,
+        };
+        assert!(short_of_one_sandbox(&auto(4096)));
+        assert!(short_of_one_sandbox(&auto(6143)));
+        assert!(!short_of_one_sandbox(&auto(6144)));
+        assert!(!short_of_one_sandbox(&Source::Fixed));
     }
 
     #[test]
