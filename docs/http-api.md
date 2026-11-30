@@ -14,7 +14,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 
 | Status | `error` | When |
 | --- | --- | --- |
-| 400 | `invalid_request` | The body, a path or query argument, a cursor or a `label` filter is not valid, or the daemon refuses a value, such as an unknown image |
+| 400 | `invalid_request` | The body, a path or query argument, a cursor or a `label` filter is not valid, the query has a parameter the route does not take, or the daemon refuses a value, such as an unknown image |
 | 401 | `unauthorized` | The bearer token is missing or wrong. This reply has no `message` |
 | 403 | `forbidden` | A preview token is invalid or expired |
 | 404 | `not_found` | No such sandbox or route. The preview listener answers this for anything but a preview |
@@ -52,7 +52,7 @@ Earlier releases answered these three preview failures with `internal`. Later re
 }
 ```
 
-Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` holds exact host names and `*.domain` wildcards (which match subdomains, not the domain itself), reachable on ports 80 and 443. `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it.
+Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` holds exact host names and `*.domain` wildcards (which match subdomains, not the domain itself), reachable on ports 80 and 443. `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it. A `labels` key must not be empty or contain `:`, since a `label` filter could never match it; create, `PATCH` and `/v1/run` answer such a key with 400 `invalid_request`.
 
 The new sandbox is **stopped**. Returns a summary:
 
@@ -74,7 +74,7 @@ The new sandbox is **stopped**. Returns a summary:
 
 ### List, get, update, delete
 
-- `GET /v1/sandboxes?label=key:value&label=k2:v2&limit=100` → `{"sandboxes": [...], "truncated": false}`. Every `label` filter must match. Newest first, by creation time; with more matches than `limit` (default 1000), the newest `limit` come back and `truncated` is true. A `label` that is not `key:value` with a non-empty key, such as `key=value`, is answered with 400 `invalid_request`.
+- `GET /v1/sandboxes?label=key:value&label=k2:v2&limit=100` → `{"sandboxes": [...], "truncated": false}`. Every `label` filter must match. Newest first, by creation time; with more matches than `limit` (default 1000), the newest `limit` come back and `truncated` is true. A `label` that is not `key:value` with a non-empty key, such as `key=value`, is answered with 400 `invalid_request`. So are a `limit` that is not a whole number of 0 or more and any other query parameter, such as `labels`.
 - `GET /v1/sandboxes/{id}` → summary.
 - `PATCH /v1/sandboxes/{id}` with `{"labels": {...}, "autoStopMinutes": 30, "network": {...}}` (all optional) → summary. `network` can only change while the sandbox is stopped (409 otherwise) and takes effect on the next start; the disk is kept.
 - `DELETE /v1/sandboxes/{id}` → `{"deleted": true}`. Stops the VM if needed and removes its disk.

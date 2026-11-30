@@ -349,6 +349,7 @@ pub static SPECS: &[Spec] = &[
 pub struct Resolved {
     pub operation: Operation,
     pub id: Option<String>,
+    pub query: &'static [Param],
 }
 
 fn path_params(template: &str) -> impl Iterator<Item = &str> {
@@ -381,6 +382,7 @@ pub fn resolve(method: &Method, path: &str) -> Option<Resolved> {
         Some(Resolved {
             operation: spec.operation,
             id,
+            query: spec.query,
         })
     })
 }

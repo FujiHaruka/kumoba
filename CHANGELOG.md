@@ -8,6 +8,11 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 - HTTP API: preview replies carry their own error codes: `forbidden` (403, the preview token is invalid or expired), `bad_gateway` (502, the port or live view in the sandbox could not be reached or sent a reply kumobad cannot read) and `gateway_timeout` (504, no response headers within 30 s). They carried `internal` before, which read as a daemon failure. The TypeScript SDK's `KumobaErrorCode` lists the new codes.
 
+### Fixed
+
+- HTTP API: creating, updating or running a sandbox with a label key that is empty or contains `:` is answered with 400 `invalid_request`. Such a label could never be matched by a `label` filter, and the SDK refuses those keys in `list()`. Sandboxes that already have such a label keep it.
+- HTTP API: a query parameter a route does not take, such as `GET /v1/sandboxes?labels=task:x`, is answered with 400 `invalid_request` instead of being ignored, so a misspelled filter no longer lists every sandbox and a misspelled `user` on a file call no longer acts as the default user. A list `limit` that is not a whole number of 0 or more, such as `limit=abc`, is refused instead of becoming 1000. The CLIs and SDKs only send parameters the routes take.
+
 ## [0.7.1] - 2026-11-26
 
 ### Changed
