@@ -10,6 +10,13 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 - `KUMOBAD_HOST_LABELS=zone=a,proxy=corp` sets the labels `/v1/info` reports. A key follows the sandbox label rules; a malformed value stops kumobad at startup.
 - Drain: `POST /v1/drain` (`kumoba drain`, `kumoba.drain()`) takes a host out of service for every client. Creates, with or without `start`, and `/v1/run` answer 409 with the new error code `draining` and create nothing, including those already waiting for a slot; running sandboxes and everything in them carry on. Starting a stopped sandbox still works unless the drain was `?strict=true` (`--strict`, `{ strict: true }`). `DELETE /v1/drain` (`kumoba undrain`, `kumoba.undrain()`) ends it, and `/v1/capacity` and `/v1/info` report `draining`. A drain is not kept across a restart; `KUMOBAD_DRAIN_ON_START=1` starts kumobad draining.
 - Rust crates: `kumoba::MACHINE_FILES` names the files a macOS image boots from, and `kumoba_protocol::VCPU_RANGE` and `MEMORY_MIB_RANGE` the vCPU and memory a sandbox may have.
+- Rust crates: `kumoba::MACHINE_FILES` names the files a macOS image boots from, and `kumoba::SANDBOX_VCPUS` the vCPUs a sandbox may have, beside `SANDBOX_MEMORY_MIB`.
+- `KUMOBAD_MAX_RUNNING=auto` sizes the running limit from memory: the host's memory, less `KUMOBAD_RESERVED_MEMORY_MIB` (default 2048), divided by `KUMOBAD_SANDBOX_MEMORY_MIB` (default 4096), at least 1. On Linux a lower cgroup memory limit on kumobad, such as systemd `MemoryMax=`, counts instead. `GET /v1/capacity` and `kumoba.capacity()` in the TypeScript SDK report how the limit was derived in `maxRunningSource`, and the `ready` log line carries both.
+- Rust crate: `MAX_RUNNING_LIMIT` (1024) and `SANDBOX_MEMORY_MIB` (256..=16384) export the bounds `RuntimeConfig::max_running` and `SandboxConfig::memory_mib` are checked against.
+
+### Changed
+
+- kumobad refuses to start when `KUMOBAD_MAX_RUNNING` is neither a whole number from 1 to 1024 nor `auto`, or when `KUMOBAD_RESERVED_MEMORY_MIB` is not a whole number of MiB or `KUMOBAD_SANDBOX_MEMORY_MIB` is not one from 256 to 16384, instead of silently running 4 sandboxes.
 
 ## [0.9.0] - 2026-11-30
 

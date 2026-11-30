@@ -51,13 +51,38 @@ impl Daemon {
     }
 
     pub async fn service(&self, runtime: Runtime) -> Arc<Service> {
-        self.service_with(runtime, BTreeMap::new(), Drain::Off)
+        self.open_service(
+            runtime,
+            crate::max_running::Source::Fixed,
+            BTreeMap::new(),
+            Drain::Off,
+        )
+        .await
+    }
+
+    pub async fn service_limited_by(
+        &self,
+        runtime: Runtime,
+        max_running_source: crate::max_running::Source,
+    ) -> Arc<Service> {
+        self.open_service(runtime, max_running_source, BTreeMap::new(), Drain::Off)
             .await
     }
 
     pub async fn service_with(
         &self,
         runtime: Runtime,
+        labels: BTreeMap<String, String>,
+        drain: Drain,
+    ) -> Arc<Service> {
+        self.open_service(runtime, crate::max_running::Source::Fixed, labels, drain)
+            .await
+    }
+
+    async fn open_service(
+        &self,
+        runtime: Runtime,
+        max_running_source: crate::max_running::Source,
         labels: BTreeMap<String, String>,
         drain: Drain,
     ) -> Arc<Service> {
@@ -69,6 +94,7 @@ impl Daemon {
                 state_dir: self.root.path().join("state"),
                 images: BTreeMap::from([("default".to_string(), self.image())]),
                 view: self.root.path().join("kumoba-view"),
+                max_running_source,
                 labels,
                 drain,
             },

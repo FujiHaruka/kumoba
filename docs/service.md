@@ -19,6 +19,8 @@ On a server, give each setting an explicit path instead of relying on `~/.kumoba
    ExecStart=/opt/kumoba/bin/kumobad
    ```
 
+   On hosts of different sizes, `Environment=KUMOBAD_MAX_RUNNING=auto` sizes the limit from memory instead, and `MemoryMax=` in the unit caps the memory it counts. [Configuration](/configuration) has the formula.
+
 4. Put a reverse proxy in front of the preview listener if browsers on other machines need `expose` links or the desktop live view, and set `KUMOBAD_PREVIEW_URL` to its public address. Preview links carry their own signature, so they need no token.
 5. If your application runs on another machine, serve the API over TLS instead of the socket. [Run sandboxes on another machine](/guide/remote-daemon) has the steps:
 

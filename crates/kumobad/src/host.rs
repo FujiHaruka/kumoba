@@ -1,11 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio::sync::mpsc;
 
 const HOST_ID_FILE: &str = "host-id";
 const DIGEST_CACHE_FILE: &str = "image-digests.json";
@@ -40,17 +39,20 @@ pub fn load_or_create_host_id(state_dir: &Path) -> Result<String, String> {
     let mut random = [0u8; HOST_ID_LENGTH / 2];
     crate::preview::getrandom(&mut random).map_err(|error| error.to_string())?;
     let id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    let write = || -> std::io::Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(state_dir)?;
-        std::io::Write::write_all(&mut file, format!("{id}\n").as_bytes())?;
-        file.persist(&path).map_err(|error| error.error)?;
-        Ok(())
-    };
-    write().map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    write_durably(&path, format!("{id}\n").as_bytes())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(id)
 }
 
-pub fn parse_labels(value: &str) -> Result<BTreeMap<String, String>, String> {
+pub fn host_labels(value: Option<std::ffi::OsString>) -> Result<BTreeMap<String, String>, String> {
+    match value.map(std::ffi::OsString::into_string) {
+        None => Ok(BTreeMap::new()),
+        Some(Ok(value)) => parse_labels(&value),
+        Some(Err(_)) => Err("KUMOBAD_HOST_LABELS is not valid UTF-8".into()),
+    }
+}
+
+fn parse_labels(value: &str) -> Result<BTreeMap<String, String>, String> {
     let mut labels = BTreeMap::new();
     for pair in value
         .split(',')
@@ -126,20 +128,6 @@ fn hypervisor() -> (&'static str, bool) {
     ("kvm", usable)
 }
 
-#[cfg(target_os = "macos")]
-fn memory_bytes() -> u64 {
-    sysctl::<u64>(c"hw.memsize").unwrap_or(0)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn memory_bytes() -> u64 {
-    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    u64::try_from(pages)
-        .unwrap_or(0)
-        .saturating_mul(u64::try_from(size).unwrap_or(0))
-}
-
 pub fn platform() -> Platform {
     let (hypervisor, hypervisor_available) = hypervisor();
     Platform {
@@ -148,7 +136,7 @@ pub fn platform() -> Platform {
         hypervisor,
         hypervisor_available,
         cpus: std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
-        memory_mib: memory_bytes() / (1024 * 1024),
+        memory_mib: crate::max_running::host_memory().map_or(0, |memory| memory.mib),
     }
 }
 
@@ -231,113 +219,115 @@ pub fn image_digest(image: &Path) -> std::io::Result<String> {
 #[derive(Clone, Serialize, Deserialize)]
 struct Cached {
     stamp: Stamp,
-    digest: Option<String>,
+    digest: String,
+}
+
+#[derive(Default)]
+struct Known {
+    cached: HashMap<PathBuf, Cached>,
+    pending: HashSet<PathBuf>,
+}
+
+type Hasher = Arc<dyn Fn(&Path) -> std::io::Result<String> + Send + Sync>;
+
+struct Shared {
+    cache_path: PathBuf,
+    known: Mutex<Known>,
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Known> {
+        self.known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn hash(&self, image: &Path, hasher: &Hasher) {
+        let before = stamp(image);
+        let digest = before.as_ref().ok().map(|_| hasher(image));
+        let after = stamp(image);
+        let mut known = self.lock();
+        known.pending.remove(image);
+        let (Ok(before), Some(Ok(digest)), Ok(after)) = (before, digest, after) else {
+            return;
+        };
+        if before != after {
+            return;
+        }
+        known.cached.insert(
+            image.to_path_buf(),
+            Cached {
+                stamp: after,
+                digest,
+            },
+        );
+        let snapshot = serde_json::to_vec(&known.cached);
+        drop(known);
+        if let Ok(bytes) = snapshot {
+            let _ = write_durably(&self.cache_path, &bytes);
+        }
+    }
 }
 
 pub struct ImageDigests {
-    cache_path: PathBuf,
-    cached: Mutex<HashMap<PathBuf, Cached>>,
-    queue: mpsc::UnboundedSender<(PathBuf, Stamp)>,
+    shared: Arc<Shared>,
+    queue: std::sync::mpsc::Sender<PathBuf>,
 }
 
 impl ImageDigests {
-    pub fn open(state_dir: &Path) -> Arc<Self> {
+    pub fn open(state_dir: &Path) -> Self {
+        Self::open_with(state_dir, Arc::new(image_digest))
+    }
+
+    fn open_with(state_dir: &Path, hasher: Hasher) -> Self {
         let cache_path = state_dir.join(DIGEST_CACHE_FILE);
         let cached: HashMap<PathBuf, Cached> = std::fs::read(&cache_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let (queue, mut pending) = mpsc::unbounded_channel::<(PathBuf, Stamp)>();
-        let digests = Arc::new(Self {
+        let shared = Arc::new(Shared {
             cache_path,
-            cached: Mutex::new(cached),
-            queue,
+            known: Mutex::new(Known {
+                cached,
+                pending: HashSet::new(),
+            }),
         });
-        let worker = Arc::downgrade(&digests);
-        tokio::spawn(async move {
-            while let Some((path, before)) = pending.recv().await {
-                let hashing = path.clone();
-                let hashed = tokio::task::spawn_blocking(move || {
-                    let digest = image_digest(&hashing);
-                    (digest, stamp(&hashing))
-                })
-                .await;
-                let Some(digests) = worker.upgrade() else {
-                    return;
-                };
-                if let Ok((Ok(digest), Ok(after))) = hashed {
-                    digests.finish(&path, &before, after, digest);
-                } else {
-                    digests.forget(&path, &before);
+        let (queue, pending) = std::sync::mpsc::channel::<PathBuf>();
+        let worker = shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("image-digests".into())
+            .spawn(move || {
+                while let Ok(image) = pending.recv() {
+                    worker.hash(&image, &hasher);
                 }
-            }
-        });
-        digests
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Cached>> {
-        self.cached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+        Self { shared, queue }
     }
 
     pub fn digest(&self, image: &Path) -> Option<String> {
         let current = stamp(image).ok()?;
-        let mut cached = self.lock();
-        if let Some(entry) = cached.get(image)
+        let mut known = self.shared.lock();
+        if let Some(entry) = known.cached.get(image)
             && entry.stamp == current
         {
-            return entry.digest.clone();
+            return Some(entry.digest.clone());
         }
-        cached.insert(
-            image.to_path_buf(),
-            Cached {
-                stamp: current.clone(),
-                digest: None,
-            },
-        );
-        let _ = self.queue.send((image.to_path_buf(), current));
-        None
-    }
-
-    fn finish(&self, image: &Path, before: &Stamp, after: Stamp, digest: String) {
-        let mut cached = self.lock();
-        if after != *before || cached.get(image).is_none_or(|entry| entry.stamp != *before) {
-            cached.remove(image);
-            return;
-        }
-        cached.insert(
-            image.to_path_buf(),
-            Cached {
-                stamp: after,
-                digest: Some(digest),
-            },
-        );
-        let known: HashMap<&PathBuf, &Cached> = cached
-            .iter()
-            .filter(|(_, entry)| entry.digest.is_some())
-            .collect();
-        if let Ok(bytes) = serde_json::to_vec(&known) {
-            let _ = write_atomically(&self.cache_path, &bytes);
-        }
-    }
-
-    fn forget(&self, image: &Path, before: &Stamp) {
-        let mut cached = self.lock();
-        if cached
-            .get(image)
-            .is_some_and(|entry| entry.stamp == *before)
+        if known.pending.insert(image.to_path_buf())
+            && self.queue.send(image.to_path_buf()).is_err()
         {
-            cached.remove(image);
+            known.pending.remove(image);
         }
+        None
     }
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
     std::io::Write::write_all(&mut file, bytes)?;
+    file.as_file().sync_all()?;
     file.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    std::fs::File::open(directory)?.sync_all()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -394,6 +384,16 @@ mod tests {
             ])
         );
         assert_eq!(parse_labels("").unwrap(), BTreeMap::new());
+        assert_eq!(host_labels(None).unwrap(), BTreeMap::new());
+        assert_eq!(
+            host_labels(Some("zone=a".into())).unwrap(),
+            BTreeMap::from([("zone".into(), "a".into())])
+        );
+        let invalid = std::os::unix::ffi::OsStringExt::from_vec(b"zone=\xff".to_vec());
+        assert_eq!(
+            host_labels(Some(invalid)).unwrap_err(),
+            "KUMOBAD_HOST_LABELS is not valid UTF-8"
+        );
         for (value, expected) in [
             ("zone", "write key=value"),
             ("=a", "must not be empty"),
@@ -436,36 +436,110 @@ mod tests {
         assert!(first.starts_with("sha256:") && first.len() == 71, "{first}");
     }
 
-    #[tokio::test]
-    async fn digests_are_hashed_once_in_the_background_and_follow_changes() {
+    fn settled(digests: &ImageDigests, image: &Path) -> String {
+        for _ in 0..500 {
+            if let Some(digest) = digests.digest(image) {
+                return digest;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no digest for {}", image.display());
+    }
+
+    fn counting(delay: std::time::Duration) -> (Hasher, Arc<std::sync::atomic::AtomicUsize>) {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = count.clone();
+        let hasher: Hasher = Arc::new(move |image: &Path| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(delay);
+            image_digest(image)
+        });
+        (hasher, count)
+    }
+
+    #[test]
+    fn digests_are_hashed_once_in_the_background_and_follow_changes() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("default.raw");
         std::fs::write(&image, b"disk").unwrap();
-        let expected =
-            "sha256:1044dec7206e8d7c9fbb4ae8f766668406d2567fc7fc1a160a9d4700fcf8f8e9".to_string();
-        let digests = ImageDigests::open(dir.path());
-        let settled = |digests: Arc<ImageDigests>, image: PathBuf| async move {
-            for _ in 0..200 {
-                if let Some(digest) = digests.digest(&image) {
-                    return digest;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            panic!("no digest for {}", image.display());
-        };
-        assert_eq!(settled(digests.clone(), image.clone()).await, expected);
+        let expected = "sha256:1044dec7206e8d7c9fbb4ae8f766668406d2567fc7fc1a160a9d4700fcf8f8e9";
+        let (hasher, hashes) = counting(std::time::Duration::ZERO);
+        let digests = ImageDigests::open_with(dir.path(), hasher);
+        assert_eq!(settled(&digests, &image), expected);
+        assert_eq!(settled(&digests, &image), expected);
+        assert_eq!(hashes.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(digests);
+        let cache = dir.path().join(DIGEST_CACHE_FILE);
+        for _ in 0..500 {
+            if std::fs::read_to_string(&cache).is_ok_and(|text| text.contains(expected)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let reopened = ImageDigests::open(dir.path());
         assert_eq!(
             reopened.digest(&image).as_deref(),
-            Some(expected.as_str()),
+            Some(expected),
             "a restart reads the digest from the cache instead of hashing again"
         );
         std::fs::write(&image, b"another disk").unwrap();
         assert_eq!(reopened.digest(&image), None);
-        assert_eq!(
-            settled(reopened, image.clone()).await,
-            image_digest(&image).unwrap()
+        assert_eq!(settled(&reopened, &image), image_digest(&image).unwrap());
+    }
+
+    #[test]
+    fn an_image_changing_under_polls_is_hashed_once_per_settled_change() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("default.raw");
+        std::fs::write(&image, [0u8; 4096]).unwrap();
+        let (hasher, hashes) = counting(std::time::Duration::from_millis(100));
+        let digests = ImageDigests::open_with(dir.path(), hasher);
+        let changing = std::time::Instant::now();
+        for change in 1..=20u8 {
+            std::fs::write(&image, vec![change; 4096 + usize::from(change)]).unwrap();
+            for _ in 0..3 {
+                assert_eq!(digests.digest(&image), None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let window = changing.elapsed();
+        assert_eq!(settled(&digests, &image), image_digest(&image).unwrap());
+        let before_idle = hashes.load(Ordering::SeqCst);
+        let bound = usize::try_from(window.as_millis() / 100).unwrap() + 2;
+        assert!(
+            before_idle <= bound,
+            "{before_idle} hashes for 60 polls over {window:?}; at most one per hash time plus the last"
         );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(hashes.load(Ordering::SeqCst), before_idle);
+    }
+
+    #[test]
+    fn a_long_hash_does_not_hold_up_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("default.raw");
+        std::fs::write(&image, b"disk").unwrap();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let hasher: Hasher = Arc::new(move |image: &Path| {
+            let _ = gate.lock().unwrap().recv();
+            image_digest(image)
+        });
+        let state = dir.path().to_path_buf();
+        let (done, stopped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let digests = ImageDigests::open_with(&state, hasher);
+                assert_eq!(digests.digest(&image), None);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            });
+            drop(runtime);
+            done.send(()).unwrap();
+        });
+        let stopped = stopped.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = release.send(());
+        assert!(stopped.is_ok(), "the runtime waited for the hash to finish");
     }
 }

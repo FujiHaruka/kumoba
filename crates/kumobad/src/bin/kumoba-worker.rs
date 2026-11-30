@@ -15,9 +15,8 @@ mod macos_image;
 #[cfg(target_os = "macos")]
 #[path = "kumoba-worker/macos_screen.rs"]
 mod macos_screen;
-use kumoba_protocol::{
-    AGENT_PORT, EGRESS_PORT, MEMORY_MIB_RANGE, VCPU_RANGE, VERSION, WorkerConfig,
-};
+use kumoba::{SANDBOX_MEMORY_MIB, SANDBOX_VCPUS};
+use kumoba_protocol::{AGENT_PORT, EGRESS_PORT, VERSION, WorkerConfig};
 use libloading::Library;
 use std::{
     ffi::{CString, c_char},
@@ -69,8 +68,8 @@ fn run() -> Result<(), Failure> {
         .read_line(&mut line)?;
     let config: WorkerConfig = serde_json::from_str(&line)?;
     if config.version != VERSION
-        || !VCPU_RANGE.contains(&config.vcpus)
-        || !MEMORY_MIB_RANGE.contains(&config.memory_mib)
+        || !SANDBOX_VCPUS.contains(&config.vcpus)
+        || !SANDBOX_MEMORY_MIB.contains(&config.memory_mib)
         || config.lock_fd < 3
     {
         return Err("invalid worker configuration".into());

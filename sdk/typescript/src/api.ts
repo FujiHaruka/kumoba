@@ -26,9 +26,20 @@ const summarySchema = z.object({
 
 const listSchema = z.object({ sandboxes: z.array(summarySchema), truncated: z.boolean() });
 const imagesSchema = z.object({ images: z.array(z.string()) });
+const maxRunningSourceSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("fixed") }),
+  z.object({
+    mode: z.literal("auto"),
+    hostMemoryMib: z.number(),
+    memoryFrom: z.enum(["host", "cgroup"]),
+    reservedMib: z.number(),
+    sandboxMib: z.number(),
+  }),
+]);
 const capacitySchema = z.object({
   running: z.number(),
   maxRunning: z.number(),
+  maxRunningSource: maxRunningSourceSchema.optional().catch(undefined),
   macosRunning: z.number().optional(),
   macosMaxRunning: z.number().optional(),
   draining: z.boolean().optional(),

@@ -197,7 +197,11 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
         Operation::Images => Ok(json_response(200, json!({"images": service.image_names()}))),
         Operation::Capacity => Ok(json_response(
             200,
-            capacity(service.runtime.capacity(), service.drain()),
+            capacity(
+                service.runtime.capacity(),
+                service.max_running_source(),
+                service.drain(),
+            ),
         )),
         Operation::Drain => {
             let strict = match optional_param(&query(&request), "strict").as_deref() {
@@ -763,10 +767,15 @@ async fn run(service: Arc<Service>, body: RunRequest) -> ApiResult<Response<Body
     .await
 }
 
-fn capacity(capacity: kumoba::Capacity, drain: crate::service::Drain) -> Value {
+fn capacity(
+    capacity: kumoba::Capacity,
+    source: crate::max_running::Source,
+    drain: crate::service::Drain,
+) -> Value {
     let mut value = json!({
         "running": capacity.running,
         "maxRunning": capacity.max_running,
+        "maxRunningSource": source,
         "draining": drain.is_on(),
     });
     if cfg!(target_os = "macos") {
@@ -2405,8 +2414,8 @@ mod tests {
         assert_eq!(
             body["limits"]["max"],
             serde_json::json!({
-                "cpu": kumoba_protocol::VCPU_RANGE.end(),
-                "memoryMib": kumoba_protocol::MEMORY_MIB_RANGE.end(),
+                "cpu": kumoba::SANDBOX_VCPUS.end(),
+                "memoryMib": kumoba::SANDBOX_MEMORY_MIB.end(),
             })
         );
         assert_eq!(body["labels"], serde_json::json!({"zone": "a"}));
@@ -2638,6 +2647,10 @@ mod tests {
             (body["running"].clone(), body["maxRunning"].clone()),
             (0.into(), 3.into())
         );
+        assert_eq!(
+            body["maxRunningSource"],
+            serde_json::json!({"mode": "fixed"})
+        );
         let _slot = runtime
             .reserve(&kumoba::SandboxConfig::new(daemon.image()), Duration::ZERO)
             .await
@@ -2647,6 +2660,33 @@ mod tests {
         assert_eq!(
             body.get("macosRunning").is_some(),
             cfg!(target_os = "macos")
+        );
+    }
+
+    #[tokio::test]
+    async fn capacity_says_how_an_auto_limit_was_derived() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_with(Duration::from_secs(60), 7).await;
+        let source = crate::max_running::Source::Auto {
+            host_memory_mib: 65536,
+            memory_from: crate::max_running::MemoryFrom::Host,
+            reserved_mib: 2048,
+            sandbox_mib: 8192,
+        };
+        let service = daemon.service_limited_by(runtime, source).await;
+        let (mut sender, _connection) = connect(service).await;
+        let (status, _, body) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["maxRunning"], 7);
+        assert_eq!(
+            body["maxRunningSource"],
+            serde_json::json!({
+                "mode": "auto",
+                "hostMemoryMib": 65536,
+                "memoryFrom": "host",
+                "reservedMib": 2048,
+                "sandboxMib": 8192,
+            })
         );
     }
 
