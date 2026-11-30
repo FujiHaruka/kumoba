@@ -1,24 +1,123 @@
 use crate::service::{DroppedRecords, Service, ServiceConfig};
-use kumoba::{Runtime, RuntimeConfig, SecretStore};
+use kumoba::{ExitSink, Runtime, RuntimeConfig, SandboxId, SecretStore};
+use kumoba_protocol::{Request, Response, VERSION, receive, send};
 use std::{
-    collections::BTreeMap, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration,
+    collections::BTreeMap,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
+use tokio::{io::AsyncReadExt, sync::mpsc::UnboundedReceiver};
 
 pub struct Daemon {
     root: tempfile::TempDir,
+    guest: bool,
+    exits: Mutex<Option<UnboundedReceiver<SandboxId>>>,
+}
+
+fn booting_worker(root: &Path) -> String {
+    let boots = root.join("boots");
+    format!(
+        "#!/bin/sh\nread -r config\ndir=${{config#*\\\"socket\\\":\\\"}}\ndir=${{dir%%/agent.sock\\\"*}}\nprintf '%s\\n' \"$dir\" >> '{}'\nwhile [ ! -e \"$dir/exit\" ]; do /bin/sleep 0.02; done\nexit \"$(/bin/cat \"$dir/exit\")\"\n",
+        boots.display()
+    )
+}
+
+fn end(dir: &Path, code: u8) {
+    let staged = dir.join("exit.staged");
+    std::fs::write(&staged, code.to_string()).unwrap();
+    std::fs::rename(staged, dir.join("exit")).unwrap();
+}
+
+async fn serve_guest(dir: PathBuf) {
+    let Ok(listener) = tokio::net::UnixListener::bind(dir.join("agent.sock")) else {
+        return;
+    };
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let dir = dir.clone();
+        tokio::spawn(async move {
+            while let Ok(request) = receive::<_, Request>(&mut stream).await {
+                let response = match request {
+                    Request::Hello => Response::Hello {
+                        version: VERSION,
+                        arch: std::env::consts::ARCH.into(),
+                        desktop: false,
+                        desktop_startup_timeout: false,
+                        shell: false,
+                        os: "linux".into(),
+                        clock: false,
+                        upload: false,
+                    },
+                    Request::Shutdown => {
+                        end(&dir, 0);
+                        Response::Ok
+                    }
+                    _ => Response::Error("not supported by the test guest".into()),
+                };
+                if send(&mut stream, &response).await.is_err() || stream.read_u8().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
 }
 
 impl Daemon {
     pub fn new() -> Self {
+        Self::with_worker(false, |_| "#!/bin/sh\nexec /bin/cat >/dev/null\n".into())
+    }
+
+    pub fn with_guest() -> Self {
+        Self::with_worker(true, booting_worker)
+    }
+
+    fn with_worker(guest: bool, script: impl Fn(&Path) -> String) -> Self {
         let root = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap();
         let worker = root.path().join("worker");
-        std::fs::write(&worker, "#!/bin/sh\nexec /bin/cat >/dev/null\n").unwrap();
+        std::fs::write(&worker, script(root.path())).unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(root.path().join("default.raw"), b"disk").unwrap();
-        Self { root }
+        Self {
+            root,
+            guest,
+            exits: Mutex::new(None),
+        }
+    }
+
+    fn boots(&self) -> Vec<PathBuf> {
+        std::fs::read_to_string(self.root.path().join("boots"))
+            .unwrap_or_default()
+            .lines()
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    fn serve_guests(&self) {
+        let boots = self.root.path().join("boots");
+        tokio::spawn(async move {
+            let mut served = 0;
+            loop {
+                let dirs: Vec<PathBuf> = std::fs::read_to_string(&boots)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(PathBuf::from)
+                    .collect();
+                for dir in dirs.into_iter().skip(served) {
+                    served += 1;
+                    tokio::spawn(serve_guest(dir));
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+    }
+
+    pub fn end_last_boot(&self, code: u8) {
+        let dir = self.boots().pop().expect("a sandbox booted");
+        end(&dir, code);
     }
 
     pub async fn runtime(&self) -> Runtime {
@@ -35,6 +134,14 @@ impl Daemon {
             RuntimeConfig::new(&worker, &worker, &worker, self.root.path().join("runtime"));
         config.boot_timeout = boot_timeout;
         config.max_running = max_running;
+        let (exit_tx, exits) = tokio::sync::mpsc::unbounded_channel();
+        config.exit_sink = Some(ExitSink::new(move |id| {
+            let _ = exit_tx.send(id);
+        }));
+        *self.exits.lock().unwrap() = Some(exits);
+        if self.guest {
+            self.serve_guests();
+        }
         Runtime::open(config).await.unwrap()
     }
 
@@ -52,6 +159,12 @@ impl Daemon {
 
     pub async fn service(&self, runtime: Runtime) -> Arc<Service> {
         let (_, access) = tokio::sync::mpsc::channel(1);
+        let exits = self
+            .exits
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1);
         Service::open(
             runtime,
             SecretStore::new(),
@@ -61,6 +174,7 @@ impl Daemon {
                 view: self.root.path().join("kumoba-view"),
             },
             access,
+            exits,
             DroppedRecords::default(),
         )
         .await

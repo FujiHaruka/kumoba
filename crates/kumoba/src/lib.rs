@@ -22,8 +22,8 @@ mod snapshot_image;
 pub use snapshot_image::{SnapshotImage, SnapshotImageInfo};
 
 pub use config::{
-    AccessSink, Command, ExecOutput, ExecSummary, GuestPath, Network, RuntimeConfig, SandboxConfig,
-    SandboxId, State, StopOutcome, Termination,
+    AccessSink, Command, ExecOutput, ExecSummary, ExitSink, GuestPath, Network, RuntimeConfig,
+    SandboxConfig, SandboxId, State, StopOutcome, Termination, VmExit,
 };
 pub use runtime::{Capacity, Reservation, Runtime, Snapshot};
 pub use session::{Sandbox, Tunnel};

@@ -119,6 +119,20 @@ for await (const entry of kumoba.accessLog({ since: new Date(Date.now() - 3_600_
 
 `list()` and `listPage()` throw a `KumobaError` with code `invalid_request`, before asking the daemon, when a `labels` key is empty or contains `:`, since a filter cannot express it, or when `limit` is not a whole number of 0 or more.
 
+## Follow sandbox events
+
+```ts
+let cursor: string | undefined;
+for (;;) {
+  const page = await kumoba.events(cursor ? { cursor } : {});
+  for (const event of page.events) console.log(event.type, event.sandboxId, event.at, event.reason);
+  cursor = page.nextCursor ?? cursor;
+  if (!page.truncated) await new Promise((resolve) => setTimeout(resolve, 5_000));
+}
+```
+
+`events()` returns one page of the [event feed](/http-api#events): every sandbox being created, started, stopped (with `reason`) or deleted, oldest first, for 72 hours, deleted sandboxes included. Save `nextCursor` to carry on where you left off, also after kumobad or your program restarts. A stopped sandbox's `info.stoppedAt` is when it stopped, and `info.startedAt` when it last finished booting.
+
 ## Cancel a call or give it a time limit
 
 Every call that asks kumobad for something takes `signal` and `timeoutMs` in its options object, the last argument; the desktop calls with positional arguments, such as `desktop.drag(from, to, button, options)`, take it last too.

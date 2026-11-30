@@ -4,6 +4,16 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `GET /v1/events` (`kumoba events`, `kumoba.events()` in the TypeScript SDK) is a feed of every sandbox being created, started, stopped and deleted, oldest first, each with its exact time, sandbox id and labels. A stop says why: `api`, `auto_stop`, `guest_exit`, `crash` or `shutdown`. Pass `nextCursor` back as `cursor` to read on; it stays valid across restarts, and a page with nothing new returns the cursor you sent. kumobad keeps 72 hours of events, those of deleted sandboxes included, so a sandbox removed by `autoDeleteMinutes: 0` keeps its times. On SIGTERM every running sandbox gets a `stopped` event with reason `shutdown`, and one that was running when kumobad died gets `crash` when it starts again.
+- The sandbox summary has `startedAtMs` and, while it is stopped, `stoppedAtMs`. kumobad saves both with the sandbox, so a restart keeps the real stop time. In the TypeScript SDK they are `info.startedAt` and `info.stoppedAt`.
+- Rust crate: `RuntimeConfig::exit_sink` is called the moment a sandbox's VM process exits, and `Sandbox::take_exit` returns that exit's time and status (`VmExit`).
+
+### Changed
+
+- A sandbox whose guest shuts down or crashes on its own is recorded as stopped at the moment its VM exits, where kumobad noticed it up to 30 seconds later.
+
 ## [0.9.0] - 2026-11-30
 
 ### Added

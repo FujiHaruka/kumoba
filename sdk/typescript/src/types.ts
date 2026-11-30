@@ -24,6 +24,10 @@ export type SandboxInfo = {
   network: Network;
   state: SandboxState;
   createdAt: Date;
+  /** When it last finished booting. Absent until its first start. */
+  startedAt?: Date;
+  /** When it last stopped, only while it is stopped. kumobad keeps it across restarts. */
+  stoppedAt?: Date;
   lastActivityAt: Date;
 };
 
@@ -210,6 +214,66 @@ export type AccessEntry = {
   completedAt: Date;
   /** Records not kept, only on `dropped` markers. */
   dropped?: number;
+};
+
+/**
+ * Why a sandbox stopped. Newer daemons may report values this SDK does not know yet;
+ * those come through as plain strings.
+ */
+export type StopReason = "api" | "auto_stop" | "guest_exit" | "crash" | "shutdown" | (string & {});
+
+/**
+ * What happened to a sandbox. Newer daemons may report values this SDK does not know
+ * yet; those come through as plain strings.
+ */
+export type SandboxEventType =
+  | "created"
+  | "started"
+  | "stopped"
+  | "deleted"
+  | "dropped"
+  | (string & {});
+
+/** One change in a sandbox's life, as kumobad recorded it. */
+export type SandboxEvent = {
+  /**
+   * `created`, `started` (finished booting), `stopped` or `deleted`. `dropped` is a
+   * marker, not a change: `dropped` says how many events for this sandbox kumobad could
+   * not write.
+   */
+  type: SandboxEventType;
+  sandboxId: string;
+  /** Labels the sandbox carried at the time. */
+  labels: Record<string, string>;
+  /** When it happened. */
+  at: Date;
+  /**
+   * Only on `stopped`: `api` (a stop or delete call), `auto_stop`, `guest_exit` (the guest
+   * shut down cleanly), `crash` (the VM ended any other way, including while kumobad was
+   * down) or `shutdown` (kumobad was stopping).
+   */
+  reason?: StopReason;
+  /** Events not kept, only on `dropped` markers. */
+  dropped?: number;
+};
+
+export type EventsOptions = CallOptions & {
+  /** `nextCursor` from the previous page. Leave it out to start from the oldest kept event. */
+  cursor?: string;
+  /** Maximum events in this page, up to 10000. Defaults to 1000. */
+  limit?: number;
+};
+
+export type EventsPage = {
+  /** Oldest first, in the order kumobad recorded them. */
+  events: SandboxEvent[];
+  /** More events are waiting past this page. */
+  truncated: boolean;
+  /**
+   * Pass it back as `cursor` to read on; on a page with no events it is the cursor that
+   * was passed in. `null` only while kumobad has recorded nothing yet.
+   */
+  nextCursor: string | null;
 };
 
 export type AccessLogOptions = CallOptions & {

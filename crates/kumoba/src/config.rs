@@ -13,6 +13,7 @@ pub struct RuntimeConfig {
     pub stop_timeout: Duration,
     pub secret_store: Option<crate::SecretStore>,
     pub access_sink: Option<AccessSink>,
+    pub exit_sink: Option<ExitSink>,
     pub egress: Arc<crate::EgressConfig>,
 }
 
@@ -35,6 +36,36 @@ impl std::fmt::Debug for AccessSink {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct VmExit {
+    pub at: std::time::SystemTime,
+    pub status: std::result::Result<std::process::ExitStatus, String>,
+}
+
+impl VmExit {
+    pub fn clean(&self) -> bool {
+        matches!(&self.status, Ok(status) if status.success())
+    }
+}
+
+#[derive(Clone)]
+pub struct ExitSink(Arc<dyn Fn(SandboxId) + Send + Sync>);
+
+impl ExitSink {
+    pub fn new(sink: impl Fn(SandboxId) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(sink))
+    }
+    pub(crate) fn notify(&self, id: SandboxId) {
+        (self.0)(id);
+    }
+}
+
+impl std::fmt::Debug for ExitSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExitSink")
+    }
+}
+
 impl RuntimeConfig {
     pub fn new(
         worker: impl Into<PathBuf>,
@@ -52,6 +83,7 @@ impl RuntimeConfig {
             stop_timeout: Duration::from_secs(10),
             secret_store: None,
             access_sink: None,
+            exit_sink: None,
             egress: Arc::default(),
         }
     }

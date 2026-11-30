@@ -20,6 +20,8 @@ const summarySchema = z.object({
   autoDeleteMinutes: z.number().nullable(),
   network: networkSchema,
   createdAtMs: z.number(),
+  startedAtMs: z.number().optional(),
+  stoppedAtMs: z.number().optional(),
   lastActivityAtMs: z.number(),
   state: z.enum(["started", "stopped", "destroyed"]),
 });
@@ -73,6 +75,20 @@ const accessLogSchema = z.object({
   nextCursor: z.string().nullable().optional(),
 });
 
+const eventSchema = z.object({
+  type: z.string(),
+  sandboxId: z.string(),
+  labels: z.record(z.string(), z.string()),
+  atMs: z.number(),
+  reason: z.string().optional(),
+  dropped: z.number().optional(),
+});
+const eventsSchema = z.object({
+  events: z.array(eventSchema),
+  truncated: z.boolean(),
+  nextCursor: z.string().nullable(),
+});
+
 const previewSchema = z.object({
   url: z.string().nullish(),
   path: z.string(),
@@ -90,6 +106,7 @@ const anySchema = z.unknown();
 export type Summary = z.infer<typeof summarySchema>;
 export type CapacitySummary = z.infer<typeof capacitySchema>;
 export type AccessEntrySummary = z.infer<typeof accessEntrySchema>;
+export type EventSummary = z.infer<typeof eventSchema>;
 export type ExecEvent = z.infer<typeof execEventSchema>;
 
 export type CreateRequest = {
@@ -124,8 +141,14 @@ export type RunRequest = ExecRequest & {
 const MAX_EXEC_LINE = 1024 * 1024;
 
 export function toInfo(summary: Summary): SandboxInfo {
-  const { createdAtMs, lastActivityAtMs, ...rest } = summary;
-  return { ...rest, createdAt: new Date(createdAtMs), lastActivityAt: new Date(lastActivityAtMs) };
+  const { createdAtMs, startedAtMs, stoppedAtMs, lastActivityAtMs, ...rest } = summary;
+  return {
+    ...rest,
+    createdAt: new Date(createdAtMs),
+    ...(startedAtMs === undefined ? {} : { startedAt: new Date(startedAtMs) }),
+    ...(stoppedAtMs === undefined ? {} : { stoppedAt: new Date(stoppedAtMs) }),
+    lastActivityAt: new Date(lastActivityAtMs),
+  };
 }
 
 function sandboxPath(id: string, suffix = "", query?: URLSearchParams): string {
@@ -258,6 +281,21 @@ export class Api {
     });
   }
 
+  async events(
+    query: { cursor?: string | undefined; limit?: number | undefined },
+    signal?: AbortSignal
+  ): Promise<{ events: EventSummary[]; truncated: boolean; nextCursor: string | null }> {
+    const params = new URLSearchParams();
+    if (query.cursor) params.set("cursor", query.cursor);
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const search = params.toString();
+    return this.http.json(eventsSchema, {
+      method: "GET",
+      path: search ? `/v1/events?${search}` : "/v1/events",
+      signal,
+    });
+  }
+
   async preview(
     id: string,
     port: number,
@@ -321,7 +359,7 @@ export class Api {
     onEvent: (event: ExecEvent) => void,
     signal?: AbortSignal
   ): Promise<void> {
-    await this.events(sandboxPath(id, "/exec"), request, onEvent, signal);
+    await this.execEvents(sandboxPath(id, "/exec"), request, onEvent, signal);
   }
 
   async run(
@@ -329,10 +367,10 @@ export class Api {
     onEvent: (event: ExecEvent) => void,
     signal?: AbortSignal
   ): Promise<void> {
-    await this.events("/v1/run", request, onEvent, signal);
+    await this.execEvents("/v1/run", request, onEvent, signal);
   }
 
-  private async events(
+  private async execEvents(
     path: string,
     request: ExecRequest | RunRequest,
     onEvent: (event: ExecEvent) => void,

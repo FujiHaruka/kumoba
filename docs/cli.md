@@ -48,6 +48,7 @@ The commands the daemon serves:
 | `set-secrets`, `delete-secrets` | Secrets that never enter the guest |
 | `images`, `access-log` | Bootable images, and every proxied network connection |
 | `capacity` | Running slots in use and the `KUMOBAD_MAX_RUNNING` limit |
+| `events` | Sandboxes being created, started, stopped and deleted, with exact times |
 | `commands` | Every command the daemon serves, with its JSON Schema |
 
 ## Arguments
@@ -125,5 +126,6 @@ kumoba exec "$id" --cwd /workspace -- python3 -c 'import csv; print(sum(1 for _ 
 kumoba read-file "$id" --path /workspace/out.png -o out.png
 kumoba set-secrets "$id" secrets=@./secrets.json
 kumoba access-log --json | jq '.entries[] | select(.decision == "denied")'
+kumoba events --json | jq '.events[] | select(.type == "stopped") | [.sandboxId, .reason, .atMs]'
 kumoba stop "$id" && kumoba delete "$id"
 ```

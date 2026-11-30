@@ -229,6 +229,32 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                 }),
             ))
         }
+        Operation::Events => {
+            let params = query(&request);
+            let limit = optional_param(&params, "limit")
+                .map(|value| {
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| ApiError::bad_request("invalid limit"))
+                })
+                .transpose()?
+                .unwrap_or(crate::events::DEFAULT_PAGE);
+            let cursor = optional_param(&params, "cursor")
+                .map(|value| {
+                    crate::hourly::Cursor::parse(&value)
+                        .ok_or_else(|| ApiError::bad_request("invalid cursor"))
+                })
+                .transpose()?;
+            let page = service.events_page(cursor, limit).await?;
+            Ok(json_response(
+                200,
+                json!({
+                    "events": page.events,
+                    "truncated": page.truncated,
+                    "nextCursor": page.next_cursor.map(|cursor| cursor.to_string()),
+                }),
+            ))
+        }
         Operation::Create => {
             let body: CreateRequest = read_json(request.into_body()).await?;
             if body.start {
@@ -2327,6 +2353,76 @@ mod tests {
         assert!(service.entry(&lost).await.is_err());
         assert!(!daemon.meta_dir().join(format!("{lost}.json")).exists());
         assert_eq!(runtime.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_event_feed_resumes_from_its_cursor_and_keeps_it_when_caught_up() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let (mut sender, _connection) = connect(service).await;
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let (status, _, body) = reply(
+                &mut sender,
+                json_request(
+                    "POST",
+                    "/v1/sandboxes",
+                    r#"{"image":"default","labels":{"team":"a"}}"#,
+                ),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            ids.push(body["id"].as_str().unwrap().to_string());
+        }
+        let page = |cursor: Option<&str>| {
+            let mut path = "/v1/events?limit=2".to_string();
+            if let Some(cursor) = cursor {
+                path.push_str(&format!("&cursor={cursor}"));
+            }
+            json_request("GET", &path, "")
+        };
+        let (status, _, first) = reply(&mut sender, page(None)).await;
+        assert_eq!(status, 200, "{first}");
+        assert_eq!(first["truncated"], true);
+        let events = first["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "created");
+        assert_eq!(events[0]["sandboxId"], ids[0].as_str());
+        assert_eq!(events[0]["labels"], serde_json::json!({"team": "a"}));
+        assert!(events[0]["atMs"].as_u64().unwrap() > 0);
+        let cursor = first["nextCursor"].as_str().unwrap().to_string();
+        let (_, _, second) = reply(&mut sender, page(Some(&cursor))).await;
+        assert_eq!(second["events"].as_array().unwrap().len(), 1);
+        assert_eq!(second["events"][0]["sandboxId"], ids[2].as_str());
+        assert_eq!(second["truncated"], false);
+        let caught_up = second["nextCursor"].as_str().unwrap().to_string();
+        let (_, _, idle) = reply(&mut sender, page(Some(&caught_up))).await;
+        assert_eq!(idle["events"], serde_json::json!([]));
+        assert_eq!(idle["nextCursor"], caught_up.as_str());
+
+        let (status, _, _) = reply(
+            &mut sender,
+            json_request("DELETE", &format!("/v1/sandboxes/{}", ids[1]), ""),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (_, _, after) = reply(&mut sender, page(Some(&caught_up))).await;
+        assert_eq!(after["events"][0]["type"], "deleted");
+        assert_eq!(after["events"][0]["sandboxId"], ids[1].as_str());
+
+        for path in [
+            "/v1/events?cursor=junk",
+            "/v1/events?limit=-1",
+            "/v1/events?since=1",
+        ] {
+            let (status, _, body) = reply(&mut sender, json_request("GET", path, "")).await;
+            assert_eq!(status, 400, "{path}: {body}");
+        }
+        let anonymous = Request::get("/v1/events")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, _, _) = reply(&mut sender, anonymous).await;
+        assert_eq!(status, 401);
     }
 
     #[tokio::test]
