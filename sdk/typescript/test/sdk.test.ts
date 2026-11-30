@@ -208,8 +208,10 @@ describe("over TLS", () => {
       key: pem("stranger-key.pem"),
     });
     await expect(stranger.images()).rejects.toMatchObject({ code: "unreachable" });
+    expect(fake.tlsRefusals).toEqual([expect.stringMatching(/^untrusted client certificate: /)]);
     const none = new Kumoba({ url: fake.mtlsUrl, token: fake.token, ca: pem("ca.pem") });
     await expect(none.images()).rejects.toMatchObject({ code: "unreachable" });
+    expect(fake.tlsRefusals.at(-1)).toBe("no client certificate");
   });
 
   it("reads the CA and client certificate from the files KUMOBA_*_FILE name", async () => {

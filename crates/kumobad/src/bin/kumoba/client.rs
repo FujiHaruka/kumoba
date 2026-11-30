@@ -96,8 +96,9 @@ impl Connection {
             source = cause.source();
         }
         Failure::Unreachable(format!(
-            "kumobad at {} closed the TLS connection: {reason}. If it requires a client certificate, set KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to one its CA signed",
-            self.display
+            "kumobad at {} closed the TLS connection: {reason}{}",
+            self.display,
+            tls_hint(error)
         ))
     }
 
@@ -134,8 +135,9 @@ impl Connection {
                     .await
                     .map_err(|error| {
                         Failure::Unreachable(format!(
-                            "TLS with kumobad at {} failed: {error}. For a certificate from a private CA, set KUMOBA_CA_FILE",
-                            self.display
+                            "TLS with kumobad at {} failed: {error}{}",
+                            self.display,
+                            tls_hint(&error)
                         ))
                     })?;
                 Ok((address.clone(), handshake(stream).await?))
@@ -189,6 +191,43 @@ impl Connection {
             })
             .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
         Err(Failure::Api(format!("{message} (HTTP {status})")))
+    }
+}
+
+fn rustls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(found) = error.downcast_ref::<rustls::Error>().or_else(|| {
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        }) {
+            return Some(found);
+        }
+        cause = error.source();
+    }
+    None
+}
+
+fn tls_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    use rustls::{AlertDescription as Alert, CertificateError, Error};
+    match rustls_error(error) {
+        Some(Error::AlertReceived(
+            Alert::CertificateRequired
+            | Alert::UnknownCA
+            | Alert::BadCertificate
+            | Alert::UnsupportedCertificate
+            | Alert::CertificateRevoked
+            | Alert::CertificateExpired
+            | Alert::CertificateUnknown,
+        )) => {
+            ". kumobad refused the client certificate: set KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to one its KUMOBAD_TLS_CLIENT_CA signed"
+        }
+        Some(Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
+            ". For a certificate from a private CA, set KUMOBA_CA_FILE"
+        }
+        _ => "",
     }
 }
 
@@ -518,6 +557,53 @@ mod tests {
         port
     }
 
+    async fn hanging_up_daemon(ca: &CertifiedIssuer<'static, KeyPair>) -> u16 {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let (cert, key) = leaf(ca, ExtendedKeyUsagePurpose::ServerAuth);
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(acceptor.accept(stream).await);
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_hangs_up_is_not_blamed_on_the_client_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = issuer();
+        let url = format!("https://localhost:{}", hanging_up_daemon(&ca).await);
+        let ca_file = ("KUMOBA_CA_FILE", write(dir.path(), "ca.pem", &ca.pem()));
+        let failed = connection(&url, &[ca_file])
+            .ok()
+            .unwrap()
+            .send("GET", "/v1/images", None)
+            .await;
+        let message = failed
+            .err()
+            .map(|failure| (failure.exit_code(), failure.message().to_string()));
+        assert!(
+            message.as_ref().is_some_and(|(code, text)| *code == 3
+                && text.contains("closed the TLS connection")
+                && !text.contains("certificate")),
+            "{message:?}"
+        );
+    }
+
     #[tokio::test]
     async fn over_https_the_cli_trusts_the_ca_file_and_presents_its_client_certificate() {
         let dir = tempfile::tempdir().unwrap();
@@ -558,6 +644,7 @@ mod tests {
         assert!(
             message.as_ref().is_some_and(|(code, text)| *code == 3
                 && text.contains("closed the TLS connection")
+                && text.contains("CertificateRequired")
                 && text.contains("KUMOBA_CERT_FILE")),
             "{message:?}"
         );
