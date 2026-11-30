@@ -1316,3 +1316,281 @@ async fn macos_host(info: Value, macos_running: u64) -> (PathBuf, tempfile::Temp
     });
     (socket, dir)
 }
+
+struct PairingHost {
+    url: String,
+    fingerprint: String,
+    tokens: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+impl PairingHost {
+    async fn new(host_id: &str) -> Self {
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
+            IsCa, KeyPair, KeyUsagePurpose, SanType,
+        };
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use sha2::Digest;
+        let server_key = KeyPair::generate().unwrap();
+        let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        server_params
+            .subject_alt_names
+            .push(SanType::IpAddress([127, 0, 0, 1].into()));
+        let server = server_params.self_signed(&server_key).unwrap();
+        let fingerprint: String = sha2::Sha256::digest(server.der().as_ref())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "client CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let ca = Arc::new(
+            CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            crate::dial::provider(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+        let mut config = rustls::ServerConfig::builder_with_provider(crate::dial::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![server.der().clone()],
+                PrivateKeyDer::from(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+            )
+            .unwrap();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tokens = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let (unused, id) = (tokens.clone(), host_id.to_string());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let verified = stream.get_ref().1.peer_certificates().is_some();
+                let (ca, unused, id) = (ca.clone(), unused.clone(), id.clone());
+                let service = hyper::service::service_fn(
+                    move |request: Request<hyper::body::Incoming>| {
+                        let (ca, unused, id) = (ca.clone(), unused.clone(), id.clone());
+                        async move {
+                            let path = request.uri().path().to_string();
+                            let bearer = request
+                                .headers()
+                                .get("authorization")
+                                .is_some_and(|value| value == "Bearer paired-token");
+                            let (status, body) = if path == "/v1/pair" {
+                                let body: Value = serde_json::from_slice(
+                                    &request.into_body().collect().await.unwrap().to_bytes(),
+                                )
+                                .unwrap();
+                                let token = body["pairingToken"].as_str().unwrap_or("").to_string();
+                                if !unused.lock().unwrap().remove(&token) {
+                                    (
+                                        403,
+                                        json!({"error": "forbidden", "message": "pairing token is invalid, used or expired"}),
+                                    )
+                                } else {
+                                    let csr = rcgen::CertificateSigningRequestParams::from_pem(
+                                        body["csr"].as_str().unwrap(),
+                                    )
+                                    .unwrap();
+                                    let mut params = CertificateParams::default();
+                                    params.distinguished_name.push(
+                                        DnType::CommonName,
+                                        body["name"].as_str().unwrap_or("kumobad-fleet"),
+                                    );
+                                    params.is_ca = IsCa::ExplicitNoCa;
+                                    params.extended_key_usages =
+                                        vec![ExtendedKeyUsagePurpose::ClientAuth];
+                                    let cert = params.signed_by(&csr.public_key, &*ca).unwrap();
+                                    (
+                                        200,
+                                        json!({
+                                            "certificate": cert.pem(), "caCertificate": ca.pem(),
+                                            "token": "paired-token", "hostId": id,
+                                            "name": body["name"], "notAfterMs": 1_900_000_000_000u64
+                                        }),
+                                    )
+                                }
+                            } else if !verified || !bearer {
+                                (401, json!({"error": "unauthorized"}))
+                            } else {
+                                match path.as_str() {
+                                    "/v1/info" => (
+                                        200,
+                                        json!({
+                                            "hostId": id, "version": super::health::VERSION,
+                                            "images": [{"name": "default", "kind": "linux"}],
+                                            "labels": {}, "draining": false
+                                        }),
+                                    ),
+                                    "/v1/capacity" => (200, json!({"running": 0, "maxRunning": 2})),
+                                    _ => (200, json!({"ok": true})),
+                                }
+                            };
+                            hyper::Response::builder()
+                                .status(status)
+                                .body(Full::new(Bytes::from(body.to_string())))
+                        }
+                    },
+                );
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
+                );
+            }
+        });
+        Self {
+            url: format!("https://127.0.0.1:{port}"),
+            fingerprint,
+            tokens,
+        }
+    }
+
+    fn code(&self) -> String {
+        let token: String = format!("token-{}", self.tokens.lock().unwrap().len());
+        self.tokens.lock().unwrap().insert(token.clone());
+        super::pairing::encode(&json!({
+            "url": self.url, "previewUrl": null,
+            "fingerprint": self.fingerprint, "pairingToken": token
+        }))
+    }
+}
+
+fn pairing_options(code: String) -> super::AddOptions {
+    super::AddOptions {
+        code: Some(code),
+        ..super::AddOptions::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_code_adds_a_host_that_is_then_reached_over_mutual_tls() {
+    let host = PairingHost::new("paired-host").await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("hosts.json"), &dir.path().join("key")).unwrap();
+    let code = host.code();
+    let added = super::add_host(&store, pairing_options(code.clone()))
+        .await
+        .unwrap();
+    assert_eq!(added["added"], "paired-host");
+    assert_eq!(added["clientCertificateExpiresAtMs"], 1_900_000_000_000u64);
+    let record = store.load().unwrap().remove(0);
+    let credentials = store.credentials(&record).unwrap();
+    assert_eq!(credentials.token, "paired-token");
+    assert_eq!(
+        credentials.fingerprint.as_deref(),
+        Some(host.fingerprint.as_str())
+    );
+    assert!(credentials.cert_pem.unwrap().contains("BEGIN CERTIFICATE"));
+    assert!(credentials.key_pem.unwrap().contains("PRIVATE KEY"));
+    let text = std::fs::read_to_string(dir.path().join("hosts.json")).unwrap();
+    assert!(!text.contains("paired-token") && !text.contains("PRIVATE KEY"));
+    let registry = Registry::open(
+        Store::open(dir.path().join("hosts.json"), &dir.path().join("key")).unwrap(),
+    )
+    .unwrap();
+    registry.poll_all().await;
+    assert_eq!(
+        registry.describe(1)[0]["state"],
+        "active",
+        "{}",
+        registry.describe(1)[0]
+    );
+
+    let reused = super::add_host(&store, pairing_options(code))
+        .await
+        .unwrap_err();
+    assert!(reused.contains("kumobad host pair-code"), "{reused}");
+    let duplicate = super::add_host(&store, pairing_options(host.code()))
+        .await
+        .unwrap_err();
+    assert!(duplicate.contains("already in this fleet"), "{duplicate}");
+
+    let before = store.credentials(&store.load().unwrap()[0]).unwrap();
+    let repaired = super::repair_host(&store, "paired-host", pairing_options(host.code()))
+        .await
+        .unwrap();
+    assert_eq!(repaired["repaired"], "paired-host");
+    let after = store.credentials(&store.load().unwrap()[0]).unwrap();
+    assert_ne!(
+        before.key_pem, after.key_pem,
+        "repair kept the old client key"
+    );
+    let other = PairingHost::new("someone-else").await;
+    let error = super::repair_host(&store, "paired-host", pairing_options(other.code()))
+        .await
+        .unwrap_err();
+    assert!(error.contains("pairs host someone-else"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_code_whose_fingerprint_does_not_match_spends_nothing() {
+    let host = PairingHost::new("pinned").await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("hosts.json"), &dir.path().join("key")).unwrap();
+    let code = host.code();
+    let decoded = super::pairing::decode(&code).unwrap();
+    let forged = super::pairing::encode(&json!({
+        "url": decoded.url, "previewUrl": null,
+        "fingerprint": "00".repeat(32), "pairingToken": decoded.pairing_token
+    }));
+    let error = super::add_host(&store, pairing_options(forged))
+        .await
+        .unwrap_err();
+    assert!(error.contains("fingerprint"), "{error}");
+    assert_eq!(
+        host.tokens.lock().unwrap().len(),
+        1,
+        "the token was spent on the wrong host"
+    );
+    assert!(store.load().unwrap().is_empty());
+    super::add_host(&store, pairing_options(code))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn a_code_takes_no_hand_copied_credentials() {
+    let args = |list: &[&str]| {
+        list.iter()
+            .map(|each| (*each).to_string())
+            .collect::<Vec<_>>()
+    };
+    let code = super::pairing::encode(&json!({
+        "url": "https://h:1", "previewUrl": null, "fingerprint": "ab".repeat(32), "pairingToken": "t"
+    }));
+    let error = super::parse_add(&args(&[&code, "--token-file", "t"]), true)
+        .err()
+        .unwrap();
+    assert!(error.contains("does not go with a pairing code"), "{error}");
+    assert!(
+        super::parse_add(
+            &args(&[&code, "--url", "https://other:7788", "--label", "a=b"]),
+            true
+        )
+        .is_ok()
+    );
+    assert!(
+        super::parse_add(
+            &args(&["--name", "x", "--url", "u", "--token-file", "t"]),
+            true
+        )
+        .is_err()
+    );
+    assert!(super::parse_add(&args(&[&code, "--label", "a=b"]), false).is_err());
+    let error = super::parse_add(&args(&[]), true).err().unwrap();
+    assert!(error.contains("pairing code"), "{error}");
+}

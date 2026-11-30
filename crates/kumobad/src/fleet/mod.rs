@@ -1,6 +1,7 @@
 mod health;
 mod hosts;
 mod merge;
+mod pairing;
 mod place;
 mod preview;
 mod route;
@@ -99,10 +100,17 @@ pub const USAGE: &str = "\
 kumobad fleet: one kumobad API in front of many kumobad hosts
 
   kumobad fleet [serve]  serve the fleet API and previews
+  kumobad fleet add CODE [--url URL] [--preview-url URL] [--name NAME] [--label key=value]...
+                         pair with a host by the code `kumobad host init` or
+                         `kumobad host pair-code` printed on it; --url when the fleet
+                         reaches the host at another address than the code names
   kumobad fleet add --url URL --token-file FILE [--preview-url URL]
                     [--ca FILE | --fingerprint SHA256] [--cert FILE --key FILE]
                     [--label key=value]...
-                         add a host; its id comes from its GET /v1/info
+                         add a host with credentials you copied yourself
+  kumobad fleet repair HOST CODE [--url URL] [--preview-url URL] [--name NAME]
+                         pair an existing host again with a new code, replacing the
+                         fleet's credentials for it; its labels are kept
   kumobad fleet list     every host with its state, version, capacity and last error (JSON)
   kumobad fleet check    one line per host: state, transport, version, guest protocol,
                          hypervisor, images and running slots; exits 1 when one is not usable
@@ -135,6 +143,7 @@ pub async fn main(args: &[String]) -> i32 {
             Ok(0)
         }
         Some("add") => add(&lookup, &args[1..]).await,
+        Some("repair") => repair(&lookup, &args[1..]).await,
         Some("list") => list(&lookup).await,
         Some("check") => check(&lookup).await,
         Some("remove") => with_host(&args[1..]).and_then(|host| {
@@ -281,52 +290,89 @@ async fn drain(
     Ok(0)
 }
 
+#[derive(Default)]
 struct AddOptions {
-    url: String,
-    token_file: PathBuf,
+    code: Option<String>,
+    url: Option<String>,
+    token_file: Option<PathBuf>,
     preview_url: Option<String>,
     ca: Option<PathBuf>,
     fingerprint: Option<String>,
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
+    name: Option<String>,
     labels: BTreeMap<String, String>,
 }
 
-fn parse_add(args: &[String]) -> Result<AddOptions, String> {
-    let mut values: BTreeMap<&str, String> = BTreeMap::new();
-    let mut labels = BTreeMap::new();
+fn parse_add(args: &[String], labels_allowed: bool) -> Result<AddOptions, String> {
+    let mut options = AddOptions::default();
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
+        if pairing::is_code(flag) && options.code.is_none() {
+            options.code = Some(flag.trim().to_string());
+            continue;
+        }
         let value = iter
             .next()
             .ok_or_else(|| format!("{flag} needs a value"))?
             .clone();
-        match flag.as_str() {
-            "--label" => {
+        let slot = match flag.as_str() {
+            "--label" if labels_allowed => {
                 let (key, value) = value
                     .split_once('=')
                     .ok_or_else(|| format!("--label {value}: write key=value"))?;
-                labels.insert(key.to_string(), value.to_string());
+                options.labels.insert(key.to_string(), value.to_string());
+                continue;
             }
-            "--url" | "--token-file" | "--preview-url" | "--ca" | "--fingerprint" | "--cert"
-            | "--key" => {
-                values.insert(&flag[2..], value);
+            "--url" => &mut options.url,
+            "--preview-url" => &mut options.preview_url,
+            "--fingerprint" => &mut options.fingerprint,
+            "--name" => &mut options.name,
+            "--token-file" => {
+                options.token_file = Some(value.into());
+                continue;
+            }
+            "--ca" => {
+                options.ca = Some(value.into());
+                continue;
+            }
+            "--cert" => {
+                options.cert = Some(value.into());
+                continue;
+            }
+            "--key" => {
+                options.key = Some(value.into());
+                continue;
             }
             other => return Err(format!("unknown option {other}; see kumobad fleet --help")),
-        }
+        };
+        *slot = Some(value);
     }
-    crate::model::check_label_keys(&labels)?;
-    let mut take = |name: &str| values.remove(name);
-    let options = AddOptions {
-        url: take("url").ok_or("--url is required")?,
-        token_file: take("token-file").ok_or("--token-file is required")?.into(),
-        preview_url: take("preview-url"),
-        ca: take("ca").map(PathBuf::from),
-        fingerprint: take("fingerprint"),
-        cert: take("cert").map(PathBuf::from),
-        key: take("key").map(PathBuf::from),
-        labels,
-    };
+    crate::model::check_label_keys(&options.labels)?;
+    let manual = [
+        ("--token-file", options.token_file.is_some()),
+        ("--ca", options.ca.is_some()),
+        ("--fingerprint", options.fingerprint.is_some()),
+        ("--cert", options.cert.is_some()),
+        ("--key", options.key.is_some()),
+    ];
+    if options.code.is_some() {
+        if let Some((flag, _)) = manual.iter().find(|(_, set)| *set) {
+            return Err(format!(
+                "{flag} does not go with a pairing code: the code brings the host's certificate and pairing brings the rest"
+            ));
+        }
+        return Ok(options);
+    }
+    if options.name.is_some() {
+        return Err("--name goes with a pairing code".into());
+    }
+    if options.url.is_none() || options.token_file.is_none() {
+        return Err(
+            "give the pairing code `kumobad host init` printed on the host, or --url and --token-file"
+                .into(),
+        );
+    }
     if options.ca.is_some() && options.fingerprint.is_some() {
         return Err("give --ca or --fingerprint, not both".into());
     }
@@ -334,6 +380,117 @@ fn parse_add(args: &[String]) -> Result<AddOptions, String> {
         return Err("--cert and --key come together".into());
     }
     Ok(options)
+}
+
+struct Reached {
+    host_id: String,
+    url: String,
+    preview_url: Option<String>,
+    credentials: Credentials,
+    info: Value,
+    certificate_expires_at_ms: Option<u64>,
+}
+
+async fn reach(options: &AddOptions) -> Result<Reached, String> {
+    let (url, preview_url, credentials, paired) = match &options.code {
+        Some(code) => {
+            let code = pairing::decode(code)?;
+            let url = options.url.clone().unwrap_or_else(|| code.url.clone());
+            let preview_url = options
+                .preview_url
+                .clone()
+                .or_else(|| code.preview_url.clone());
+            let paired = pairing::pair(&code, &url, options.name.as_deref()).await?;
+            let identity = (paired.host_id, paired.not_after_ms);
+            (url, preview_url, paired.credentials, Some(identity))
+        }
+        None => {
+            let read = |path: &Option<PathBuf>| path.as_deref().map(read_text).transpose();
+            let credentials = Credentials {
+                token: read(&options.token_file)?
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                ca_pem: read(&options.ca)?,
+                fingerprint: options.fingerprint.clone(),
+                cert_pem: read(&options.cert)?,
+                key_pem: read(&options.key)?,
+            };
+            let url = options.url.clone().unwrap_or_default();
+            (url, options.preview_url.clone(), credentials, None)
+        }
+    };
+    let info = identify(&url, preview_url.as_deref(), &credentials).await?;
+    let host_id = info["hostId"]
+        .as_str()
+        .ok_or("the host's /v1/info has no hostId")?
+        .to_string();
+    if let Some((paired, _)) = &paired
+        && *paired != host_id
+    {
+        return Err(format!(
+            "pairing answered for host {paired}, but {url} reports hostId {host_id}"
+        ));
+    }
+    Ok(Reached {
+        host_id,
+        url,
+        preview_url,
+        credentials,
+        info,
+        certificate_expires_at_ms: paired.map(|(_, not_after_ms)| not_after_ms),
+    })
+}
+
+async fn add_host(store: &Store, options: AddOptions) -> Result<Value, String> {
+    let reached = reach(&options).await?;
+    let record = store.add(NewHost {
+        host_id: reached.host_id,
+        url: reached.url,
+        preview_url: reached.preview_url,
+        labels: options.labels,
+        credentials: reached.credentials,
+    })?;
+    Ok(json!({
+        "added": record.host_id,
+        "url": record.url,
+        "version": reached.info["version"],
+        "clientCertificateExpiresAtMs": reached.certificate_expires_at_ms,
+    }))
+}
+
+async fn repair_host(store: &Store, host_id: &str, options: AddOptions) -> Result<Value, String> {
+    let existing = store
+        .load()?
+        .into_iter()
+        .find(|record| record.host_id == host_id)
+        .ok_or_else(|| format!("no host {host_id} in this fleet"))?;
+    if options.code.is_none() {
+        return Err("give the new pairing code: kumobad fleet repair HOST CODE".into());
+    }
+    let mut options = options;
+    if options.preview_url.is_none() && options.url.is_none() {
+        options.preview_url.clone_from(&existing.preview_url);
+    }
+    let reached = reach(&options).await?;
+    if reached.host_id != host_id {
+        return Err(format!(
+            "that code pairs host {}, not {host_id}: use `kumobad fleet add` for another host",
+            reached.host_id
+        ));
+    }
+    store.replace(
+        host_id,
+        &reached.url,
+        reached.preview_url,
+        &reached.credentials,
+    )?;
+    Ok(json!({
+        "repaired": host_id,
+        "url": reached.url,
+        "version": reached.info["version"],
+        "clientCertificateExpiresAtMs": reached.certificate_expires_at_ms,
+    }))
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
@@ -366,31 +523,20 @@ pub async fn identify(
 }
 
 async fn add(lookup: &impl Fn(&str) -> Option<OsString>, args: &[String]) -> Result<i32, String> {
-    let options = parse_add(args)?;
-    let credentials = Credentials {
-        token: read_text(&options.token_file)?.trim().to_string(),
-        ca_pem: options.ca.as_deref().map(read_text).transpose()?,
-        fingerprint: options.fingerprint,
-        cert_pem: options.cert.as_deref().map(read_text).transpose()?,
-        key_pem: options.key.as_deref().map(read_text).transpose()?,
-    };
-    let info = identify(&options.url, options.preview_url.as_deref(), &credentials).await?;
-    let host_id = info["hostId"]
-        .as_str()
-        .ok_or("the host's /v1/info has no hostId")?
-        .to_string();
+    let options = parse_add(args, true)?;
     let store = open_store(lookup)?;
-    let record = store.add(NewHost {
-        host_id,
-        url: options.url,
-        preview_url: options.preview_url,
-        labels: options.labels,
-        credentials,
-    })?;
-    println!(
-        "{}",
-        json!({"added": record.host_id, "url": record.url, "version": info["version"]})
-    );
+    println!("{}", add_host(&store, options).await?);
+    Ok(0)
+}
+
+async fn repair(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    args: &[String],
+) -> Result<i32, String> {
+    let host_id = with_host(args)?;
+    let options = parse_add(&args[1..], false)?;
+    let store = open_store(lookup)?;
+    println!("{}", repair_host(&store, host_id, options).await?);
     Ok(0)
 }
 

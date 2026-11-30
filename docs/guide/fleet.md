@@ -11,7 +11,7 @@ The fleet keeps no table of sandboxes. Each sandbox id names its host, so severa
 
 ## Get each host ready
 
-Run kumobad on each machine so the fleet machine can reach it, as [Run sandboxes on another machine](/guide/remote-daemon) shows: a TLS certificate, `KUMOBAD_LISTEN` and `KUMOBAD_PREVIEW_LISTEN` on an address the fleet reaches, and mutual TLS with `KUMOBAD_TLS_CLIENT_CA` if you want hosts to accept only the fleet. Optionally give each host labels for placement:
+On each machine, `kumobad host init` sets kumobad up to serve the fleet: it makes the host's TLS certificate and a CA for client certificates, turns on the network listeners, and prints a pairing code. You can also set up TLS yourself, as [Run sandboxes on another machine](/guide/remote-daemon) shows, and add the host with its URL and token below. Optionally give each host labels for placement:
 
 ```sh
 KUMOBAD_HOST_LABELS=zone=a,gpu=none kumobad
@@ -23,7 +23,21 @@ Hosts must run the fleet's kumoba version or the one before it (for example 0.10
 
 ## Add the hosts
 
-On the fleet machine, give each host's API URL and token. Trust the host's certificate with its CA (`--ca`) or by its SHA-256 fingerprint (`--fingerprint`), and present a client certificate with `--cert` and `--key` when the host asks for one:
+On the fleet machine, add each host with the pairing code it printed:
+
+```sh
+kumobad fleet add kfp1.eyJ1cmwiOiJodHRwczovLz... --label rack=r1
+```
+
+The fleet dials the URL in the code, accepts only the certificate whose SHA-256 fingerprint the code carries, and sends the code's one-time token with a certificate signing request. The host signs a client certificate for the fleet and returns it with its bearer token; the fleet keeps them, the client key it made and the pinned fingerprint, and uses mutual TLS from then on. A code works once and for about an hour; `kumobad host pair-code` on the host prints a new one. When the fleet reaches the host at another address than the code names, such as through NAT, add `--url https://...:7788` (and `--preview-url`). `--name` sets the name in the client certificate (default `kumobad-fleet`). The output says when the client certificate expires (one year after pairing); before then, or to rotate the fleet's credentials, pair again with a new code:
+
+```sh
+kumobad fleet repair HOST_ID kfp1.eyJ1cmwiOiJodHRwczovLz...
+```
+
+`repair` replaces the fleet's certificate, key and token for that host and keeps its labels. It refuses a code that pairs a different host.
+
+To add a host whose credentials you copied yourself, give its API URL and token instead. Trust its certificate with its CA (`--ca`) or by its SHA-256 fingerprint (`--fingerprint`), and present a client certificate with `--cert` and `--key` when it asks for one:
 
 ```sh
 kumobad fleet add --url https://host-a.example.com:7788 \
@@ -34,7 +48,7 @@ kumobad fleet add --url unix:///home/me/.kumoba/kumobad.sock \
   --token-file ~/.kumoba/token
 ```
 
-`fleet add` asks the host for its `/v1/info` first, checks its version, and saves it under the `hostId` it reports. It refuses a host whose id is already in the fleet. That happens when one machine's state directory was copied to another (a cloned VM or machine image): delete `host-id` in the copy's `KUMOBAD_STATE_DIR` and restart it. Labels given to `--label` are merged with the host's own labels; the fleet's win when both set a key.
+Either way, `fleet add` asks the host for its `/v1/info` first, checks its version, and saves it under the `hostId` it reports. It refuses a host whose id is already in the fleet. That happens when one machine's state directory was copied to another (a cloned VM or machine image): delete `host-id` in the copy's `KUMOBAD_STATE_DIR` and restart it. Labels given to `--label` are merged with the host's own labels; the fleet's win when both set a key.
 
 The hosts file is `~/.kumoba/fleet/hosts.json` (`KUMOBA_FLEET_HOSTS`). Tokens, client keys and certificates in it are encrypted with ChaCha20-Poly1305 under the key in `~/.kumoba/fleet/key` (`KUMOBA_FLEET_KEY_FILE`, created on first use, mode 0600). Keep that key out of backups of the hosts file, or set `KUMOBA_FLEET_KEY_FILE` to a file on another volume or from your secret store: the hosts file alone reveals no credentials. Without the key the saved hosts can't be used, and you add them again.
 

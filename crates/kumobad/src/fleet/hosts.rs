@@ -203,6 +203,26 @@ impl Store {
         })
     }
 
+    pub fn replace(
+        &self,
+        host_id: &str,
+        url: &str,
+        preview_url: Option<String>,
+        credentials: &Credentials,
+    ) -> Result<HostRecord, String> {
+        let sealed = self.seal(host_id, credentials)?;
+        self.edit(|hosts| {
+            let record = hosts
+                .iter_mut()
+                .find(|each| each.host_id == host_id)
+                .ok_or_else(|| format!("no host {host_id} in this fleet"))?;
+            record.url = url.to_string();
+            record.preview_url = preview_url;
+            record.sealed = sealed;
+            Ok(record.clone())
+        })
+    }
+
     pub fn remove(&self, host_id: &str) -> Result<(), String> {
         self.edit(|hosts| {
             let before = hosts.len();
