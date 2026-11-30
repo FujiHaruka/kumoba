@@ -1,11 +1,23 @@
-import { request as httpRequest, type IncomingMessage, type RequestOptions } from "node:http";
+import {
+  type ClientRequest,
+  request as httpRequest,
+  type IncomingMessage,
+  type RequestOptions,
+} from "node:http";
+import { request as httpsRequest } from "node:https";
 import { type Duplex, Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { KumobaError } from "./errors.js";
 import type { CallOptions } from "./types.js";
 
-export type Endpoint = { socketPath: string } | { host: string; port: number };
+export type Endpoint = { socketPath: string } | { host: string; port: number; secure?: boolean };
+
+export type TlsOptions = {
+  ca?: string | Buffer | undefined;
+  cert?: string | Buffer | undefined;
+  key?: string | Buffer | undefined;
+};
 
 export type Body = AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
 
@@ -69,15 +81,17 @@ export function parseEndpoint(url: string): Endpoint {
   } catch {
     throw new KumobaError(`Invalid kumobad URL: ${url}`, { code: "config_invalid" });
   }
-  if (parsed.protocol !== "http:") {
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new KumobaError(
-      "kumobad URL must be unix:///path/to/kumobad.sock or http://127.0.0.1:port",
+      "kumobad URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port",
       {
         code: "config_invalid",
       }
     );
   }
-  return { host: parsed.hostname, port: Number(parsed.port || 80) };
+  const host = parsed.hostname.replace(/^\[(.*)\]$/, "$1");
+  if (parsed.protocol === "http:") return { host, port: Number(parsed.port || 80) };
+  return { host, port: Number(parsed.port || 443), secure: true };
 }
 
 export async function readBody(
@@ -155,9 +169,26 @@ export class Http {
 
   constructor(
     url: string,
-    private readonly token: string
+    private readonly token: string,
+    private readonly tls: TlsOptions = {}
   ) {
     this.endpoint = parseEndpoint(url);
+  }
+
+  private request(options: RequestOptions): ClientRequest {
+    const endpoint = this.endpoint;
+    if ("socketPath" in endpoint) {
+      return httpRequest({ ...options, socketPath: endpoint.socketPath });
+    }
+    const target = { ...options, host: endpoint.host, port: endpoint.port };
+    if (!endpoint.secure) return httpRequest(target);
+    const { ca, cert, key } = this.tls;
+    return httpsRequest({
+      ...target,
+      ...(ca === undefined ? {} : { ca }),
+      ...(cert === undefined ? {} : { cert }),
+      ...(key === undefined ? {} : { key }),
+    });
   }
 
   async open(init: HttpInit): Promise<IncomingMessage> {
@@ -169,14 +200,14 @@ export class Http {
       headers["content-length"] = String(payload.length);
     }
     const options: RequestOptions = {
-      ...this.endpoint,
       method: init.method,
       path: init.path,
       headers,
       ...(init.signal ? { signal: init.signal } : {}),
     };
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      const outgoing = httpRequest(options, resolve);
+      const outgoing = this.request(options);
+      outgoing.on("response", resolve);
       outgoing.on("error", (cause) => reject(this.failure(cause, init.signal)));
       if (init.body) {
         pipeline(Readable.from(init.body), outgoing).catch((cause: unknown) => {
@@ -204,8 +235,7 @@ export class Http {
   ): Promise<{ socket: Duplex; head: Buffer }> {
     const payload = Buffer.from(JSON.stringify(json));
     return new Promise((resolve, reject) => {
-      const outgoing = httpRequest({
-        ...this.endpoint,
+      const outgoing = this.request({
         method: "POST",
         path,
         headers: {
@@ -282,8 +312,10 @@ function wrapTransportError(
   stage: "connect" | "lost" = "connect"
 ): KumobaError {
   const where =
-    "socketPath" in endpoint ? endpoint.socketPath : `${endpoint.host}:${String(endpoint.port)}`;
-  const detail = cause instanceof Error ? cause.message : String(cause);
+    "socketPath" in endpoint
+      ? endpoint.socketPath
+      : `${endpoint.secure ? "https://" : ""}${endpoint.host}:${String(endpoint.port)}`;
+  const detail = (cause instanceof Error ? cause.message : String(cause)).trim();
   const lead = stage === "connect" ? "Cannot reach" : "Lost the connection to";
   return new KumobaError(`${lead} kumobad at ${where}: ${detail}`, {
     status: 503,

@@ -1,0 +1,260 @@
+use rustls::{
+    RootCertStore, ServerConfig,
+    crypto::CryptoProvider,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    server::WebPkiClientVerifier,
+};
+use std::{path::PathBuf, sync::Arc};
+use tokio_rustls::TlsAcceptor;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub client_ca: Option<PathBuf>,
+}
+
+pub fn files(
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    client_ca: Option<PathBuf>,
+) -> Result<Option<TlsFiles>, String> {
+    match (cert, key) {
+        (Some(cert), Some(key)) => Ok(Some(TlsFiles {
+            cert,
+            key,
+            client_ca,
+        })),
+        (Some(_), None) => {
+            Err("KUMOBAD_TLS_CERT is set without KUMOBAD_TLS_KEY: set both to serve TLS".into())
+        }
+        (None, Some(_)) => {
+            Err("KUMOBAD_TLS_KEY is set without KUMOBAD_TLS_CERT: set both to serve TLS".into())
+        }
+        (None, None) if client_ca.is_some() => Err(
+            "KUMOBAD_TLS_CLIENT_CA needs TLS: set KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY too".into(),
+        ),
+        (None, None) => Ok(None),
+    }
+}
+
+#[derive(Clone)]
+pub struct Acceptors {
+    pub api: TlsAcceptor,
+    pub preview: TlsAcceptor,
+    pub mutual: bool,
+}
+
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn certificates(path: &PathBuf, variable: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certificates = CertificateDer::pem_file_iter(path)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|error| format!("cannot read {variable} {}: {error}", path.display()))?;
+    if certificates.is_empty() {
+        return Err(format!(
+            "{variable} {} holds no PEM certificate",
+            path.display()
+        ));
+    }
+    Ok(certificates)
+}
+
+fn config(
+    files: &TlsFiles,
+    client_ca: Option<&RootCertStore>,
+) -> Result<Arc<ServerConfig>, String> {
+    let chain = certificates(&files.cert, "KUMOBAD_TLS_CERT")?;
+    let key = PrivateKeyDer::from_pem_file(&files.key).map_err(|error| {
+        format!(
+            "cannot read a PEM private key from KUMOBAD_TLS_KEY {}: {error}",
+            files.key.display()
+        )
+    })?;
+    let builder = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?;
+    let builder = match client_ca {
+        Some(roots) => builder.with_client_cert_verifier(
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider())
+                .build()
+                .map_err(|error| format!("invalid KUMOBAD_TLS_CLIENT_CA: {error}"))?,
+        ),
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_single_cert(chain, key).map_err(|error| {
+        format!("KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY do not form a usable pair: {error}")
+    })?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+pub fn load(files: &TlsFiles) -> Result<Acceptors, String> {
+    let client_ca = match &files.client_ca {
+        Some(path) => {
+            let mut roots = RootCertStore::empty();
+            for certificate in certificates(path, "KUMOBAD_TLS_CLIENT_CA")? {
+                roots.add(certificate).map_err(|error| {
+                    format!("invalid KUMOBAD_TLS_CLIENT_CA {}: {error}", path.display())
+                })?;
+            }
+            Some(roots)
+        }
+        None => None,
+    };
+    Ok(Acceptors {
+        api: TlsAcceptor::from(config(files, client_ca.as_ref())?),
+        preview: TlsAcceptor::from(config(files, None)?),
+        mutual: client_ca.is_some(),
+    })
+}
+
+#[cfg(test)]
+pub mod testing {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
+        IsCa, KeyPair, KeyUsagePurpose, SanType,
+    };
+    use rustls::{
+        ClientConfig, RootCertStore,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    };
+    use std::{path::Path, sync::Arc};
+
+    pub struct Authority(CertifiedIssuer<'static, KeyPair>);
+
+    pub struct Leaf {
+        pub pem: String,
+        pub key_pem: String,
+        der: CertificateDer<'static>,
+        key_der: Vec<u8>,
+    }
+
+    impl Authority {
+        pub fn new(name: &str) -> Self {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.distinguished_name.push(DnType::CommonName, name);
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            Self(CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap())
+        }
+
+        pub fn pem(&self) -> String {
+            self.0.pem()
+        }
+
+        pub fn leaf(&self, usage: ExtendedKeyUsagePurpose) -> Leaf {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params
+                .subject_alt_names
+                .push(SanType::IpAddress([127, 0, 0, 1].into()));
+            params.distinguished_name.push(DnType::CommonName, "kumoba");
+            params.extended_key_usages = vec![usage];
+            params.use_authority_key_identifier_extension = true;
+            let cert = params.signed_by(&key, &self.0).unwrap();
+            Leaf {
+                pem: cert.pem(),
+                key_pem: key.serialize_pem(),
+                der: cert.der().clone(),
+                key_der: key.serialize_der(),
+            }
+        }
+
+        pub fn server(&self) -> Leaf {
+            self.leaf(ExtendedKeyUsagePurpose::ServerAuth)
+        }
+
+        pub fn client(&self) -> Leaf {
+            self.leaf(ExtendedKeyUsagePurpose::ClientAuth)
+        }
+
+        pub fn client_config(&self, identity: Option<&Leaf>) -> Arc<ClientConfig> {
+            let mut roots = RootCertStore::empty();
+            roots.add(self.0.der().clone()).unwrap();
+            let builder = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+            let mut config = match identity {
+                Some(leaf) => builder
+                    .with_client_auth_cert(
+                        vec![leaf.der.clone()],
+                        PrivateKeyDer::from(PrivatePkcs8KeyDer::from(leaf.key_der.clone())),
+                    )
+                    .unwrap(),
+                None => builder.with_no_client_auth(),
+            };
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(config)
+        }
+    }
+
+    pub fn write(dir: &Path, name: &str, contents: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TlsFiles, files, load, testing::*};
+    use std::path::PathBuf;
+
+    #[test]
+    fn cert_and_key_come_as_a_pair() {
+        let some = |name: &str| Some(PathBuf::from(name));
+        assert_eq!(files(None, None, None), Ok(None));
+        assert_eq!(
+            files(some("c.pem"), some("k.pem"), some("ca.pem")),
+            Ok(Some(TlsFiles {
+                cert: "c.pem".into(),
+                key: "k.pem".into(),
+                client_ca: Some("ca.pem".into()),
+            }))
+        );
+        let missing_key = files(some("c.pem"), None, None).unwrap_err();
+        assert!(missing_key.contains("KUMOBAD_TLS_KEY"), "{missing_key}");
+        let missing_cert = files(None, some("k.pem"), None).unwrap_err();
+        assert!(missing_cert.contains("KUMOBAD_TLS_CERT"), "{missing_cert}");
+        let ca_alone = files(None, None, some("ca.pem")).unwrap_err();
+        assert!(
+            ca_alone.contains("KUMOBAD_TLS_CERT") && ca_alone.contains("KUMOBAD_TLS_KEY"),
+            "{ca_alone}"
+        );
+    }
+
+    #[test]
+    fn unreadable_or_mismatched_files_name_their_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = Authority::new("test CA");
+        let server = authority.server();
+        let other = authority.server();
+        let cert = write(dir.path(), "cert.pem", &server.pem);
+        let key = write(dir.path(), "key.pem", &server.key_pem);
+        let empty = write(dir.path(), "empty.pem", "");
+        let error = |files: TlsFiles| load(&files).err().unwrap();
+        let plain = |cert: &PathBuf, key: &PathBuf| TlsFiles {
+            cert: cert.clone(),
+            key: key.clone(),
+            client_ca: None,
+        };
+        assert!(error(plain(&dir.path().join("nope.pem"), &key)).contains("KUMOBAD_TLS_CERT"));
+        assert!(error(plain(&empty, &key)).contains("KUMOBAD_TLS_CERT"));
+        assert!(error(plain(&cert, &empty)).contains("KUMOBAD_TLS_KEY"));
+        let other_key = write(dir.path(), "other.pem", &other.key_pem);
+        assert!(error(plain(&cert, &other_key)).contains("do not form a usable pair"));
+        let mut bad_ca = plain(&cert, &key);
+        bad_ca.client_ca = Some(empty);
+        assert!(error(bad_ca).contains("KUMOBAD_TLS_CLIENT_CA"));
+        let mut good = plain(&cert, &key);
+        assert!(!load(&good).unwrap().mutual);
+        good.client_ca = Some(write(dir.path(), "ca.pem", &authority.pem()));
+        assert!(load(&good).unwrap().mutual);
+    }
+}

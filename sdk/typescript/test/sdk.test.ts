@@ -1,7 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parseEndpoint } from "../src/http.js";
 import { Kumoba, KumobaError, type Sandbox } from "../src/index.js";
 import { toArgv } from "../src/shell.js";
 import { type FakeKumobad, startFakeKumobad } from "./fake-kumobad.js";
@@ -158,6 +160,101 @@ describe("Kumoba", () => {
       expect(fake.sandboxes.has(id)).toBe(true);
     }
     expect(fake.sandboxes.has(id)).toBe(false);
+  });
+});
+
+describe("over TLS", () => {
+  const fixture = (name: string) =>
+    fileURLToPath(new URL(`./fixtures/tls/${name}`, import.meta.url));
+  const pem = (name: string) => readFileSync(fixture(name));
+
+  it("reaches an https daemon whose certificate a private CA signed", async () => {
+    const client = new Kumoba({ url: fake.httpsUrl, token: fake.token, ca: pem("ca.pem") });
+    expect(await client.images()).toEqual(await kumoba.images());
+    const sandbox = await client.create();
+    expect(fake.sandboxes.has(sandbox.id)).toBe(true);
+  });
+
+  it("refuses a certificate from a CA it does not trust", async () => {
+    for (const ca of [undefined, pem("other-ca.pem")]) {
+      const client = new Kumoba({
+        url: fake.httpsUrl,
+        token: fake.token,
+        ...(ca ? { ca } : {}),
+      });
+      await expect(client.images()).rejects.toMatchObject({ code: "unreachable" });
+    }
+  });
+
+  it("still sends and needs the token", async () => {
+    const client = new Kumoba({ url: fake.httpsUrl, token: "bad", ca: pem("ca.pem") });
+    await expect(client.images()).rejects.toMatchObject({ status: 401, code: "unauthorized" });
+  });
+
+  it("presents a client certificate to a daemon that requires mutual TLS", async () => {
+    const signed = new Kumoba({
+      url: fake.mtlsUrl,
+      token: fake.token,
+      ca: pem("ca.pem"),
+      cert: pem("client.pem"),
+      key: pem("client-key.pem"),
+    });
+    expect(await signed.images()).toEqual(await kumoba.images());
+    const stranger = new Kumoba({
+      url: fake.mtlsUrl,
+      token: fake.token,
+      ca: pem("ca.pem"),
+      cert: pem("stranger.pem"),
+      key: pem("stranger-key.pem"),
+    });
+    await expect(stranger.images()).rejects.toMatchObject({ code: "unreachable" });
+    const none = new Kumoba({ url: fake.mtlsUrl, token: fake.token, ca: pem("ca.pem") });
+    await expect(none.images()).rejects.toMatchObject({ code: "unreachable" });
+  });
+
+  it("reads the CA and client certificate from the files KUMOBA_*_FILE name", async () => {
+    const client = Kumoba.fromEnv({
+      KUMOBA_URL: fake.mtlsUrl,
+      KUMOBA_TOKEN: fake.token,
+      KUMOBA_CA_FILE: fixture("ca.pem"),
+      KUMOBA_CERT_FILE: fixture("client.pem"),
+      KUMOBA_KEY_FILE: fixture("client-key.pem"),
+    });
+    expect(await client.images()).toEqual(await kumoba.images());
+    const https = { KUMOBA_URL: fake.httpsUrl, KUMOBA_TOKEN: fake.token };
+    expect(() => Kumoba.fromEnv({ ...https, KUMOBA_CA_FILE: fixture("missing.pem") })).toThrow(
+      /KUMOBA_CA_FILE/
+    );
+    expect(() => Kumoba.fromEnv({ ...https, KUMOBA_CERT_FILE: fixture("client.pem") })).toThrow(
+      /KUMOBA_KEY_FILE/
+    );
+  });
+
+  it("ignores the TLS files for a daemon on a socket or plain http", async () => {
+    for (const url of [fake.url, fake.httpUrl]) {
+      const client = Kumoba.fromEnv({
+        KUMOBA_URL: url,
+        KUMOBA_TOKEN: fake.token,
+        KUMOBA_CA_FILE: fixture("missing.pem"),
+        KUMOBA_CERT_FILE: fixture("client.pem"),
+      });
+      expect(await client.images()).toEqual(await kumoba.images());
+    }
+  });
+
+  it("reads https URLs with the default port and bracketed IPv6 hosts", () => {
+    expect(parseEndpoint("https://kumoba.example.com")).toEqual({
+      host: "kumoba.example.com",
+      port: 443,
+      secure: true,
+    });
+    expect(parseEndpoint("https://[fd00::1]:7788/")).toEqual({
+      host: "fd00::1",
+      port: 7788,
+      secure: true,
+    });
+    expect(parseEndpoint("http://127.0.0.1:7788")).toEqual({ host: "127.0.0.1", port: 7788 });
+    expect(() => parseEndpoint("ftp://x")).toThrow(/https:\/\/host:port/);
   });
 });
 
@@ -534,6 +631,36 @@ describe("Sandbox extras", () => {
       path: "/v1/preview/token-host/",
       viewer: "stream",
     });
+  });
+});
+
+describe("Desktop.liveView watchOnly", () => {
+  it("returns the watch link kumobad signed, even where the desktop helper runs", async () => {
+    fake.watchLinks = true;
+    fake.onExec = () => ({ stdout: '{"running":true}\n' });
+    const sandbox = await kumoba.create({ user: "kumoba" });
+    const view = await sandbox.desktop.liveView({ watchOnly: true, ttlSeconds: 90 });
+    expect(fake.desktopRequests).toEqual([{ ttlSeconds: 90, user: "kumoba" }]);
+    expect(view).toMatchObject({
+      path: "/v1/preview/token-watch/",
+      url: "http://127.0.0.1:7789/v1/preview/token-watch/",
+      viewer: "stream",
+    });
+    expect(await sandbox.desktop.liveView()).toMatchObject({ path: "/v1/preview/token-6090/" });
+  });
+
+  it("refuses rather than hand back a link that controls the desktop", async () => {
+    fake.watchLinks = false;
+    const sandbox = await kumoba.create();
+    const error = await sandbox.desktop
+      .liveView({ watchOnly: true })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(KumobaError);
+    expect(error).toMatchObject({ code: "upgrade_required" });
+    const vnc = await sandbox.desktop
+      .liveView({ watchOnly: true, viewer: "vnc" })
+      .catch((caught: unknown) => caught);
+    expect(vnc).toMatchObject({ code: "invalid_request" });
   });
 });
 

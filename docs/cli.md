@@ -15,9 +15,13 @@ With no settings it uses the zero-config daemon in `~/.kumoba`: the socket `kumo
 
 | Variable | Default |
 | --- | --- |
-| `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock`; `http://127.0.0.1:7788` also works |
+| `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock`; `http://127.0.0.1:7788` also works, and `https://host:port` reaches a daemon on another machine |
 | `KUMOBA_TOKEN` or `KUMOBA_TOKEN_FILE` | `$KUMOBA_HOME/token` |
+| `KUMOBA_CA_FILE` | the public CAs; a PEM file to trust a private CA instead |
+| `KUMOBA_CERT_FILE` and `KUMOBA_KEY_FILE` | none; a PEM client certificate and key for a daemon that requires mutual TLS |
 | `KUMOBA_HOME` | `~/.kumoba` |
+
+See [Run sandboxes on another machine](/guide/remote-daemon) for a daemon on another host.
 
 ## Finding commands
 

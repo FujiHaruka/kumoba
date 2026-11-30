@@ -71,8 +71,10 @@ See [Show it in your own page](https://parassharmaa.github.io/kumoba/guide/live-
 
 | Option | Environment | Default |
 | --- | --- | --- |
-| `url` | `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock`; `http://127.0.0.1:<port>` also works |
+| `url` | `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock`; `http://127.0.0.1:<port>` also works, and `https://<host>:<port>` reaches a daemon on another machine over TLS |
 | `token` | `KUMOBA_TOKEN` or `KUMOBA_TOKEN_FILE` | `$KUMOBA_HOME/token` |
+| `ca` | `KUMOBA_CA_FILE` (a path) | the public CAs; PEM certificates to trust a private CA instead |
+| `cert`, `key` | `KUMOBA_CERT_FILE`, `KUMOBA_KEY_FILE` (paths) | none; a PEM client certificate and key for a daemon that requires mutual TLS |
 | `publicUrl` | `KUMOBA_PUBLIC_URL` | the link `kumobad` returns; set it to where browsers reach the preview listener |
 | `defaultUser` | `KUMOBA_USER` | the image's default user |
 | | `KUMOBA_HOME` | `~/.kumoba` |
@@ -83,7 +85,7 @@ See [Show it in your own page](https://parassharmaa.github.io/kumoba/guide/live-
 - `files.write / readText / read / stream / upload / list / remove`
 - `setSecrets([...])`: values never enter the guest; they are injected into HTTPS requests to the hosts you name.
 - `expose(port, { ttlSeconds })`: a signed, expiring link through `kumobad` to a port in the VM.
-- `desktop.start / screenshot / click / type / hotkey` on images with the desktop installed, and `desktop.liveView()` for a link that shows the desktop in a browser. `liveView()` also works on macOS sandboxes.
+- `desktop.start / screenshot / click / type / hotkey` on images with the desktop installed, and `desktop.liveView()` for a link that shows the desktop in a browser, or `liveView({ watchOnly: true })` for one that only watches. `liveView()` also works on macOS sandboxes.
 - `start / stop / delete / update({ network })`, plus `kumoba.list` (every match), `kumoba.listPage` (a bounded page and whether more matched), `kumoba.get`, `kumoba.find` and `kumoba.accessLog()` for every proxied connection.
 
 `await using` deletes the sandbox when the scope ends; it needs TypeScript 5.2 or later, or Node 24 or later for plain JavaScript. On older runtimes call `sandbox.delete()` in a `finally`. Errors are `KumobaError` with `code`, `status` and `retryable`. Every call takes `signal` and `timeoutMs` in its options; a call cancelled through its `signal` fails with code `aborted`, which is not retryable, and one that runs past `timeoutMs` fails with code `timeout`, which is. Neither is set by default.

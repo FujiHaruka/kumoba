@@ -34,6 +34,14 @@ kumobad writes `~/.kumoba/token` the first time it starts. Start it once, or set
 
 Another program uses port 7789, so kumobad couldn't serve browser links. Free the port, or choose another one: `KUMOBAD_PREVIEW_LISTEN=127.0.0.1:7790 kumobad`. kumobad also logs `listen_skipped` when port 7788 is taken; the CLI and SDK keep working through the socket.
 
+## `is not a loopback address, so kumobad serves it only over TLS`
+
+kumobad listens on addresses other than loopback only over TLS. Set `KUMOBAD_TLS_CERT` and `KUMOBAD_TLS_KEY`, or listen on `127.0.0.1`. See [Run sandboxes on another machine](/guide/remote-daemon).
+
+## `TLS with kumobad ... failed` or `closed the TLS connection`
+
+`invalid peer certificate: UnknownIssuer` (in the TypeScript SDK, `unable to verify the first certificate`) means the client does not trust the daemon's certificate: set `KUMOBA_CA_FILE` to the CA that signed it. A name or address missing from the certificate fails the same way. `CertificateRequired` or `UnknownCA` means the daemon requires a client certificate: set `KUMOBA_CERT_FILE` and `KUMOBA_KEY_FILE` to one its `KUMOBAD_TLS_CLIENT_CA` signed. kumobad logs each refused handshake as `tls_refused`.
+
 ## The live view of a macOS sandbox doesn't open
 
 `kumoba desktop` on a macOS sandbox answers `the live view did not start` with the reason in brackets:

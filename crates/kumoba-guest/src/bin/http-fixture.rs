@@ -11,15 +11,20 @@ fn main() -> std::io::Result<()> {
         let mut stream = stream?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         let mut request = [0u8; 2048];
-        if stream.read(&mut request).is_err() {
+        let Ok(read) = stream.read(&mut request) else {
             continue;
-        }
+        };
+        let until_close = request[..read].starts_with(b"GET /until-close ");
         let body = std::fs::read("/workspace/index.html")?;
-        write!(
-            stream,
-            "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        )?;
+        if until_close {
+            stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n")?;
+        } else {
+            write!(
+                stream,
+                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )?;
+        }
         stream.write_all(&body)?;
     }
     Ok(())
