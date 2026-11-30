@@ -1,4 +1,5 @@
 export const MAX_TEXT_BYTES = 200_000;
+export const MAX_WAITING_CHARACTERS = 262_144;
 
 const SERVER = { hello: 1, frame: 2, cursor: 3, pointer: 4, clipboard: 5 } as const;
 const CLIENT = {
@@ -107,6 +108,16 @@ function utf8Length(codePoint: number): number {
   if (codePoint < 0x80) return 1;
   if (codePoint < 0x800) return 2;
   return codePoint < 0x10000 ? 3 : 4;
+}
+
+export function typedLength(text: string): number {
+  let count = 0;
+  for (const character of text) {
+    const codePoint = character.codePointAt(0) ?? 0;
+    if ((codePoint >= 0x20 && codePoint !== 0x7f) || [0x09, 0x0a, 0x0d].includes(codePoint))
+      count++;
+  }
+  return count;
 }
 
 export function splitText(text: string): string[] {

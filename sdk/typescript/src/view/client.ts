@@ -4,9 +4,11 @@ import {
   characterKeysym,
   encodeMessage,
   keyCode,
+  MAX_WAITING_CHARACTERS,
   MODIFIER_KEYS,
   parseMessage,
   splitText,
+  typedLength,
 } from "./protocol.js";
 
 export type ViewerCursor = { image: ImageData; hotX: number; hotY: number };
@@ -526,6 +528,10 @@ export function connectViewer(
       else keyDown(event);
     },
     typeText: (text) => {
+      if (typedLength(text) > MAX_WAITING_CHARACTERS)
+        throw new Error(
+          `The text is longer than the ${MAX_WAITING_CHARACTERS.toLocaleString("en-US")} characters the desktop can wait to type; split it into smaller parts or write it to a file instead`
+        );
       for (const part of splitText(text)) send({ type: "text", text: part });
     },
     paste: (text, shift = false) => {

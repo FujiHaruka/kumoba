@@ -30,6 +30,7 @@ async function createDecoder() {
 
 // src/view/protocol.ts
 var MAX_TEXT_BYTES = 2e5;
+var MAX_WAITING_CHARACTERS = 262144;
 var SERVER = { hello: 1, frame: 2, cursor: 3, pointer: 4, clipboard: 5 };
 var CLIENT = {
   ack: 1,
@@ -105,6 +106,15 @@ function utf8Length(codePoint) {
   if (codePoint < 128) return 1;
   if (codePoint < 2048) return 2;
   return codePoint < 65536 ? 3 : 4;
+}
+function typedLength(text) {
+  let count = 0;
+  for (const character of text) {
+    const codePoint = character.codePointAt(0) ?? 0;
+    if (codePoint >= 32 && codePoint !== 127 || [9, 10, 13].includes(codePoint))
+      count++;
+  }
+  return count;
 }
 function splitText(text) {
   const parts = [];
@@ -776,6 +786,10 @@ function connectViewer(canvas, url, options = {}) {
       else keyDown(event);
     },
     typeText: (text) => {
+      if (typedLength(text) > MAX_WAITING_CHARACTERS)
+        throw new Error(
+          `The text is longer than the ${MAX_WAITING_CHARACTERS.toLocaleString("en-US")} characters the desktop can wait to type; split it into smaller parts or write it to a file instead`
+        );
       for (const part of splitText(text)) send({ type: "text", text: part });
     },
     paste: (text, shift = false) => {

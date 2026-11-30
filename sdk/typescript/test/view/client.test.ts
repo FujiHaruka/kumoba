@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectViewer, type ViewerOptions } from "../../src/view/index.js";
-import { MAX_TEXT_BYTES } from "../../src/view/protocol.js";
+import { MAX_TEXT_BYTES, MAX_WAITING_CHARACTERS } from "../../src/view/protocol.js";
 
 const fake = vi.hoisted(() => ({
   sockets: [] as FakeSocket[],
@@ -546,7 +546,7 @@ describe("viewer input", () => {
     const { socket, client } = await liveControl();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     for (const text of [
-      "a".repeat(MAX_TEXT_BYTES * 2 + 5),
+      "a".repeat(MAX_TEXT_BYTES + 5),
       `a${"あ".repeat(MAX_TEXT_BYTES / 2)}`,
       `abc${"😀".repeat(MAX_TEXT_BYTES / 2)}`,
       `${"x".repeat(MAX_TEXT_BYTES - 1)}\r\n${"y".repeat(10)}`,
@@ -560,6 +560,26 @@ describe("viewer input", () => {
         expect(piece.length - 1).toBeLessThanOrEqual(MAX_TEXT_BYTES);
       }
       expect(pieces.map((piece) => decoder.decode(piece.subarray(1))).join("")).toBe(text);
+    }
+  });
+
+  it("refuses, before sending any of it, text longer than the desktop can wait to type", async () => {
+    const { socket, client } = await liveControl();
+    for (const text of [
+      "a".repeat(MAX_WAITING_CHARACTERS + 1),
+      "😀".repeat(MAX_WAITING_CHARACTERS + 1),
+    ])
+      expect(() => client.typeText(text)).toThrow(
+        "The text is longer than the 262,144 characters the desktop can wait to type; split it into smaller parts or write it to a file instead"
+      );
+    expect(socket.input()).toEqual([]);
+    for (const text of [
+      "😀".repeat(MAX_WAITING_CHARACTERS),
+      `${"a".repeat(MAX_WAITING_CHARACTERS)}${"\u0001\u007f".repeat(10)}`,
+    ]) {
+      socket.sent.length = 0;
+      client.typeText(text);
+      expect(socket.input().length).toBeGreaterThan(1);
     }
   });
 
