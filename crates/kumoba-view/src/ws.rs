@@ -56,11 +56,14 @@ pub enum Message {
 #[derive(Default)]
 pub struct Reader {
     buffer: Vec<u8>,
+    start: usize,
     partial: Vec<u8>,
 }
 
 impl Reader {
     pub fn fill(&mut self, stream: &mut impl Read) -> io::Result<bool> {
+        self.buffer.drain(..self.start);
+        self.start = 0;
         let mut chunk = [0u8; 16 * 1024];
         loop {
             let room = MAX_BUFFERED
@@ -81,29 +84,27 @@ impl Reader {
 
     pub fn next(&mut self) -> io::Result<Option<Message>> {
         loop {
-            if self.buffer.len() < 2 {
+            if self.buffer.len() - self.start < 2 {
                 return Ok(None);
             }
-            let (first, second) = (self.buffer[0], self.buffer[1]);
+            let frame = &self.buffer[self.start..];
+            let (first, second) = (frame[0], frame[1]);
             if second & 0x80 == 0 {
                 return Err(io::Error::other("client frame is not masked"));
             }
             let (length, offset) = match second & 0x7f {
                 126 => {
-                    if self.buffer.len() < 4 {
+                    if self.buffer.len() - self.start < 4 {
                         return Ok(None);
                     }
-                    (
-                        usize::from(u16::from_be_bytes([self.buffer[2], self.buffer[3]])),
-                        4,
-                    )
+                    (usize::from(u16::from_be_bytes([frame[2], frame[3]])), 4)
                 }
                 127 => {
-                    if self.buffer.len() < 10 {
+                    if self.buffer.len() - self.start < 10 {
                         return Ok(None);
                     }
                     let mut wide = [0u8; 8];
-                    wide.copy_from_slice(&self.buffer[2..10]);
+                    wide.copy_from_slice(&frame[2..10]);
                     let length = usize::try_from(u64::from_be_bytes(wide))
                         .map_err(|_| io::Error::other("client frame is too large"))?;
                     (length, 10)
@@ -120,20 +121,20 @@ impl Reader {
                 ));
             }
             let total = offset + 4 + length;
-            if self.buffer.len() < total {
+            if self.buffer.len() - self.start < total {
                 return Ok(None);
             }
             let mask = [
-                self.buffer[offset],
-                self.buffer[offset + 1],
-                self.buffer[offset + 2],
-                self.buffer[offset + 3],
+                frame[offset],
+                frame[offset + 1],
+                frame[offset + 2],
+                frame[offset + 3],
             ];
-            let mut payload: Vec<u8> = self.buffer[offset + 4..total].to_vec();
+            let mut payload: Vec<u8> = frame[offset + 4..total].to_vec();
             for (index, byte) in payload.iter_mut().enumerate() {
                 *byte ^= mask[index & 3];
             }
-            self.buffer.drain(..total);
+            self.start += total;
             match first & 0x0f {
                 0x8 => return Ok(Some(Message::Close)),
                 0x9 => return Ok(Some(Message::Ping(payload))),
@@ -156,6 +157,7 @@ impl Reader {
 #[derive(Default)]
 pub struct Writer {
     queue: VecDeque<Vec<u8>>,
+    pong: Option<Vec<u8>>,
     offset: usize,
     queued: usize,
 }
@@ -170,7 +172,14 @@ impl Writer {
     }
 
     pub fn pong(&mut self, payload: &[u8]) {
-        self.frame(0xa, &payload[..payload.len().min(MAX_CONTROL)]);
+        let payload = &payload[..payload.len().min(MAX_CONTROL)];
+        let (header, used) = frame_header(0xa, payload.len());
+        let mut frame = header[..used].to_vec();
+        frame.extend_from_slice(payload);
+        self.queued += frame.len();
+        if let Some(waiting) = self.pong.replace(frame) {
+            self.queued -= waiting.len();
+        }
     }
 
     fn frame(&mut self, opcode: u8, payload: &[u8]) {
@@ -187,7 +196,15 @@ impl Writer {
     }
 
     pub fn flush(&mut self, stream: &mut impl Write) -> io::Result<()> {
-        while let Some(front) = self.queue.front() {
+        loop {
+            if self.offset == 0
+                && let Some(pong) = self.pong.take()
+            {
+                self.queue.push_front(pong);
+            }
+            let Some(front) = self.queue.front() else {
+                return Ok(());
+            };
             match stream.write(&front[self.offset..]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(count) => {
@@ -203,7 +220,6 @@ impl Writer {
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
     }
 }
 
@@ -326,6 +342,76 @@ mod tests {
         assert_eq!(received, bodies);
     }
 
+    #[test]
+    fn a_flood_of_pings_parses_in_linear_time_and_leaves_one_pong() {
+        let ping = [0x89u8, 0x80, 1, 2, 3, 4];
+        let count = MAX_BUFFERED / ping.len();
+        let mut stream = Trickle {
+            data: ping.repeat(count),
+            at: 0,
+        };
+        let mut reader = Reader::default();
+        let mut writer = Writer::default();
+        let started = std::time::Instant::now();
+        let mut pings = 0;
+        while pings < count {
+            assert!(reader.fill(&mut stream).unwrap());
+            while let Some(message) = reader.next().unwrap() {
+                match message {
+                    Message::Ping(payload) => writer.pong(&payload),
+                    _ => panic!("expected a ping"),
+                }
+                pings += 1;
+            }
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(writer.queued(), 2);
+        let mut sent = Vec::new();
+        writer.flush(&mut sent).unwrap();
+        assert_eq!(sent, [0x8a, 0]);
+    }
+
+    #[test]
+    fn a_pong_waits_for_the_frame_being_written() {
+        struct Limited {
+            sent: Vec<u8>,
+            room: usize,
+        }
+        impl Write for Limited {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.room == 0 {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let count = data.len().min(self.room);
+                self.room -= count;
+                self.sent.extend_from_slice(&data[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Writer::default();
+        writer.push(b"abcdef");
+        let mut stream = Limited {
+            sent: Vec::new(),
+            room: 3,
+        };
+        writer.flush(&mut stream).unwrap();
+        writer.pong(b"p");
+        stream.room = usize::MAX;
+        writer.flush(&mut stream).unwrap();
+        assert_eq!(
+            stream.sent,
+            [0x82, 6, b'a', b'b', b'c', b'd', b'e', b'f', 0x8a, 1, b'p']
+        );
+        assert_eq!(writer.queued(), 0);
+    }
+
     fn control(first: u8, body: &[u8]) -> Reader {
         let mask = [5u8, 6, 7, 8];
         let mut buffer = vec![first, 0x80 | 126];
@@ -372,15 +458,17 @@ mod tests {
     }
 
     #[test]
-    fn writes_pings_and_pongs_as_short_control_frames() {
+    fn writes_pings_and_only_the_latest_pong_as_short_control_frames() {
         let mut writer = Writer::default();
         writer.ping();
         writer.pong(b"abc");
         writer.pong(&[7u8; 300]);
         let mut sent = Vec::new();
         writer.flush(&mut sent).unwrap();
-        let mut expected = vec![0x89, 0x00, 0x8a, 0x03, b'a', b'b', b'c', 0x8a, 125];
+        let mut expected = vec![0x8a, 125];
         expected.extend_from_slice(&[7u8; 125]);
+        expected.extend_from_slice(&[0x89, 0x00]);
         assert_eq!(sent, expected);
+        assert_eq!(writer.queued(), 0);
     }
 }
