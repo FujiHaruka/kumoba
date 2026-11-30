@@ -131,6 +131,34 @@ impl Meta {
     }
 }
 
+pub const MAX_IMAGE_NAME: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Archived {
+    pub image: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub auto_stop_minutes: u32,
+    #[serde(default)]
+    pub auto_delete_minutes: Option<u32>,
+    #[serde(default)]
+    pub network: NetworkSpec,
+}
+
+impl Archived {
+    pub fn of(meta: &Meta) -> Self {
+        Self {
+            image: meta.image.clone(),
+            labels: meta.labels.clone(),
+            auto_stop_minutes: meta.auto_stop_minutes,
+            auto_delete_minutes: meta.auto_delete_minutes,
+            network: meta.network.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {

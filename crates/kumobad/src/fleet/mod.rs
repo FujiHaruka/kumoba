@@ -117,8 +117,13 @@ kumobad fleet: one kumobad API in front of many kumobad hosts
   kumobad fleet list     every host with its state, version, capacity and last error (JSON)
   kumobad fleet check    one line per host: state, transport, version, guest protocol,
                          hypervisor, images and running slots; exits 1 when one is not usable
-  kumobad fleet drain HOST [--strict] | undrain HOST
-                         drain or undrain one host for every client
+  kumobad fleet drain HOST [--strict] [--move-stopped] | undrain HOST
+                         drain or undrain one host for every client; --move-stopped
+                         then moves each of its stopped sandboxes to another host
+  kumobad fleet move SANDBOX [HOST]
+                         move a stopped sandbox to HOST, or to the active host with the
+                         most free slots: export it, import it there, then delete the
+                         original. It gets a new id, which the command prints
   kumobad fleet remove HOST
 
 Environment, all optional:
@@ -157,6 +162,7 @@ pub async fn main(args: &[String]) -> i32 {
             Ok(0)
         }),
         Some("drain") => drain(&lookup, &args[1..], true).await,
+        Some("move") => move_command(&lookup, &args[1..]).await,
         Some("undrain") => drain(&lookup, &args[1..], false).await,
         Some(other) => Err(format!(
             "unknown fleet command {other}; see kumobad fleet --help"
@@ -271,7 +277,11 @@ async fn drain(
 ) -> Result<i32, String> {
     let host_id = with_host(args)?;
     let strict = args[1..].iter().any(|arg| arg == "--strict");
-    if let Some(unknown) = args[1..].iter().find(|arg| *arg != "--strict" || !on) {
+    let move_stopped = args[1..].iter().any(|arg| arg == "--move-stopped");
+    if let Some(unknown) = args[1..]
+        .iter()
+        .find(|arg| !on || !matches!(arg.as_str(), "--strict" | "--move-stopped"))
+    {
         return Err(format!("unknown option {unknown}"));
     }
     let registry = Registry::open(open_store(lookup)?)?;
@@ -302,8 +312,141 @@ async fn drain(
         ));
     }
     println!("{}", json!({"hostId": host_id, "drain": reply}));
+    if !move_stopped {
+        return Ok(0);
+    }
+    registry.poll_all().await;
+    let (status, listed) = upstream
+        .json(
+            hyper::Method::GET,
+            "/v1/sandboxes?limit=100000",
+            None,
+            upstream::READ_TIMEOUT,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if status != 200 {
+        return Err(format!(
+            "host {host_id} did not list its sandboxes ({status})"
+        ));
+    }
+    let mut failed = false;
+    for sandbox in listed["sandboxes"].as_array().into_iter().flatten() {
+        let (Some(id), Some("stopped")) = (sandbox["id"].as_str(), sandbox["state"].as_str())
+        else {
+            continue;
+        };
+        let line = match relocate(&registry, host_id, id, None).await {
+            Ok(moved) => moved,
+            Err(error) => {
+                failed = true;
+                json!({"from": route::join(host_id, id), "error": error})
+            }
+        };
+        println!("{line}");
+    }
+    Ok(i32::from(failed))
+}
+
+async fn move_command(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    args: &[String],
+) -> Result<i32, String> {
+    let (sandbox, target) = match args {
+        [sandbox] => (sandbox, None),
+        [sandbox, host] => (sandbox, Some(host.as_str())),
+        _ => return Err("usage: kumobad fleet move SANDBOX [HOST]".into()),
+    };
+    let (host_id, sandbox_id) = route::split(sandbox)
+        .ok_or_else(|| format!("{sandbox} is not a fleet sandbox id (HOST.SANDBOX)"))?;
+    let registry = Registry::open(open_store(lookup)?)?;
+    registry.poll_all().await;
+    let moved = relocate(&registry, host_id, sandbox_id, target).await?;
+    println!("{moved}");
     Ok(0)
 }
+
+async fn relocate(
+    registry: &Registry,
+    host_id: &str,
+    sandbox_id: &str,
+    target: Option<&str>,
+) -> Result<Value, String> {
+    let from = route::join(host_id, sandbox_id);
+    let source = registry
+        .host(host_id)
+        .ok_or_else(|| format!("no host {host_id} in this fleet"))?;
+    let destination = match target {
+        Some(target) if target == host_id => {
+            return Err(format!("{from} is already on {target}"));
+        }
+        Some(target) => registry
+            .host(target)
+            .ok_or_else(|| format!("no host {target} in this fleet"))?,
+        None => place::import_target(&registry.hosts(), MOVE_UNHEALTHY_AFTER, Some(host_id))
+            .map_err(|error| error.to_string())?,
+    };
+    let upstream = source.upstream.as_ref().map_err(Clone::clone)?;
+    let request = hyper::Request::get(format!("/v1/sandboxes/{sandbox_id}/export"))
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .map_err(|error| error.to_string())?;
+    let export = upstream
+        .send(request)
+        .await
+        .map_err(|error| error.to_string())?;
+    if !export.status().is_success() {
+        let status = export.status().as_u16();
+        let reply = source
+            .collect(MOVE_UNHEALTHY_AFTER, export.into_body())
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or(Value::Null);
+        return Err(format!(
+            "host {host_id} would not export {sandbox_id} ({status}): {}",
+            reply["message"].as_str().unwrap_or("")
+        ));
+    }
+    let imported = place::send_import(&destination, MOVE_UNHEALTHY_AFTER, export.into_body())
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = imported.status().as_u16();
+    let reply: Value = http_body_util::BodyExt::collect(imported.into_body())
+        .await
+        .ok()
+        .and_then(|collected| serde_json::from_slice(&collected.to_bytes()).ok())
+        .unwrap_or(Value::Null);
+    let to_host = &destination.record.host_id;
+    let Some(to) = reply["id"]
+        .as_str()
+        .filter(|_| (200..300).contains(&status))
+    else {
+        return Err(format!(
+            "host {to_host} did not import {from} ({status}): {}",
+            reply["message"].as_str().unwrap_or("")
+        ));
+    };
+    let (status, deleted) = upstream
+        .json(
+            hyper::Method::DELETE,
+            &format!("/v1/sandboxes/{sandbox_id}"),
+            None,
+            upstream::READ_TIMEOUT,
+        )
+        .await
+        .map_err(|error| {
+            format!("{from} is now {to}, but deleting the original failed: {error}")
+        })?;
+    if status != 200 {
+        return Err(format!(
+            "{from} is now {to}, but deleting the original failed ({status}): {}",
+            deleted["message"].as_str().unwrap_or("")
+        ));
+    }
+    Ok(json!({"from": from, "to": to}))
+}
+
+const MOVE_UNHEALTHY_AFTER: u32 = 1;
 
 #[derive(Default)]
 struct AddOptions {

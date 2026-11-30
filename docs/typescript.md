@@ -78,6 +78,19 @@ await sandbox.delete();
 
 `create()` creates and boots the sandbox in one request. When every running slot is in use (`KUMOBAD_MAX_RUNNING`) it throws a `KumobaError` with code `capacity` and `retryable: true` at once, before kumobad copies any disk, and nothing is left to delete. `waitMs` makes kumobad wait up to that many milliseconds (at most 600000) for a free slot first, and `kumoba.run()` takes it too; keep `timeoutMs`, if you set one, above it. `kumoba.capacity()` returns `{ running, maxRunning, maxRunningSource, memoryMibInUse }`, plus `macosRunning` and `macosMaxRunning` on a Mac and `memoryMibBudget` when kumobad admits by memory (`KUMOBAD_ADMIT_BY_MEMORY=1`), to wait or queue instead of trying blindly. A sandbox larger than that whole budget throws code `exceeds_host_memory` (status 422), which is not retryable. Its `disk` (also on `info()`) has `freeBytes`, `totalBytes`, `stoppedSandboxBytes` and `minFreeBytes`; through a fleet it is `undefined`, since each host reports its own under `hosts`. When the host is short of disk, `create()` and `run()` throw code `disk_full` (status 507) with `retryable: false`, since waiting does not free space. `kumoba.pruneStopped({ olderThanMs, dryRun })` deletes stopped sandboxes that stopped at least `olderThanMs` ago, oldest first, and returns `{ dryRun, sandboxes: [{ id, createdAt, stoppedAt, bytes }], freedBytes }`; with `dryRun: true` it only lists them. On a filesystem with clones, `bytes` and `freedBytes` are an upper bound. Against kumobad 0.8 or earlier `create()` creates and then starts in two requests as before, deleting the sandbox when the start fails. The client remembers that for ten minutes, or until `capacity()` answers, which shows the daemon was upgraded; `waitMs` is refused there with `invalid_request`, and `capacity()` throws `not_found`.
 
+A stopped sandbox moves to another host with `export()` and `import()`. The archive holds its disk, labels and settings, and the new sandbox arrives stopped with a new id:
+
+```ts
+import { createReadStream, createWriteStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
+
+await sandbox.stop();
+await pipeline(await sandbox.export(), createWriteStream("sandbox.kumoba"));
+const moved = await other.import(createReadStream("sandbox.kumoba"));
+```
+
+`import()` takes bytes or any stream of them, and `host` names the host under a fleet. `export()` of a running sandbox throws status 409.
+
 `await using sandbox = await kumoba.create()` deletes the sandbox when the scope ends. It needs TypeScript 5.2 or later, or Node 24 for plain JavaScript.
 
 ## Ports, secrets and the desktop

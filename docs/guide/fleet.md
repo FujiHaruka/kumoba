@@ -102,6 +102,17 @@ d371e8385e751d26 https://host-a.example.com:7788: active tls version=0.10.0 gues
 345f7ed97ec0b278 https://host-b.example.com:7788: FAIL unhealthy (host 345f7ed97ec0b278 is unavailable: connecting timed out)
 ```
 
+## Move sandboxes between hosts
+
+A stopped sandbox lives on the host that created it. To move one, or to empty a host you drain:
+
+```sh
+kumobad fleet move HOST_A.SANDBOX_ID HOST_B   # or leave HOST_B out for the active host with the most free slots
+kumobad fleet drain HOST_A --move-stopped     # drain, then move every stopped sandbox off it
+```
+
+Both export the sandbox from its host, import it on the other and only then delete the original, printing a line `{"from": "...", "to": "..."}` per sandbox with its new id. A sandbox that fails stays where it was, with an `error` in its line, and `drain --move-stopped` exits 1. Running sandboxes are not moved: stop them, or let them stop, and run the command again. Through the fleet API, `GET /v1/sandboxes/{id}/export` reaches the sandbox's host and `POST /v1/sandboxes/import?host=HOST_ID` sends an archive to that host, or to the active host with the most free slots without `host`.
+
 A host whose `/v1/info` reports a different `hostId` than the one it was added with is `refused`, and calls on its ids answer `host_unavailable`, because the machine at that address is no longer the one the fleet knew. Remove and add it again.
 
 ## What differs from one kumobad

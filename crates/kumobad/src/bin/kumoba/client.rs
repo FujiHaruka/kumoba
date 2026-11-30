@@ -40,7 +40,38 @@ enum Endpoint {
     },
 }
 
-type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+pub type RequestBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+type Sender = hyper::client::conn::http1::SendRequest<RequestBody>;
+
+fn full(bytes: Bytes) -> RequestBody {
+    Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+fn streamed(reader: impl tokio::io::AsyncRead + Send + 'static) -> RequestBody {
+    use tokio_stream::StreamExt;
+    let stream = tokio_util::io::ReaderStream::with_capacity(reader, 1 << 20)
+        .map(|chunk| chunk.map(hyper::body::Frame::data));
+    http_body_util::StreamBody::new(stream).boxed_unsync()
+}
+
+fn request_body(payload: crate::args::Payload) -> Result<(RequestBody, Option<u64>), Failure> {
+    Ok(match payload {
+        crate::args::Payload::Bytes(bytes) => {
+            let length = bytes.len() as u64;
+            (full(Bytes::from(bytes)), Some(length))
+        }
+        crate::args::Payload::File(path) => {
+            let file = std::fs::File::open(&path).map_err(|error| {
+                Failure::Usage(format!("cannot read {}: {error}", path.display()))
+            })?;
+            let length = file.metadata().ok().map(|metadata| metadata.len());
+            (streamed(tokio::fs::File::from_std(file)), length)
+        }
+        crate::args::Payload::Stdin => (streamed(tokio::io::stdin()), None),
+    })
+}
 
 pub struct Connection {
     endpoint: Endpoint,
@@ -148,7 +179,7 @@ impl Connection {
         &self,
         method: &str,
         path: &str,
-        body: Option<(&'static str, Vec<u8>)>,
+        body: Option<(&'static str, crate::args::Payload)>,
     ) -> Result<Response<Incoming>, Failure> {
         let (host, mut sender) = self.connect().await?;
         let mut request = Request::builder()
@@ -157,14 +188,18 @@ impl Connection {
             .header("host", host)
             .header("authorization", format!("Bearer {}", self.token));
         let payload = match body {
-            Some((content_type, bytes)) => {
+            Some((content_type, payload)) => {
                 request = request.header("content-type", content_type);
-                Bytes::from(bytes)
+                let (payload, length) = request_body(payload)?;
+                if let Some(length) = length {
+                    request = request.header("content-length", length);
+                }
+                payload
             }
-            None => Bytes::new(),
+            None => full(Bytes::new()),
         };
         let request = request
-            .body(Full::new(payload))
+            .body(payload)
             .map_err(|error| Failure::Usage(error.to_string()))?;
         let response = sender
             .send_request(request)
@@ -379,7 +414,7 @@ impl Connection {
             .header("content-type", "application/json")
             .header("connection", "upgrade")
             .header("upgrade", protocol)
-            .body(Full::new(Bytes::from(body)))
+            .body(full(Bytes::from(body)))
             .map_err(|error| Failure::Usage(error.to_string()))?;
         let response = sender
             .send_request(request)

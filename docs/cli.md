@@ -130,5 +130,7 @@ kumoba read-file "$id" --path /workspace/out.png -o out.png
 kumoba set-secrets "$id" secrets=@./secrets.json
 kumoba access-log --json | jq '.entries[] | select(.decision == "denied")'
 kumoba events --json | jq '.events[] | select(.type == "stopped") | [.sandboxId, .reason, .atMs]'
-kumoba stop "$id" && kumoba delete "$id"
+kumoba stop "$id"
+kumoba export "$id" -o sandbox.kumoba && kumoba delete "$id"
+kumoba import content=@sandbox.kumoba             # back as a new stopped sandbox
 ```

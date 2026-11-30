@@ -2647,3 +2647,81 @@ fn a_host_change_is_routine_while_it_serves_and_a_warning_when_it_does_not() {
         assert_eq!(host_level(state), level, "{state:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_sandboxes_move_between_hosts_with_their_labels() {
+    let first = TestHost::new(4, &[]).await;
+    let second = TestHost::new(4, &[]).await;
+    let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let mut ids = Vec::new();
+    for team in ["a", "b"] {
+        let created = first
+            .service
+            .create(
+                serde_json::from_value(json!({"image": "default", "labels": {"team": team}}))
+                    .unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        ids.push(created.meta.id);
+    }
+    assert_eq!(first.sandboxes(), 2);
+
+    let request = Request::get(format!("/v1/sandboxes/{}.{}/export", first.id, ids[0]))
+        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = fleet.sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let archive = response.into_body().collect().await.unwrap().to_bytes();
+    let request = Request::post(format!("/v1/sandboxes/import?host={}", second.id))
+        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+        .body(Full::new(archive))
+        .unwrap();
+    let (status, _, copied) = reply(&mut fleet.sender, request).await;
+    assert_eq!(status, 200, "{copied}");
+    assert!(
+        copied["id"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{}.", second.id))
+    );
+    assert_eq!(copied["labels"], json!({"team": "a"}));
+    assert_eq!((first.sandboxes(), second.sandboxes()), (2, 1));
+
+    for id in &ids {
+        let moved = super::relocate(&fleet.fleet.registry, &first.id, id, None)
+            .await
+            .unwrap();
+        assert_eq!(moved["from"], format!("{}.{id}", first.id));
+        assert!(
+            moved["to"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{}.", second.id))
+        );
+    }
+    assert_eq!((first.sandboxes(), second.sandboxes()), (0, 3));
+    let (status, _, listed) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
+    assert_eq!(status, 200);
+    let mut teams: Vec<&str> = listed["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|sandbox| sandbox["labels"]["team"].as_str().unwrap())
+        .collect();
+    teams.sort_unstable();
+    assert_eq!(teams, ["a", "a", "b"]);
+
+    let missing = super::relocate(&fleet.fleet.registry, &first.id, &ids[0], None).await;
+    assert!(missing.unwrap_err().contains("would not export"));
+    let onto_itself = super::relocate(
+        &fleet.fleet.registry,
+        &second.id,
+        "anything",
+        Some(&second.id),
+    )
+    .await;
+    assert!(onto_itself.unwrap_err().contains("already on"));
+}

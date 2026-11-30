@@ -1,10 +1,31 @@
 use serde_json::{Map, Value};
 use std::io::Read;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Payload {
+    Bytes(Vec<u8>),
+    File(std::path::PathBuf),
+    Stdin,
+}
+
+fn payload(value: &str) -> Result<Payload, String> {
+    if value == "@-" {
+        return Ok(Payload::Stdin);
+    }
+    if let Some(literal) = value.strip_prefix("@@") {
+        return Ok(Payload::Bytes(format!("@{literal}").into_bytes()));
+    }
+    if let Some(path) = value.strip_prefix('@') {
+        std::fs::File::open(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+        return Ok(Payload::File(path.into()));
+    }
+    Ok(Payload::Bytes(value.as_bytes().to_vec()))
+}
+
 #[derive(Default)]
 pub struct Parsed {
     pub values: Map<String, Value>,
-    pub bytes: Option<Vec<u8>>,
+    pub bytes: Option<Payload>,
     pub help: bool,
     pub quiet: bool,
     pub json: bool,
@@ -246,7 +267,7 @@ impl<'a> Command<'a> {
     fn set(&self, parsed: &mut Parsed, path: &[String], raw: &str) -> Result<(), String> {
         let name = path.join(".");
         if self.bytes_field == Some(name.as_str()) {
-            parsed.bytes = Some(read_source(raw)?);
+            parsed.bytes = Some(payload(raw)?);
             return Ok(());
         }
         let schema = property(self.schema, path).expect("known property");
@@ -501,7 +522,7 @@ mod tests {
             "env=K=@@literal",
         ])
         .unwrap();
-        assert_eq!(parsed.bytes.as_deref(), Some(&b"from a file"[..]));
+        assert_eq!(parsed.bytes, Some(Payload::File(file.clone())));
         assert_eq!(parsed.values["id"], "sbx-2");
         assert_eq!(parsed.values["env"], json!({"K": "@literal"}));
         let spec = spec();

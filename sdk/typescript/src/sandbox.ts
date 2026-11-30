@@ -1,3 +1,4 @@
+import type { Readable } from "node:stream";
 import { type Api, type ExecEvent, type ExecRequest, toInfo } from "./api.js";
 import { Desktop } from "./desktop.js";
 import { KumobaError } from "./errors.js";
@@ -108,6 +109,10 @@ export class Sandbox implements AsyncDisposable {
   async delete(options: CallOptions = {}): Promise<void> {
     await withDeadline(options, (signal) => this.context.api.delete(this.id, signal));
     this.current = { ...this.current, state: "destroyed" };
+  }
+
+  async export(options: CallOptions = {}): Promise<Readable> {
+    return withDeadline(options, (signal) => this.context.api.exportSandbox(this.id, signal));
   }
 
   async update(options: UpdateOptions): Promise<SandboxInfo> {

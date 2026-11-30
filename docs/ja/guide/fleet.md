@@ -102,6 +102,17 @@ d371e8385e751d26 https://host-a.example.com:7788: active tls version=0.10.0 gues
 345f7ed97ec0b278 https://host-b.example.com:7788: FAIL unhealthy (host 345f7ed97ec0b278 is unavailable: connecting timed out)
 ```
 
+## サンドボックスを別のホストへ移す
+
+停止中のサンドボックスは、それを作ったホストにあります。1つを移すときや、ドレインしたホストを空にするときは:
+
+```sh
+kumobad fleet move HOST_A.SANDBOX_ID HOST_B   # HOST_Bを省くと、空き枠が最も多いactiveなホストへ
+kumobad fleet drain HOST_A --move-stopped     # ドレインしてから、停止中のサンドボックスをすべて移す
+```
+
+どちらも、サンドボックスを元のホストからエクスポートし、別のホストにインポートしてから、元を削除します。サンドボックスごとに新しいIDを含む`{"from": "...", "to": "..."}`の行を出します。失敗したサンドボックスは元の場所に残り、その行に`error`が入ります。そのとき`drain --move-stopped`は終了コード1で終わります。動いているサンドボックスは移しません。止めるか止まるのを待ってから、もう一度実行してください。フリートのAPIでは、`GET /v1/sandboxes/{id}/export`はサンドボックスのホストに届き、`POST /v1/sandboxes/import?host=HOST_ID`はアーカイブをそのホストへ送ります。`host`を省くと、空き枠が最も多いactiveなホストへ送ります。
+
 `/v1/info`が追加時と違う`hostId`を返すホストは`refused`になり、そのIDへの呼び出しは`host_unavailable`を返します。そのアドレスのマシンが、フリートの知っているマシンではなくなったためです。削除して追加し直してください。
 
 ## 1つのkumobadとの違い

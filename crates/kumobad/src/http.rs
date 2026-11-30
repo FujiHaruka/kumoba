@@ -641,6 +641,11 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             let user = optional_param(&params, "user");
             upload(service, &id, &path, user.as_deref(), request.into_body()).await
         }
+        Operation::Export => export(service, &id).await,
+        Operation::Import => {
+            let summary = service.import(body_reader(request.into_body())).await?;
+            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+        }
         Operation::ListFiles => {
             let params = query(&request);
             let (_entry, agent, _) = service.running_agent(&id, None).await?;
@@ -1287,6 +1292,60 @@ async fn download(
         }
     });
     Ok(sized_stream_response(size, receiver))
+}
+
+pub const ARCHIVE_TYPE: &str = "application/vnd.kumoba.sandbox";
+
+async fn export(service: Arc<Service>, id: &str) -> ApiResult<Response<Body>> {
+    let (mut export, operation) = service.export(id).await?;
+    let length = export.len();
+    let (sender, receiver) = mpsc::channel::<std::io::Result<Bytes>>(4);
+    tokio::spawn(async move {
+        let _operation = operation;
+        while let Some(chunk) = export.next().await {
+            if sender.send(chunk).await.is_err() {
+                return;
+            }
+        }
+    });
+    let stream = ReceiverStream::new(receiver).map(|item| item.map(Frame::data));
+    Ok(Response::builder()
+        .status(200)
+        .header("content-type", ARCHIVE_TYPE)
+        .header("content-length", length)
+        .header("x-file-size", length)
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"{id}.kumoba\""),
+        )
+        .header("cache-control", "no-store")
+        .body(BodyExt::boxed(StreamBody::new(stream)))
+        .expect("static response headers"))
+}
+
+fn body_reader(mut body: Incoming) -> impl tokio::io::AsyncRead + Unpin {
+    let (sender, receiver) = mpsc::channel::<std::io::Result<Bytes>>(4);
+    tokio::spawn(async move {
+        loop {
+            let item = match tokio::time::timeout(UPLOAD_IDLE, body.frame()).await {
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "request body timed out",
+                )),
+                Ok(None) => return,
+                Ok(Some(Err(error))) => Err(std::io::Error::other(error)),
+                Ok(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => Ok(data),
+                    Err(_) => continue,
+                },
+            };
+            let failed = item.is_err();
+            if sender.send(item).await.is_err() || failed {
+                return;
+            }
+        }
+    });
+    tokio_util::io::StreamReader::new(ReceiverStream::new(receiver))
 }
 
 fn remaining(size: u64, offset: u64) -> usize {
@@ -2444,6 +2503,98 @@ mod tests {
             r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
         )
         .await;
+    }
+
+    fn bytes_request(method: &str, path: &str, body: Vec<u8>) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", "Bearer token")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stopped_sandbox_moves_through_export_and_import_with_its_settings() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let created = service
+            .create(
+                serde_json::from_str(
+                    r#"{"image":"default","labels":{"team":"a"},"autoStopMinutes":5,"autoDeleteMinutes":60,"network":{"mode":"allowlist","hosts":["pypi.org"]}}"#,
+                )
+                .unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let response = sender
+            .send_request(bytes_request(
+                "GET",
+                &format!("/v1/sandboxes/{}/export", created.meta.id),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], super::ARCHIVE_TYPE);
+        let declared: u64 = response.headers()["content-length"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let archive = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(archive.len() as u64, declared);
+
+        let mut damaged = archive.to_vec();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        let before = sandbox_dirs(&daemon);
+        let (status, _, body) = reply(
+            &mut sender,
+            bytes_request("POST", "/v1/sandboxes/import", damaged),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (400, Some("invalid_request"))
+        );
+        assert_eq!(sandbox_dirs(&daemon), before);
+
+        let (status, _, imported) = reply(
+            &mut sender,
+            bytes_request(
+                "POST",
+                "/v1/sandboxes/import?host=ignored",
+                archive.to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{imported}");
+        assert_ne!(imported["id"], created.meta.id.as_str());
+        assert_eq!(imported["state"], "stopped");
+        assert_eq!(imported["labels"], serde_json::json!({"team": "a"}));
+        assert_eq!(imported["autoStopMinutes"], 5);
+        assert_eq!(imported["autoDeleteMinutes"], 60);
+        assert_eq!(
+            imported["network"],
+            serde_json::json!({"mode": "allowlist", "hosts": ["pypi.org"]})
+        );
+        assert_eq!(imported["image"], "default");
+        let page = service.events_page(None, 100).await.unwrap();
+        assert!(page.events.iter().any(|event| {
+            let event = serde_json::to_value(event).unwrap();
+            event["sandboxId"] == imported["id"] && event["type"] == "created"
+        }));
+
+        service.set_drain(crate::service::Drain::On { strict: false });
+        let (status, _, body) = reply(
+            &mut sender,
+            bytes_request("POST", "/v1/sandboxes/import", archive.to_vec()),
+        )
+        .await;
+        assert_eq!((status, body["error"].as_str()), (409, Some("draining")));
     }
 
     #[tokio::test]
