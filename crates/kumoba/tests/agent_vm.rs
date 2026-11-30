@@ -165,3 +165,51 @@ async fn agent_operations_survive_timeouts_aborts_and_run_concurrently()
     sandbox.delete().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a host worker, libkrun and a test image; run scripts/test-vm.sh"]
+async fn a_killed_sandbox_boots_again_with_its_synced_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let state = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let runtime = Runtime::open(RuntimeConfig::for_host(
+        required("KUMOBA_TEST_WORKER"),
+        state.path(),
+    )?)
+    .await?;
+    eprintln!("disk mode: {:?}", runtime.disk_mode());
+    let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
+    config.memory_mib = 512;
+    let mut sandbox = runtime.create(config).await?;
+    for round in 0..3 {
+        sandbox.start().await?;
+        let written = sandbox
+            .exec(shell(&format!(
+                "mkdir -p /workspace && echo kept-{round} > /workspace/kept-{round} && dd if=/dev/urandom of=/workspace/bulk-{round} bs=1M count=16 2>/dev/null && sync && sha256sum /workspace/bulk-{round} > /workspace/bulk-{round}.sum && sync && dd if=/dev/zero of=/workspace/unsynced bs=1M count=8 2>/dev/null"
+            )))
+            .await?;
+        assert!(written.success(), "{written:?}");
+        sandbox.force_stop().await?;
+    }
+    sandbox.start().await?;
+    let check = sandbox
+        .exec(shell(
+            "cat /workspace/kept-0 /workspace/kept-1 /workspace/kept-2 && cd /workspace && sha256sum -c bulk-0.sum bulk-1.sum bulk-2.sum >/dev/null && echo sums-ok",
+        ))
+        .await?;
+    assert!(check.success(), "{check:?}");
+    assert_eq!(check.stdout, b"kept-0\nkept-1\nkept-2\nsums-ok\n");
+    sandbox.stop().await?;
+    let snapshot = sandbox.snapshot().await?;
+    let mut restored = runtime.restore(&snapshot).await?;
+    restored.start().await?;
+    let copied = restored
+        .exec(shell("cat /workspace/kept-2 && cd /workspace && sha256sum -c bulk-2.sum >/dev/null && echo sums-ok"))
+        .await?;
+    assert_eq!(copied.stdout, b"kept-2\nsums-ok\n");
+    restored.delete().await?;
+    sandbox.delete().await?;
+    runtime.delete_snapshot(&snapshot).await?;
+    Ok(())
+}

@@ -18,6 +18,16 @@ pub struct RuntimeConfig {
     pub access_sink: Option<AccessSink>,
     pub exit_sink: Option<ExitSink>,
     pub egress: Arc<crate::EgressConfig>,
+    pub disk_mode: Option<DiskMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum DiskMode {
+    Reflink,
+    Layer,
+    Copy,
 }
 
 #[derive(Clone)]
@@ -89,6 +99,7 @@ impl RuntimeConfig {
             access_sink: None,
             exit_sink: None,
             egress: Arc::default(),
+            disk_mode: None,
         }
     }
 }

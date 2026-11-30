@@ -86,6 +86,10 @@ macOS サンドボックスで `kumoba desktop` を実行すると、`the live v
 
 ページが開いて macOS のログイン画面が表示される場合、それがサンドボックスの画面です。まだ誰もログインしていません。`~/.kumoba/images/macos/password` のパスワードで `kumoba` としてログインしてください。
 
+## サンドボックスの作成に数分かかる
+
+kumobad がイメージをコピーしています。`kumoba info` で `diskMode` と、イメージごとの `baseReady` を確認してください。`diskMode` が `layer` か `reflink` で `baseReady` が `false` のときは、イメージの現在の版の共有コピーがまだありません。kumobad は起動後とイメージが変わった後にバックグラウンドで作り、それより先に来た作成はその場で作ります。以降の作成はミリ秒で終わります。共有コピーがいつまでもできないときは、kumobad のログに理由が出ます（例: `not preparing the shared disk ... below the 2048 MiB kept spare`）。ディスクの空きを増やしてください。`diskMode` が `copy` のときは、作成のたびにイメージ全体をコピーします。レイヤーを使うには `KUMOBAD_DISK_MODE=copy` を外してください。
+
 ## `running sandbox capacity exhausted`（429 `capacity`）になる
 
 `KUMOBAD_MAX_RUNNING` 台のサンドボックスがすでに動いているか、起動中です。起動つきの作成、`kumoba run`、TypeScript SDK の `create()` は、ディスクをコピーする前にすぐ失敗するので、再試行のコストは小さくて済みます。応答には `Retry-After: 5` が付きます。サンドボックスを止めるか削除する、`KUMOBAD_MAX_RUNNING` を増やす（`auto` のときは `KUMOBAD_SANDBOX_MEMORY_MIB` か `KUMOBAD_RESERVED_MEMORY_MIB` を減らす）、または `waitMs`（CLI では `--wait-ms`）で空きを待ってください。使用中の枠の数は `kumoba capacity` で確認できます。

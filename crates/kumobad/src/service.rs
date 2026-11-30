@@ -382,6 +382,7 @@ pub struct Service {
     shutting_down: AtomicBool,
     host_id: String,
     digests: crate::host::ImageDigests,
+    warmer: Arc<crate::warm::Warmer>,
     drain: tokio::sync::watch::Sender<Drain>,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
@@ -437,8 +438,14 @@ impl Service {
         let host_id = crate::host::load_or_create_host_id(&config.state_dir)
             .map_err(|error| ApiError::Status(500, error))?;
         let digests = crate::host::ImageDigests::open(&config.state_dir);
+        let warmer = crate::warm::Warmer::start(
+            runtime.clone(),
+            config.state_dir.clone(),
+            crate::warm::RESERVE_BYTES,
+        );
         for path in config.images.values() {
             digests.digest(path);
+            warmer.request(path);
         }
         if config.drain.is_on() {
             config.drain.log("startup");
@@ -458,6 +465,7 @@ impl Service {
             shutting_down: AtomicBool::new(false),
             host_id,
             digests,
+            warmer,
             drain,
             #[cfg(test)]
             copy_gate: RwLock::new(()),
@@ -815,14 +823,22 @@ impl Service {
             hostname: crate::host::hostname(),
             version: env!("CARGO_PKG_VERSION"),
             guest_protocol_version: kumoba_protocol::VERSION,
+            disk_mode: self.runtime.disk_mode(),
             images: self
                 .config
                 .images
                 .iter()
-                .map(|(name, path)| ImageInfo {
-                    name: name.clone(),
-                    kind: crate::host::ImageKind::of(path),
-                    digest: self.digests.digest(path),
+                .map(|(name, path)| {
+                    let base_ready = self.runtime.base_ready(path);
+                    if base_ready == Some(false) {
+                        self.warmer.request(path);
+                    }
+                    ImageInfo {
+                        name: name.clone(),
+                        kind: crate::host::ImageKind::of(path),
+                        digest: self.digests.digest(path),
+                        base_ready,
+                    }
                 })
                 .collect(),
             platform: crate::host::platform(),

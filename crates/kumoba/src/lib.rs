@@ -7,9 +7,11 @@ pub use kumoba_protocol::HostMount;
 pub use mounts::validate_host_mounts;
 mod platform;
 pub use platform::HostPlatform;
+mod bases;
 mod desktop;
 mod disk_copy;
 mod egress;
+mod layer;
 pub use egress::{AccessDecision, AccessRecord, EgressConfig, PrivateAllow, UpstreamProxy};
 mod execution;
 mod public_http;
@@ -22,9 +24,9 @@ mod snapshot_image;
 pub use snapshot_image::{SnapshotImage, SnapshotImageInfo};
 
 pub use config::{
-    AccessSink, Command, ExecOutput, ExecSummary, ExitSink, GuestPath, Network, RuntimeConfig,
-    SANDBOX_MEMORY_MIB, SANDBOX_VCPUS, SandboxConfig, SandboxId, State, StopOutcome, Termination,
-    VmExit,
+    AccessSink, Command, DiskMode, ExecOutput, ExecSummary, ExitSink, GuestPath, Network,
+    RuntimeConfig, SANDBOX_MEMORY_MIB, SANDBOX_VCPUS, SandboxConfig, SandboxId, State, StopOutcome,
+    Termination, VmExit,
 };
 pub use runtime::{Capacity, MACHINE_FILES, MAX_RUNNING_LIMIT, Reservation, Runtime, Snapshot};
 pub use session::{Sandbox, Tunnel};

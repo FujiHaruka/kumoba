@@ -39,6 +39,18 @@ pub struct WorkerConfig {
     pub mounts: Vec<HostMount>,
     #[serde(default)]
     pub machine: Option<PathBuf>,
+    #[serde(default)]
+    pub disk_format: DiskFormat,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskFormat {
+    #[default]
+    Raw,
+    Qcow2 {
+        backing: PathBuf,
+    },
 }
 
 fn linux() -> String {

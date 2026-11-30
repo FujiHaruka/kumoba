@@ -21,7 +21,9 @@ Host and guest talk over vsock with length-prefixed JSON frames. Each operation 
 
 ## Disks
 
-An image is a raw ext4 filesystem. Creating a sandbox copies it. On APFS, XFS and Btrfs the copy is a reflink that costs nothing until the guest writes; elsewhere only the used blocks are copied. A stopped sandbox keeps its disk.
+An image is a raw ext4 filesystem. kumobad first keeps one private, read-only copy of each version of an image in `runtime/bases/`. Where the state directory's filesystem can clone files (APFS, XFS, Btrfs), that copy is a clone, and so is each sandbox's disk, which costs nothing until the guest writes. On a Linux filesystem that can't clone, such as ext4, the shared copy is a real copy of the used blocks, made once per image version, and each sandbox gets a qcow2 layer over it: the guest reads the shared copy until it writes, and its writes go only to the layer. A new sandbox then takes milliseconds and uses about the space it writes, and deleting it frees only its layer. `GET /v1/info` reports which of the two the host uses as `diskMode`, and kumobad makes the shared copy of every configured image in the background, unless it would leave less than 2 GiB free. `KUMOBAD_DISK_MODE=copy` goes back to a full copy for every sandbox.
+
+kumoba writes each layer itself with all of its tables in place, so the VMM only ever fills in entries and never moves metadata. If a sandbox's VM was killed instead of stopped, kumoba checks and rebuilds the layer's cluster counts before it boots again, and refuses to boot a layer whose tables are not the ones it wrote. Snapshots stay raw images: snapshotting a sandbox with a layer writes its layer over a copy of the shared disk, and restoring a snapshot links its disk as the shared copy, without copying it. Sandboxes created by an earlier kumobad keep their full copies. A stopped sandbox keeps its disk.
 
 ## Network
 
@@ -58,7 +60,8 @@ A macOS sandbox has nothing inside it that may read the screen, so its engine ru
   preview.key           key that signs preview links
   access/               access log, one file per hour
   runtime/
-    sandboxes/<id>/     disk, worker socket, console log
+    bases/              one shared copy of each image version
+    sandboxes/<id>/     disk or layer, worker socket, console log
     snapshots/<id>/     snapshot disks
 ```
 

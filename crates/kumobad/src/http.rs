@@ -2684,7 +2684,7 @@ mod tests {
             let (status, _, reply) = reply(&mut sender, json_request("GET", "/v1/info", "")).await;
             assert_eq!(status, 200, "{reply}");
             body = reply;
-            if !body["images"][0]["digest"].is_null() {
+            if !body["images"][0]["digest"].is_null() && body["images"][0]["baseReady"] == true {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2699,8 +2699,13 @@ mod tests {
             serde_json::json!([{
                 "name": "default",
                 "kind": "linux",
-                "digest": "sha256:1044dec7206e8d7c9fbb4ae8f766668406d2567fc7fc1a160a9d4700fcf8f8e9"
+                "digest": "sha256:1044dec7206e8d7c9fbb4ae8f766668406d2567fc7fc1a160a9d4700fcf8f8e9",
+                "baseReady": true
             }])
+        );
+        assert!(
+            matches!(body["diskMode"].as_str(), Some("reflink" | "layer")),
+            "{body}"
         );
         assert_eq!(body["platform"]["os"], std::env::consts::OS);
         assert_eq!(body["platform"]["arch"], std::env::consts::ARCH);

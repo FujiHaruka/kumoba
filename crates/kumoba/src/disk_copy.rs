@@ -12,12 +12,44 @@ pub fn copy_disk(source: &Path, target: &Path) -> io::Result<u64> {
     }
 }
 
+pub fn reflinks(directory: &Path) -> io::Result<bool> {
+    let probe = tempfile::Builder::new()
+        .prefix(".reflink-")
+        .tempdir_in(directory)?;
+    let source = probe.path().join("source");
+    let target = probe.path().join("target");
+    std::fs::write(&source, [0x6b; 4096])?;
+    let cloned = clone_file(&source, &target)?;
+    Ok(cloned && std::fs::read(&target)? == [0x6b; 4096])
+}
+
+#[cfg(target_os = "linux")]
+fn clone_file(source: &Path, target: &Path) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    let input = File::open(source)?;
+    let output = File::create(target)?;
+    Ok(unsafe { libc::ioctl(output.as_raw_fd(), linux::FICLONE as _, input.as_raw_fd()) } == 0)
+}
+
+#[cfg(target_os = "macos")]
+fn clone_file(source: &Path, target: &Path) -> io::Result<bool> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let target = CString::new(target.as_os_str().as_bytes())?;
+    Ok(unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), 0) } == 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn clone_file(_: &Path, _: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use std::os::unix::io::AsRawFd;
 
-    const FICLONE: libc::c_ulong = 0x4004_9409;
+    pub(super) const FICLONE: libc::c_ulong = 0x4004_9409;
 
     pub fn copy_disk(source: &Path, target: &Path) -> io::Result<u64> {
         let input = File::open(source)?;
@@ -92,6 +124,16 @@ mod linux {
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn the_reflink_probe_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let supported = reflinks(dir.path()).unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(supported, "APFS temporary directories clone files");
+        let _ = supported;
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn preserves_holes_and_data() {

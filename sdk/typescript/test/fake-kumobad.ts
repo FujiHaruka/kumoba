@@ -310,8 +310,9 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           hostname: "kumoba-1",
           version: "0.9.0",
           guestProtocolVersion: 3,
+          diskMode: "layer",
           images: [
-            { name: "default", digest: `sha256:${"a".repeat(64)}` },
+            { name: "default", digest: `sha256:${"a".repeat(64)}`, baseReady: true },
             { name: "test", digest: null },
           ],
           platform: {

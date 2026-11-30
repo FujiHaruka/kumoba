@@ -54,6 +54,9 @@ fn profile(config: &WorkerConfig) -> Result<String, Box<dyn std::error::Error>> 
         read.push(format!("(literal {})", quoted(path)?));
     }
     write.push(format!("(literal {})", quoted(&config.disk)?));
+    if let kumoba_protocol::DiskFormat::Qcow2 { backing } = &config.disk_format {
+        read.push(format!("(literal {})", quoted(backing)?));
+    }
     let sockets = std::fs::canonicalize(config.socket.parent().ok_or("socket directory missing")?)?;
     read.push(format!("(subpath {})", quoted(&sockets)?));
     write.push(format!("(subpath {})", quoted(&sockets)?));
@@ -96,6 +99,9 @@ mod tests {
                 read_only,
             }],
             machine: None,
+            disk_format: kumoba_protocol::DiskFormat::Qcow2 {
+                backing: root.join("base.raw"),
+            },
         }
     }
     #[test]
@@ -107,6 +113,13 @@ mod tests {
         let read_only = std::env::var_os("KUMOBA_CONFINEMENT_TEST_READ_ONLY").is_some();
         apply(&config(&root, read_only)).unwrap();
         assert_eq!(std::fs::read(root.join("share/input")).unwrap(), b"inside");
+        assert_eq!(std::fs::read(root.join("base.raw")).unwrap(), b"base");
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join("base.raw"))
+                .is_err()
+        );
         let write = std::fs::write(root.join("share/output"), b"inside write");
         if read_only {
             assert!(write.is_err());
@@ -126,6 +139,7 @@ mod tests {
             std::fs::create_dir(root.join(name)).unwrap();
         }
         std::fs::write(root.join("share/input"), b"inside").unwrap();
+        std::fs::write(root.join("base.raw"), b"base").unwrap();
         std::fs::write(root.join("outside/secret"), b"must not be readable").unwrap();
         std::os::unix::fs::symlink(root.join("outside"), root.join("share/escape")).unwrap();
         for read_only in [false, true] {

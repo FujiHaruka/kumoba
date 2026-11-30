@@ -174,6 +174,8 @@ describe("host info", () => {
       labels: { zone: "a" },
     });
     expect(info.images.find((image) => image.digest === null)?.name).toBe("test");
+    expect(info.diskMode).toBe("layer");
+    expect(info.images.map((image) => image.baseReady)).toEqual([true, undefined]);
     expect(info.limits.macosMaxRunning).toBeUndefined();
   });
 
