@@ -1027,15 +1027,17 @@ impl<G: Unpin> hyper::body::Body for GuestBody<G> {
     }
 }
 
-async fn forward_request<B>(
-    tunnel: &mut tokio::net::UnixStream,
+async fn forward_request<B, C, F>(
     request: &mut Request<B>,
+    connect: C,
     target: &str,
     port: u16,
-) -> ApiResult<()>
+) -> ApiResult<tokio::net::UnixStream>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    C: FnOnce() -> F,
+    F: Future<Output = ApiResult<tokio::net::UnixStream>>,
 {
     use tokio::io::AsyncWriteExt;
     let upgrading = request.headers().contains_key("upgrade");
@@ -1076,11 +1078,12 @@ where
         head.push_str(&format!("content-length: {}\r\n", body.len()));
     }
     head.push_str(&format!("host: 127.0.0.1:{port}\r\n\r\n"));
+    let mut tunnel = connect().await?;
     tunnel.write_all(head.as_bytes()).await?;
     if !body.is_empty() {
         let _ = tokio::time::timeout(Duration::from_secs(30), tunnel.write_all(&body)).await;
     }
-    Ok(())
+    Ok(tunnel)
 }
 
 async fn relay_response<B, G>(
@@ -1180,24 +1183,26 @@ async fn preview(
         .ok_or_else(|| ApiError::Status(403, "preview token is invalid or expired".into()))?;
     let (entry, agent, _) = service.running_agent(&claims.sandbox_id, None).await?;
     let operation = entry.begin();
-    let mut tunnel = if claims.host_view {
-        let Some((_, live)) = service.live_view(&claims.sandbox_id, false).await? else {
-            return Err(ApiError::Status(409, "sandbox is not started".into()));
-        };
-        tokio::net::UnixStream::connect(&live).await.map_err(|_| {
-            ApiError::Status(
-                502,
-                "the live view is not running; ask for the desktop link again".into(),
-            )
-        })?
-    } else {
-        agent.connect(claims.port).await?
+    let connect = || async {
+        if claims.host_view {
+            let Some((_, live)) = service.live_view(&claims.sandbox_id, false).await? else {
+                return Err(ApiError::Status(409, "sandbox is not started".into()));
+            };
+            tokio::net::UnixStream::connect(&live).await.map_err(|_| {
+                ApiError::Status(
+                    502,
+                    "the live view is not running; ask for the desktop link again".into(),
+                )
+            })
+        } else {
+            Ok(agent.connect(claims.port).await?)
+        }
     };
     let target = match request.uri().query() {
         Some(query) => format!("/{rest}?{query}"),
         None => format!("/{rest}"),
     };
-    forward_request(&mut tunnel, &mut request, &target, claims.port).await?;
+    let tunnel = forward_request(&mut request, connect, &target, claims.port).await?;
     relay_response(tunnel, &mut request, token, &target, browse, operation).await
 }
 
@@ -1500,19 +1505,84 @@ mod tests {
         B: hyper::body::Body<Data = Bytes> + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let (mut tunnel, mut guest) = UnixStream::pair().unwrap();
+        let (tunnel, mut guest) = UnixStream::pair().unwrap();
         let reader = tokio::spawn(async move {
             let mut received = Vec::new();
             guest.read_to_end(&mut received).await.map(|_| received)
         });
-        let status = match super::forward_request(&mut tunnel, &mut request, "/submit", 8080).await
-        {
-            Ok(()) => 200,
-            Err(error) => error.status(),
-        };
-        tunnel.shutdown().await.unwrap();
+        let status =
+            match super::forward_request(&mut request, || async { Ok(tunnel) }, "/submit", 8080)
+                .await
+            {
+                Ok(mut tunnel) => {
+                    tunnel.shutdown().await.unwrap();
+                    200
+                }
+                Err(error) => error.status(),
+            };
         let received = reader.await.unwrap().unwrap();
         (status, String::from_utf8(received).unwrap())
+    }
+
+    async fn connected_after<B>(mut request: Request<B>) -> (u16, Option<Duration>)
+    where
+        B: hyper::body::Body<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let started = tokio::time::Instant::now();
+        let connected = Arc::new(std::sync::Mutex::new(None));
+        let record = connected.clone();
+        let connect = || async move {
+            *record.lock().unwrap() = Some(started.elapsed());
+            let (tunnel, mut guest) = UnixStream::pair().unwrap();
+            tokio::spawn(async move {
+                let mut sink = Vec::new();
+                let _ = guest.read_to_end(&mut sink).await;
+            });
+            Ok(tunnel)
+        };
+        let status = match super::forward_request(&mut request, connect, "/submit", 8080).await {
+            Ok(_) => 200,
+            Err(error) => error.status(),
+        };
+        let at = *connected.lock().unwrap();
+        (status, at)
+    }
+
+    #[tokio::test]
+    async fn a_preview_connects_to_the_guest_only_once_the_body_has_arrived() {
+        let (sender, body) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(1);
+        tokio::spawn(async move {
+            sender
+                .send(Ok(Frame::data(Bytes::from_static(b"name="))))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            sender
+                .send(Ok(Frame::data(Bytes::from_static(b"a"))))
+                .await
+                .unwrap();
+        });
+        let request = Request::post("/v1/preview/tok/submit")
+            .body(StreamBody::new(
+                tokio_stream::wrappers::ReceiverStream::new(body),
+            ))
+            .unwrap();
+        let (status, at) = connected_after(request).await;
+        assert_eq!(status, 200);
+        assert!(
+            at.expect("connected") >= Duration::from_millis(300),
+            "{at:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_preview_body_over_the_cap_never_opens_a_guest_connection() {
+        let half: &'static [u8] = vec![b'x'; super::PREVIEW_REQUEST_LIMIT / 2 + 1].leak();
+        let request = Request::post("/v1/preview/tok/submit")
+            .body(chunks(vec![half, half]))
+            .unwrap();
+        assert_eq!(connected_after(request).await, (413, None));
     }
 
     fn chunks(
@@ -1628,7 +1698,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_guest_that_answers_before_reading_the_body_is_still_heard() {
-        let (mut tunnel, mut guest) = UnixStream::pair().unwrap();
+        let (tunnel, mut guest) = UnixStream::pair().unwrap();
         tokio::spawn(async move {
             let mut head = [0u8; 64];
             guest.read_exact(&mut head).await.unwrap();
@@ -1640,9 +1710,10 @@ mod tests {
         let mut request = Request::post("/v1/preview/tok/submit")
             .body(Full::new(Bytes::from(vec![b'x'; 1024 * 1024])))
             .unwrap();
-        super::forward_request(&mut tunnel, &mut request, "/submit", 8080)
-            .await
-            .unwrap();
+        let mut tunnel =
+            super::forward_request(&mut request, || async { Ok(tunnel) }, "/submit", 8080)
+                .await
+                .unwrap();
         let (head, _) = super::read_head(&mut tunnel).await.unwrap();
         assert!(head.starts_with(b"HTTP/1.0 401 "));
     }
@@ -1650,7 +1721,7 @@ mod tests {
     #[tokio::test]
     async fn a_web_server_in_the_guest_reads_the_relayed_body() {
         use hyper_util::rt::TokioIo;
-        let (mut tunnel, guest) = UnixStream::pair().unwrap();
+        let (tunnel, guest) = UnixStream::pair().unwrap();
         let server = tokio::spawn(async move {
             let echo = hyper::service::service_fn(|request: Request<Incoming>| async move {
                 let body = request.into_body().collect().await?.to_bytes();
@@ -1664,9 +1735,10 @@ mod tests {
             .header("content-type", "application/x-www-form-urlencoded")
             .body(chunks(vec![b"name=a", b"&note=b"]))
             .unwrap();
-        super::forward_request(&mut tunnel, &mut request, "/submit", 8080)
-            .await
-            .unwrap();
+        let mut tunnel =
+            super::forward_request(&mut request, || async { Ok(tunnel) }, "/submit", 8080)
+                .await
+                .unwrap();
         let mut response = Vec::new();
         tunnel.read_to_end(&mut response).await.unwrap();
         server.await.unwrap().unwrap();
