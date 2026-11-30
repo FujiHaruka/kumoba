@@ -2,6 +2,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
+    ops::ControlFlow,
     os::unix::fs::FileExt,
     path::PathBuf,
     sync::Mutex,
@@ -14,7 +15,11 @@ pub fn hour_of(ms: u64) -> u64 {
     ms / HOUR_MS * HOUR_MS
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub fn cutoff(now_ms: u64, retention: Duration) -> u64 {
+    now_ms.saturating_sub(u64::try_from(retention.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cursor {
     pub hour: u64,
     pub line: u64,
@@ -152,17 +157,13 @@ impl HourlyLog {
         Ok(hours)
     }
 
-    pub fn scan<T: DeserializeOwned>(
+    pub fn visit<T: DeserializeOwned>(
         &self,
         cursor: Option<Cursor>,
-        limit: usize,
         wanted_hour: impl Fn(u64) -> bool,
-        keep: impl Fn(&T) -> bool,
-    ) -> std::io::Result<Scan<T>> {
-        let mut items = Vec::new();
-        let mut last = cursor;
-        let mut truncated = false;
-        'hours: for hour in self.hours()? {
+        mut visit: impl FnMut(Cursor, Option<T>) -> ControlFlow<()>,
+    ) -> std::io::Result<()> {
+        for hour in self.hours()? {
             if !wanted_hour(hour) || cursor.is_some_and(|cursor| hour < cursor.hour) {
                 continue;
             }
@@ -178,26 +179,39 @@ impl HourlyLog {
                 if reader.read_until(b'\n', &mut line)? == 0 || line.last() != Some(&b'\n') {
                     break;
                 }
-                let position = Cursor { hour, line: index };
                 if cursor.is_some_and(|cursor| hour == cursor.hour && index <= cursor.line) {
                     continue;
                 }
-                let Ok(item) = serde_json::from_slice::<T>(&line) else {
-                    last = Some(position);
-                    continue;
-                };
-                if !keep(&item) {
-                    last = Some(position);
-                    continue;
+                let item = serde_json::from_slice::<T>(&line).ok();
+                if visit(Cursor { hour, line: index }, item).is_break() {
+                    return Ok(());
                 }
-                if items.len() >= limit {
-                    truncated = true;
-                    break 'hours;
-                }
-                items.push(item);
-                last = Some(position);
             }
         }
+        Ok(())
+    }
+
+    pub fn scan<T: DeserializeOwned>(
+        &self,
+        cursor: Option<Cursor>,
+        limit: usize,
+        wanted_hour: impl Fn(u64) -> bool,
+        keep: impl Fn(&T) -> bool,
+    ) -> std::io::Result<Scan<T>> {
+        let mut items = Vec::new();
+        let mut last = cursor;
+        let mut truncated = false;
+        self.visit::<T>(cursor, wanted_hour, |position, item| {
+            if let Some(item) = item.filter(|item| keep(item)) {
+                if items.len() >= limit {
+                    truncated = true;
+                    return ControlFlow::Break(());
+                }
+                items.push(item);
+            }
+            last = Some(position);
+            ControlFlow::Continue(())
+        })?;
         Ok(Scan {
             items,
             truncated,
@@ -205,15 +219,34 @@ impl HourlyLog {
         })
     }
 
+    pub fn last_position(&self, hour: u64) -> std::io::Result<Option<Cursor>> {
+        let mut last = None;
+        self.visit::<serde::de::IgnoredAny>(
+            None,
+            |candidate| candidate == hour,
+            |position, _| {
+                last = Some(position);
+                ControlFlow::Continue(())
+            },
+        )?;
+        Ok(last)
+    }
+
+    pub fn expired(&self, now_ms: u64, retention: Duration) -> std::io::Result<Vec<u64>> {
+        let cutoff = cutoff(now_ms, retention);
+        Ok(self
+            .hours()?
+            .into_iter()
+            .filter(|hour| hour + HOUR_MS <= cutoff)
+            .collect())
+    }
+
     pub fn prune(&self, now_ms: u64, retention: Duration) -> std::io::Result<usize> {
-        let cutoff =
-            now_ms.saturating_sub(u64::try_from(retention.as_millis()).unwrap_or(u64::MAX));
+        let cutoff = cutoff(now_ms, retention);
         let mut removed = 0;
-        for hour in self.hours()? {
-            if hour + HOUR_MS <= cutoff {
-                std::fs::remove_file(self.file_for(hour))?;
-                removed += 1;
-            }
+        for hour in self.expired(now_ms, retention)? {
+            std::fs::remove_file(self.file_for(hour))?;
+            removed += 1;
         }
         let mut writer = self.lock();
         if writer

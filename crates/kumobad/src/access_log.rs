@@ -149,8 +149,7 @@ impl AccessLog {
 
     pub fn prune(&self, now_ms: u64, retention: Duration) -> std::io::Result<usize> {
         let removed = self.log.prune(now_ms, retention)?;
-        let cutoff =
-            now_ms.saturating_sub(u64::try_from(retention.as_millis()).unwrap_or(u64::MAX));
+        let cutoff = crate::hourly::cutoff(now_ms, retention);
         let mut written = self
             .written
             .lock()
