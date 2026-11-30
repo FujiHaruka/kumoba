@@ -18,14 +18,10 @@ use kumoba::{AccessSink, Runtime, RuntimeConfig};
 use service::{Service, ServiceConfig};
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-
-const DEFAULT_LISTEN: &str = "127.0.0.1:7788";
-const DEFAULT_PREVIEW_LISTEN: &str = "127.0.0.1:7789";
 
 struct Options {
     egress: kumoba::EgressConfig,
@@ -33,23 +29,13 @@ struct Options {
     worker: PathBuf,
     view: PathBuf,
     images: BTreeMap<String, PathBuf>,
-    network: Network,
+    network: listen::Network,
     tokens: tokens::Tokens,
     token_file: PathBuf,
     token_file_next: Option<PathBuf>,
     max_running: max_running::MaxRunning,
     labels: BTreeMap<String, String>,
     drain: service::Drain,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Network {
-    socket: Option<PathBuf>,
-    listen: Option<String>,
-    listen_is_default: bool,
-    preview_listen: Option<String>,
-    preview_url: Option<String>,
-    tls: Option<tls::TlsFiles>,
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -143,64 +129,6 @@ fn macos_image(extra: &[String]) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn listen_address(address: &str, variable: &str, tls: bool) -> Result<String, String> {
-    let parsed: std::net::SocketAddr = address
-        .parse()
-        .map_err(|_| format!("invalid {variable} {address}"))?;
-    if !tls && !parsed.ip().is_loopback() {
-        return Err(format!(
-            "{variable} {address} is not a loopback address, so kumobad serves it only over TLS: set KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY, or listen on 127.0.0.1"
-        ));
-    }
-    Ok(address.to_string())
-}
-
-fn network(lookup: impl Fn(&str) -> Option<OsString>, home: &Path) -> Result<Network, String> {
-    let text = |name: &str| lookup(name).and_then(|value| value.into_string().ok());
-    let path = |name: &str| lookup(name).map(PathBuf::from);
-    let tls = tls::files(
-        path("KUMOBAD_TLS_CERT"),
-        path("KUMOBAD_TLS_KEY"),
-        path("KUMOBAD_TLS_CLIENT_CA"),
-    )?;
-    let listen = text("KUMOBAD_LISTEN")
-        .map(|address| listen_address(&address, "KUMOBAD_LISTEN", tls.is_some()))
-        .transpose()?;
-    let explicit_socket = path("KUMOBAD_SOCKET");
-    let listen_is_default = listen.is_none() && explicit_socket.is_none();
-    let socket = explicit_socket.or_else(|| listen.is_none().then(|| home.join("kumobad.sock")));
-    let listen = if listen_is_default {
-        Some(DEFAULT_LISTEN.to_string())
-    } else {
-        listen
-    };
-    let preview_url = text("KUMOBAD_PREVIEW_URL");
-    let preview_listen = match text("KUMOBAD_PREVIEW_LISTEN") {
-        Some(address) => {
-            let address = listen_address(&address, "KUMOBAD_PREVIEW_LISTEN", tls.is_some())?;
-            if preview_url.is_none()
-                && address
-                    .parse::<std::net::SocketAddr>()
-                    .is_ok_and(|parsed| parsed.ip().is_unspecified())
-            {
-                return Err(format!(
-                    "KUMOBAD_PREVIEW_LISTEN {address} listens on every address, so kumobad can't tell browsers which one to open: set KUMOBAD_PREVIEW_URL to the URL they reach it at"
-                ));
-            }
-            Some(address)
-        }
-        None => listen_is_default.then(|| DEFAULT_PREVIEW_LISTEN.to_string()),
-    };
-    Ok(Network {
-        socket,
-        listen,
-        listen_is_default,
-        preview_listen,
-        preview_url,
-        tls,
-    })
-}
-
 fn options() -> Result<Options, String> {
     let home = home()?;
     let images = match std::env::var("KUMOBAD_IMAGES") {
@@ -232,7 +160,7 @@ fn options() -> Result<Options, String> {
             worker.display()
         ));
     }
-    let network = network(|name| std::env::var_os(name), &home)?;
+    let network = listen::network(&listen::KUMOBAD, |name| std::env::var_os(name), &home)?;
     let mut egress = kumoba::EgressConfig::parse(
         &std::env::var("KUMOBAD_ALLOW_PRIVATE_HOSTS").unwrap_or_default(),
         std::env::var("KUMOBAD_UPSTREAM_PROXY").ok().as_deref(),
@@ -502,8 +430,10 @@ async fn run() -> Result<(), String> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|error| error.to_string())?;
     let serving = listening.serve(
-        service.clone(),
-        tokens,
+        Arc::new(http::Api {
+            service: service.clone(),
+            tokens,
+        }),
         listen::Limits::for_open_files(open_files),
     );
     tokio::select! {
@@ -520,7 +450,8 @@ async fn run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Network, discover_images, drain_on_start, network};
+    use super::{discover_images, drain_on_start};
+    use crate::listen::{KUMOBAD, Network, network};
     use crate::tls::testing::*;
     use bytes::Bytes;
     use http_body_util::Empty;
@@ -536,7 +467,11 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_string(), OsString::from(value)))
             .collect();
-        network(|name| env.get(name).cloned(), Path::new("/home/k"))
+        network(
+            &KUMOBAD,
+            |name| env.get(name).cloned(),
+            Path::new("/home/k"),
+        )
     }
 
     const TLS: [(&str, &str); 2] = [
@@ -723,7 +658,7 @@ mod tests {
             tls.map(|mutual| if mutual { "mutual" } else { "server" })
         );
         assert_eq!(listening.socket.as_deref(), Some(socket.as_path()));
-        let _serving = listening.serve(service, tokens, limits);
+        let _serving = listening.serve(Arc::new(crate::http::Api { service, tokens }), limits);
         Running {
             _daemon: daemon,
             dir,

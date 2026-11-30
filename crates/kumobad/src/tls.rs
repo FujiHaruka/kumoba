@@ -12,31 +12,34 @@ use tokio_rustls::TlsAcceptor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsFiles {
+    pub prefix: &'static str,
     pub cert: PathBuf,
     pub key: PathBuf,
     pub client_ca: Option<PathBuf>,
 }
 
 pub fn files(
+    prefix: &'static str,
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
     client_ca: Option<PathBuf>,
 ) -> Result<Option<TlsFiles>, String> {
     match (cert, key) {
         (Some(cert), Some(key)) => Ok(Some(TlsFiles {
+            prefix,
             cert,
             key,
             client_ca,
         })),
-        (Some(_), None) => {
-            Err("KUMOBAD_TLS_CERT is set without KUMOBAD_TLS_KEY: set both to serve TLS".into())
-        }
-        (None, Some(_)) => {
-            Err("KUMOBAD_TLS_KEY is set without KUMOBAD_TLS_CERT: set both to serve TLS".into())
-        }
-        (None, None) if client_ca.is_some() => Err(
-            "KUMOBAD_TLS_CLIENT_CA needs TLS: set KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY too".into(),
-        ),
+        (Some(_), None) => Err(format!(
+            "{prefix}_TLS_CERT is set without {prefix}_TLS_KEY: set both to serve TLS"
+        )),
+        (None, Some(_)) => Err(format!(
+            "{prefix}_TLS_KEY is set without {prefix}_TLS_CERT: set both to serve TLS"
+        )),
+        (None, None) if client_ca.is_some() => Err(format!(
+            "{prefix}_TLS_CLIENT_CA needs TLS: set {prefix}_TLS_CERT and {prefix}_TLS_KEY too"
+        )),
         (None, None) => Ok(None),
     }
 }
@@ -69,10 +72,11 @@ fn config(
     files: &TlsFiles,
     client_ca: Option<&RootCertStore>,
 ) -> Result<Arc<ServerConfig>, String> {
-    let chain = certificates(&files.cert, "KUMOBAD_TLS_CERT")?;
+    let prefix = files.prefix;
+    let chain = certificates(&files.cert, &format!("{prefix}_TLS_CERT"))?;
     let key = PrivateKeyDer::from_pem_file(&files.key).map_err(|error| {
         format!(
-            "cannot read a PEM private key from KUMOBAD_TLS_KEY {}: {error}",
+            "cannot read a PEM private key from {prefix}_TLS_KEY {}: {error}",
             files.key.display()
         )
     })?;
@@ -83,24 +87,25 @@ fn config(
         Some(roots) => builder.with_client_cert_verifier(
             WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider())
                 .build()
-                .map_err(|error| format!("invalid KUMOBAD_TLS_CLIENT_CA: {error}"))?,
+                .map_err(|error| format!("invalid {prefix}_TLS_CLIENT_CA: {error}"))?,
         ),
         None => builder.with_no_client_auth(),
     };
     let mut config = builder.with_single_cert(chain, key).map_err(|error| {
-        format!("KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY do not form a usable pair: {error}")
+        format!("{prefix}_TLS_CERT and {prefix}_TLS_KEY do not form a usable pair: {error}")
     })?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
 
 pub fn load(files: &TlsFiles) -> Result<Acceptors, String> {
+    let prefix = files.prefix;
     let client_ca = match &files.client_ca {
         Some(path) => {
             let mut roots = RootCertStore::empty();
-            for certificate in certificates(path, "KUMOBAD_TLS_CLIENT_CA")? {
+            for certificate in certificates(path, &format!("{prefix}_TLS_CLIENT_CA"))? {
                 roots.add(certificate).map_err(|error| {
-                    format!("invalid KUMOBAD_TLS_CLIENT_CA {}: {error}", path.display())
+                    format!("invalid {prefix}_TLS_CLIENT_CA {}: {error}", path.display())
                 })?;
             }
             Some(roots)
@@ -243,10 +248,12 @@ mod tests {
     #[test]
     fn cert_and_key_come_as_a_pair() {
         let some = |name: &str| Some(PathBuf::from(name));
+        let files = |cert, key, ca| files("KUMOBAD", cert, key, ca);
         assert_eq!(files(None, None, None), Ok(None));
         assert_eq!(
             files(some("c.pem"), some("k.pem"), some("ca.pem")),
             Ok(Some(TlsFiles {
+                prefix: "KUMOBAD",
                 cert: "c.pem".into(),
                 key: "k.pem".into(),
                 client_ca: Some("ca.pem".into()),
@@ -274,6 +281,7 @@ mod tests {
         let empty = write(dir.path(), "empty.pem", "");
         let error = |files: TlsFiles| load(&files).err().unwrap();
         let plain = |cert: &PathBuf, key: &PathBuf| TlsFiles {
+            prefix: "KUMOBAD",
             cert: cert.clone(),
             key: key.clone(),
             client_ca: None,
