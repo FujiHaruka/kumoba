@@ -984,7 +984,7 @@ fn resolve(endpoint: &EgressEndpoint, egress: &EgressConfig) -> io::Result<Vec<S
     if let Some(candidates) = test_answer(&endpoint.host) {
         return checked_addresses(
             candidates?,
-            &local_addresses()?,
+            &local_ipv4_addresses()?,
             endpoint.port,
             &endpoint.host,
             egress,
@@ -1033,14 +1033,14 @@ fn resolve(endpoint: &EgressEndpoint, egress: &EgressConfig) -> io::Result<Vec<S
     }
     checked_addresses(
         candidates,
-        &local_addresses()?,
+        &local_ipv4_addresses()?,
         endpoint.port,
         &endpoint.host,
         egress,
     )
 }
 
-fn local_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
+pub fn local_ipv4_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
     let mut interfaces = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&raw mut interfaces) } != 0 {
         return Err(io::Error::last_os_error());

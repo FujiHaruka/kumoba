@@ -15,6 +15,7 @@ pub struct TlsFiles {
     pub cert: PathBuf,
     pub key: PathBuf,
     pub client_ca: Option<PathBuf>,
+    pub pairing: bool,
 }
 
 pub fn files(
@@ -27,6 +28,7 @@ pub fn files(
             cert,
             key,
             client_ca,
+            pairing: false,
         })),
         (Some(_), None) => {
             Err("KUMOBAD_TLS_CERT is set without KUMOBAD_TLS_KEY: set both to serve TLS".into())
@@ -46,6 +48,7 @@ pub struct Acceptors {
     pub api: TlsAcceptor,
     pub preview: TlsAcceptor,
     pub mutual: bool,
+    pub pairing: bool,
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -68,6 +71,7 @@ fn certificates(path: &PathBuf, variable: &str) -> Result<Vec<CertificateDer<'st
 fn config(
     files: &TlsFiles,
     client_ca: Option<&RootCertStore>,
+    pairing: bool,
 ) -> Result<Arc<ServerConfig>, String> {
     let chain = certificates(&files.cert, "KUMOBAD_TLS_CERT")?;
     let key = PrivateKeyDer::from_pem_file(&files.key).map_err(|error| {
@@ -80,11 +84,20 @@ fn config(
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?;
     let builder = match client_ca {
-        Some(roots) => builder.with_client_cert_verifier(
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider())
-                .build()
-                .map_err(|error| format!("invalid KUMOBAD_TLS_CLIENT_CA: {error}"))?,
-        ),
+        Some(roots) => {
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider());
+            let verifier = if pairing {
+                verifier.allow_unauthenticated()
+            } else {
+                verifier
+            };
+            builder.with_client_cert_verifier(
+                verifier
+                    .build()
+                    .map_err(|error| format!("invalid KUMOBAD_TLS_CLIENT_CA: {error}"))?,
+            )
+        }
         None => builder.with_no_client_auth(),
     };
     let mut config = builder.with_single_cert(chain, key).map_err(|error| {
@@ -108,9 +121,10 @@ pub fn load(files: &TlsFiles) -> Result<Acceptors, String> {
         None => None,
     };
     Ok(Acceptors {
-        api: TlsAcceptor::from(config(files, client_ca.as_ref())?),
-        preview: TlsAcceptor::from(config(files, None)?),
+        api: TlsAcceptor::from(config(files, client_ca.as_ref(), files.pairing)?),
+        preview: TlsAcceptor::from(config(files, None, false)?),
         mutual: client_ca.is_some(),
+        pairing: files.pairing && client_ca.is_some(),
     })
 }
 
@@ -250,6 +264,7 @@ mod tests {
                 cert: "c.pem".into(),
                 key: "k.pem".into(),
                 client_ca: Some("ca.pem".into()),
+                pairing: false,
             }))
         );
         let missing_key = files(some("c.pem"), None, None).unwrap_err();
@@ -277,6 +292,7 @@ mod tests {
             cert: cert.clone(),
             key: key.clone(),
             client_ca: None,
+            pairing: false,
         };
         assert!(error(plain(&dir.path().join("nope.pem"), &key)).contains("KUMOBAD_TLS_CERT"));
         assert!(error(plain(&empty, &key)).contains("KUMOBAD_TLS_CERT"));

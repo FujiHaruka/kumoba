@@ -1,6 +1,7 @@
 mod access_log;
 mod catalog;
 mod host;
+mod host_tls;
 mod http;
 mod listen;
 mod max_running;
@@ -142,6 +143,67 @@ fn macos_image(extra: &[String]) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
+const HOST_USAGE: &str = "usage: kumobad host init [--address <name-or-ip>]... [--force]
+       kumobad host pair-code";
+
+struct HostInit {
+    addresses: Vec<String>,
+    force: bool,
+}
+
+fn host_init_args(args: &[String]) -> Result<HostInit, String> {
+    let mut init = HostInit {
+        addresses: Vec::new(),
+        force: false,
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--force" => init.force = true,
+            "--address" => init.addresses.push(
+                args.next()
+                    .ok_or_else(|| format!("--address needs a value\n{HOST_USAGE}"))?
+                    .clone(),
+            ),
+            other => match other.strip_prefix("--address=") {
+                Some(address) => init.addresses.push(address.to_string()),
+                None => return Err(format!("unknown argument {other}\n{HOST_USAGE}")),
+            },
+        }
+    }
+    Ok(init)
+}
+
+fn host_command(args: &[String]) -> Result<(), String> {
+    let home = home()?;
+    let files = host_tls::HostFiles::in_home(&home);
+    match args.first().map(String::as_str) {
+        Some("init") => {
+            let init = host_init_args(&args[1..])?;
+            let done = host_tls::init(
+                &files,
+                &init.addresses,
+                &host_tls::known_names(),
+                init.force,
+            )?;
+            let what = if done.created { "wrote" } else { "kept" };
+            eprintln!(
+                "kumobad host: {what} the host certificate and client CA in {}",
+                files.dir.display()
+            );
+            eprintln!(
+                "kumobad host: the certificate covers {}",
+                done.config.names.join(", ")
+            );
+            eprintln!(
+                "kumobad host: restart kumobad to serve the API and previews over TLS on the network, or send it SIGHUP if it already does"
+            );
+            Ok(())
+        }
+        _ => Err(HOST_USAGE.to_string()),
+    }
+}
+
 fn listen_address(address: &str, variable: &str, tls: bool) -> Result<String, String> {
     let parsed: std::net::SocketAddr = address
         .parse()
@@ -162,34 +224,52 @@ fn network(lookup: impl Fn(&str) -> Option<OsString>, home: &Path) -> Result<Net
         path("KUMOBAD_TLS_KEY"),
         path("KUMOBAD_TLS_CLIENT_CA"),
     )?;
+    let host_files = host_tls::HostFiles::in_home(home);
+    let host = match tls {
+        None if host_files.configured() => Some(host_files.config()?),
+        _ => None,
+    };
+    let tls = tls.or_else(|| host.as_ref().map(|_| host_files.tls_files()));
     let listen = text("KUMOBAD_LISTEN")
+        .or_else(|| {
+            host.as_ref()
+                .map(|_| host_tls::DEFAULT_HOST_LISTEN.to_string())
+        })
         .map(|address| listen_address(&address, "KUMOBAD_LISTEN", tls.is_some()))
         .transpose()?;
     let explicit_socket = path("KUMOBAD_SOCKET");
     let listen_is_default = listen.is_none() && explicit_socket.is_none();
-    let socket = explicit_socket.or_else(|| listen.is_none().then(|| home.join("kumobad.sock")));
+    let socket = explicit_socket
+        .or_else(|| (listen.is_none() || host.is_some()).then(|| home.join("kumobad.sock")));
     let listen = if listen_is_default {
         Some(DEFAULT_LISTEN.to_string())
     } else {
         listen
     };
-    let preview_url = text("KUMOBAD_PREVIEW_URL");
-    let preview_listen = match text("KUMOBAD_PREVIEW_LISTEN") {
-        Some(address) => {
-            let address = listen_address(&address, "KUMOBAD_PREVIEW_LISTEN", tls.is_some())?;
-            if preview_url.is_none()
-                && address
-                    .parse::<std::net::SocketAddr>()
-                    .is_ok_and(|parsed| parsed.ip().is_unspecified())
-            {
-                return Err(format!(
-                    "KUMOBAD_PREVIEW_LISTEN {address} listens on every address, so kumobad can't tell browsers which one to open: set KUMOBAD_PREVIEW_URL to the URL they reach it at"
-                ));
-            }
-            Some(address)
-        }
-        None => listen_is_default.then(|| DEFAULT_PREVIEW_LISTEN.to_string()),
-    };
+    let preview_listen = text("KUMOBAD_PREVIEW_LISTEN")
+        .or_else(|| {
+            host.as_ref()
+                .map(|_| host_tls::DEFAULT_HOST_PREVIEW_LISTEN.to_string())
+        })
+        .map(|address| listen_address(&address, "KUMOBAD_PREVIEW_LISTEN", tls.is_some()))
+        .transpose()?;
+    let preview_url = text("KUMOBAD_PREVIEW_URL").or_else(|| {
+        host.as_ref()
+            .zip(preview_listen.as_ref())
+            .map(|(host, listen)| host_tls::https_url(&host.address, listen))
+    });
+    if let Some(address) = &preview_listen
+        && preview_url.is_none()
+        && address
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|parsed| parsed.ip().is_unspecified())
+    {
+        return Err(format!(
+            "KUMOBAD_PREVIEW_LISTEN {address} listens on every address, so kumobad can't tell browsers which one to open: set KUMOBAD_PREVIEW_URL to the URL they reach it at"
+        ));
+    }
+    let preview_listen =
+        preview_listen.or_else(|| listen_is_default.then(|| DEFAULT_PREVIEW_LISTEN.to_string()));
     Ok(Network {
         socket,
         listen,
@@ -340,6 +420,15 @@ async fn main() {
             }
         }
     }
+    if args.first().map(String::as_str) == Some("host") {
+        match host_command(&args[1..]) {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("kumobad host: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Err(error) = run().await {
         stderr::line(serde_json::json!({"type": "kumobad", "event": "fatal", "error": error}));
         std::process::exit(1);
@@ -461,6 +550,9 @@ async fn run() -> Result<(), String> {
     });
     if let Some(mode) = listening.tls {
         ready["tls"] = serde_json::json!(mode);
+    }
+    if listening.pairing {
+        ready["pairing"] = true.into();
     }
     stderr::line(ready);
     if max_running::short_of_one_sandbox(&options.max_running.source) {
@@ -584,6 +676,53 @@ mod tests {
             configure(&[("KUMOBAD_LISTEN", "localhost:7788")]),
             Err("invalid KUMOBAD_LISTEN localhost:7788".into())
         );
+    }
+
+    fn host_network(home: &Path, pairs: &[(&str, &str)]) -> Result<Network, String> {
+        let env: HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), OsString::from(value)))
+            .collect();
+        network(|name| env.get(name).cloned(), home)
+    }
+
+    #[test]
+    fn after_host_init_kumobad_serves_mutual_tls_with_pairing_on_the_network() {
+        let home = tempfile::tempdir().unwrap();
+        let files = crate::host_tls::HostFiles::in_home(home.path());
+        crate::host_tls::init(&files, &["sandboxes.example.com".into()], &[], false).unwrap();
+        assert_eq!(
+            host_network(home.path(), &[]),
+            Ok(Network {
+                socket: Some(home.path().join("kumobad.sock")),
+                listen: Some("0.0.0.0:7788".into()),
+                listen_is_default: false,
+                preview_listen: Some("0.0.0.0:7789".into()),
+                preview_url: Some("https://sandboxes.example.com:7789".into()),
+                tls: Some(files.tls_files()),
+            })
+        );
+        let chosen = host_network(
+            home.path(),
+            &[
+                ("KUMOBAD_LISTEN", "10.0.0.5:9000"),
+                ("KUMOBAD_PREVIEW_LISTEN", "10.0.0.5:9001"),
+                ("KUMOBAD_SOCKET", "/run/k.sock"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(chosen.listen.as_deref(), Some("10.0.0.5:9000"));
+        assert_eq!(
+            chosen.preview_url.as_deref(),
+            Some("https://sandboxes.example.com:9001")
+        );
+        assert_eq!(chosen.socket, Some(PathBuf::from("/run/k.sock")));
+        let explicit = host_network(home.path(), &TLS).unwrap();
+        assert_eq!(explicit.listen.as_deref(), Some("127.0.0.1:7788"));
+        assert!(!explicit.tls.unwrap().pairing);
+        std::fs::write(files.dir.join("host.json"), "{").unwrap();
+        let broken = host_network(home.path(), &[]).unwrap_err();
+        assert!(broken.contains("host init --force"), "{broken}");
     }
 
     #[test]

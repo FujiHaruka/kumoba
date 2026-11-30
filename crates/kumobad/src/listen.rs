@@ -280,6 +280,7 @@ pub struct Listening {
     pub preview_listen: Option<String>,
     pub preview_url: Option<String>,
     pub tls: Option<&'static str>,
+    pub pairing: bool,
 }
 
 pub struct Serving(Vec<tokio::task::JoinHandle<()>>);
@@ -378,6 +379,7 @@ async fn bind(network: Network, tls: Option<Arc<Tls>>) -> Result<Listening, Stri
                 .map(|address| format!("{scheme}://{address}"))
         }),
         preview_listen,
+        pairing: tls.as_ref().is_some_and(|tls| tls.acceptors().pairing),
         tls: tls.map(|tls| {
             if tls.acceptors().mutual {
                 "mutual"

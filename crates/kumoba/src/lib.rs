@@ -65,7 +65,7 @@ pub enum Error {
     Task(#[from] tokio::task::JoinError),
 }
 
-pub use egress::{EgressEndpoint, HttpConnectPolicy};
+pub use egress::{EgressEndpoint, HttpConnectPolicy, local_ipv4_addresses};
 
 pub use secrets::{SecretId, SecretMetadata, SecretStore, SecretValue};
 
