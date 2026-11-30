@@ -4,6 +4,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2025-0141", reason = "bincode comes only through imago, a test-only dependency that reads kumoba's qcow2 layers the way libkrun does" },
+]
 
 [licenses]
 version = 2

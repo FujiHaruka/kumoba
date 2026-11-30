@@ -13,12 +13,23 @@ pub struct RuntimeConfig {
     pub state_dir: PathBuf,
     pub max_running: usize,
     pub memory_budget_mib: Option<u64>,
+    pub min_free_disk_bytes: u64,
     pub boot_timeout: Duration,
     pub stop_timeout: Duration,
     pub secret_store: Option<crate::SecretStore>,
     pub access_sink: Option<AccessSink>,
     pub exit_sink: Option<ExitSink>,
     pub egress: Arc<crate::EgressConfig>,
+    pub disk_mode: Option<DiskMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum DiskMode {
+    Reflink,
+    Layer,
+    Copy,
 }
 
 #[derive(Clone)]
@@ -85,12 +96,14 @@ impl RuntimeConfig {
             state_dir: state_dir.into(),
             max_running: 2,
             memory_budget_mib: None,
+            min_free_disk_bytes: 0,
             boot_timeout: Duration::from_secs(30),
             stop_timeout: Duration::from_secs(10),
             secret_store: None,
             access_sink: None,
             exit_sink: None,
             egress: Arc::default(),
+            disk_mode: None,
         }
     }
 }
@@ -129,7 +142,7 @@ impl SandboxConfig {
         crate::mounts::validate_host_mounts(&self.mounts)?;
         if !self.secrets.is_empty() && matches!(self.network, Network::Disabled) {
             return Err(Error::InvalidInput(
-                "network secrets require an HTTPS proxy policy".into(),
+                "a sandbox with secrets needs an open or allowlist network; remove its secrets or change its network".into(),
             ));
         }
         if !SANDBOX_VCPUS.contains(&self.vcpus) || !SANDBOX_MEMORY_MIB.contains(&self.memory_mib) {

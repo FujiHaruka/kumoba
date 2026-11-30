@@ -1,6 +1,7 @@
 use crate::service::{Drain, DroppedRecords, Service, ServiceConfig};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use kumoba::{ExitSink, Runtime, RuntimeConfig, SandboxId, SecretStore};
-use kumoba_protocol::{Request, Response, VERSION, receive, send};
+use kumoba_protocol::{ExecEvent, OutputKind, Request, Response, VERSION, receive, send};
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
@@ -59,6 +60,17 @@ async fn serve_guest(dir: PathBuf) {
         let dir = dir.clone();
         tokio::spawn(async move {
             while let Ok(request) = receive::<_, Request>(&mut stream).await {
+                if matches!(request, Request::Exec(_)) {
+                    let started = ExecEvent::Output {
+                        stream: OutputKind::Stdout,
+                        data: STANDARD.encode("started\n"),
+                    };
+                    if send(&mut stream, &started).await.is_ok() && stream.read_u8().await.is_ok() {
+                        let mut rest = [0u8; 64];
+                        while matches!(stream.read(&mut rest).await, Ok(count) if count > 0) {}
+                    }
+                    return;
+                }
                 if matches!(request, Request::Connect { .. }) {
                     if send(&mut stream, &Response::Connected).await.is_ok()
                         && stream.read_u8().await.is_ok()
@@ -186,12 +198,23 @@ impl Daemon {
         max_running: usize,
         memory_budget_mib: Option<u64>,
     ) -> Runtime {
+        self.runtime_tuned(boot_timeout, |config| {
+            config.max_running = max_running;
+            config.memory_budget_mib = memory_budget_mib;
+        })
+        .await
+    }
+
+    pub async fn runtime_tuned(
+        &self,
+        boot_timeout: Duration,
+        tune: impl FnOnce(&mut RuntimeConfig),
+    ) -> Runtime {
         let worker = self.root.path().join("worker");
         let mut config =
             RuntimeConfig::new(&worker, &worker, &worker, self.root.path().join("runtime"));
         config.boot_timeout = boot_timeout;
-        config.max_running = max_running;
-        config.memory_budget_mib = memory_budget_mib;
+        tune(&mut config);
         let (exit_tx, exits) = tokio::sync::mpsc::unbounded_channel();
         config.exit_sink = Some(ExitSink::new(move |id| {
             let _ = exit_tx.send(id);
@@ -268,6 +291,7 @@ impl Daemon {
                 max_running_source,
                 labels,
                 drain,
+                warm_spare_bytes: 0,
             },
             access,
             exits,

@@ -24,7 +24,11 @@ async fn runtime(path: &Path) -> Result<Runtime> {
     .await
 }
 
-fn partial_copy_then_eio(source: &Path, target: &Path) -> io::Result<u64> {
+fn partial_copy_then_eio(
+    source: &Path,
+    target: &Path,
+    _: &mut dyn FnMut() -> Result<()>,
+) -> Result<u64> {
     let bytes = std::fs::read(source).expect("read the small source fixture");
     let prefix = &bytes[..8];
     assert!(prefix.len() < bytes.len());
@@ -41,7 +45,7 @@ fn partial_copy_then_eio(source: &Path, target: &Path) -> io::Result<u64> {
         8
     );
     eprintln!("verified 8 partial disk bytes before injecting EIO");
-    Err(io::Error::from_raw_os_error(libc::EIO))
+    Err(io::Error::from_raw_os_error(libc::EIO).into())
 }
 
 #[tokio::test]
@@ -134,11 +138,9 @@ async fn restore_partial_copy_error_removes_staging_and_allows_retry() -> Result
     );
 
     let mut restored = runtime.restore_image(&image).await?;
-    let restored_directory = parent.join(restored.id().to_string());
-    assert_eq!(
-        std::fs::read(restored_directory.join("root.raw"))?,
-        SOURCE_BYTES
-    );
+    let check = restored.snapshot().await?;
+    assert_eq!(std::fs::read(check.path().join("root.raw"))?, SOURCE_BYTES);
+    runtime.delete_snapshot(&check).await?;
     let mut expected = before.clone();
     expected.push(restored.id().to_string().into());
     expected.sort();

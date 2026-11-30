@@ -24,6 +24,8 @@ import type {
   EventsPage,
   HostInfo,
   ListOptions,
+  PruneOptions,
+  PruneResult,
   RunOptions,
   RunResult,
 } from "./types.js";
@@ -227,6 +229,22 @@ export class Kumoba {
    */
   async drain(options: DrainOptions = {}): Promise<void> {
     await withDeadline(options, (signal) => this.api.drain(options.strict ?? false, signal));
+  }
+
+  async pruneStopped(options: PruneOptions): Promise<PruneResult> {
+    const pruned = await withDeadline(options, (signal) =>
+      this.api.pruneStopped(options.olderThanMs, options.dryRun ?? false, signal)
+    );
+    return {
+      dryRun: pruned.dryRun,
+      freedBytes: pruned.freedBytes,
+      sandboxes: pruned.sandboxes.map(({ id, createdAtMs, stoppedAtMs, bytes }) => ({
+        id,
+        createdAt: new Date(createdAtMs),
+        ...(stoppedAtMs == null ? {} : { stoppedAt: new Date(stoppedAtMs) }),
+        bytes,
+      })),
+    };
   }
 
   /** Put a draining host back in service. */

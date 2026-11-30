@@ -97,7 +97,9 @@ pub struct UpdateRequest {
     )]
     pub labels: Option<BTreeMap<String, String>>,
     #[serde(default)]
-    #[schemars(description = "Replace the network policy; the sandbox must be stopped")]
+    #[schemars(
+        description = "Replace the network policy; on a started sandbox it applies at once and closes open connections it no longer allows"
+    )]
     pub network: Option<NetworkSpec>,
     #[serde(default)]
     #[schemars(description = "Stop after this many idle minutes; 0 never stops")]

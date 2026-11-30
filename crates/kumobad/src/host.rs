@@ -336,6 +336,8 @@ pub struct ImageInfo {
     pub name: String,
     pub kind: ImageKind,
     pub digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_ready: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -372,6 +374,15 @@ pub struct Limits {
     pub max: Shape,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disk {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub stopped_sandbox_bytes: u64,
+    pub min_free_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Info {
@@ -379,12 +390,15 @@ pub struct Info {
     pub hostname: String,
     pub version: &'static str,
     pub guest_protocol_version: u32,
+    pub disk_mode: kumoba::DiskMode,
     pub images: Vec<ImageInfo>,
     pub platform: Platform,
     pub limits: Limits,
     pub labels: BTreeMap<String, String>,
     pub draining: bool,
     pub drain_strict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<Disk>,
 }
 
 #[cfg(test)]

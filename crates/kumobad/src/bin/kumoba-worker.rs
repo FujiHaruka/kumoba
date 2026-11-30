@@ -16,7 +16,7 @@ mod macos_image;
 #[path = "kumoba-worker/macos_screen.rs"]
 mod macos_screen;
 use kumoba::{SANDBOX_MEMORY_MIB, SANDBOX_VCPUS};
-use kumoba_protocol::{AGENT_PORT, EGRESS_PORT, VERSION, WorkerConfig};
+use kumoba_protocol::{AGENT_PORT, DiskFormat, EGRESS_PORT, VERSION, WorkerConfig};
 use libloading::Library;
 use std::{
     ffi::{CString, c_char},
@@ -106,9 +106,21 @@ fn run() -> Result<(), Failure> {
             bool,
             u32,
         ) -> i32>(b"krun_add_disk3\0")?;
+        let format = match config.disk_format {
+            DiskFormat::Raw => 0,
+            DiskFormat::Qcow2 { .. } => 1,
+        };
         check(
             "disk",
-            disk_fn(ctx, c"root".as_ptr(), disk.as_ptr(), 0, false, false, 2),
+            disk_fn(
+                ctx,
+                c"root".as_ptr(),
+                disk.as_ptr(),
+                format,
+                false,
+                false,
+                2,
+            ),
         )?;
         let root = library.get::<unsafe extern "C" fn(
             u32,

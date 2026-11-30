@@ -811,6 +811,7 @@ pub enum AccessDecision {
     Allowed,
     Denied,
     Failed,
+    Revoked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -885,6 +886,7 @@ pub(crate) struct AccessScope {
     sink: Option<AccessSink>,
     counters: Arc<Counters>,
     started: SystemTime,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AccessScope {
@@ -893,13 +895,23 @@ impl AccessScope {
             sink,
             counters: Arc::new(Counters::default()),
             started: SystemTime::now(),
+            revoked: Arc::default(),
         }
     }
     pub(crate) fn counters(&self) -> Arc<Counters> {
         self.counters.clone()
     }
+    fn revocation(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.revoked.clone()
+    }
     pub(crate) fn record(&self, host: &str, port: u16, decision: AccessDecision) {
         let Some(sink) = &self.sink else { return };
+        let decision = match decision {
+            AccessDecision::Allowed if self.revoked.load(Ordering::SeqCst) => {
+                AccessDecision::Revoked
+            }
+            decision => decision,
+        };
         sink(AccessRecord {
             host: host.chars().take(253).collect(),
             port,
@@ -933,9 +945,21 @@ impl Default for Egress {
     }
 }
 
+type Policies = watch::Receiver<Option<Arc<HttpConnectPolicy>>>;
+
+#[derive(Clone)]
+pub(crate) struct PolicySwitch(Arc<watch::Sender<Option<Arc<HttpConnectPolicy>>>>);
+
+impl PolicySwitch {
+    pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) {
+        self.0.send_replace(policy.map(Arc::new));
+    }
+}
+
 pub(crate) struct Broker {
     task: Option<JoinHandle<io::Result<()>>>,
     stop: Option<oneshot::Sender<()>>,
+    policy: PolicySwitch,
 }
 
 impl Broker {
@@ -948,9 +972,10 @@ impl Broker {
     ) -> io::Result<Self> {
         let listener = UnixListener::bind(path)?;
         let (stop, stopped) = oneshot::channel();
+        let (policy, policies) = watch::channel(Some(Arc::new(policy)));
         let task = tokio::spawn(serve(
             listener,
-            Arc::new(policy),
+            policies,
             inspection,
             sink,
             Egress::new(egress),
@@ -959,7 +984,12 @@ impl Broker {
         Ok(Self {
             task: Some(task),
             stop: Some(stop),
+            policy: PolicySwitch(Arc::new(policy)),
         })
+    }
+
+    pub(crate) fn policy(&self) -> PolicySwitch {
+        self.policy.clone()
     }
 
     pub(crate) async fn wait(&mut self) -> io::Result<()> {
@@ -989,22 +1019,28 @@ impl Drop for Broker {
 
 async fn serve(
     listener: UnixListener,
-    policy: Arc<HttpConnectPolicy>,
+    mut policies: Policies,
     inspection: Option<crate::secret_https::Inspection>,
     sink: Option<AccessSink>,
     egress: Egress,
     mut stopped: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let mut relays = JoinSet::new();
-    let limit = if policy.is_public_web() {
-        MAX_WEB_CONNECTIONS
-    } else {
-        MAX_CONNECTIONS
-    };
+    let mut watching = true;
     let result = loop {
+        let limit = if policies
+            .borrow()
+            .as_ref()
+            .is_some_and(|policy| policy.is_public_web())
+        {
+            MAX_WEB_CONNECTIONS
+        } else {
+            MAX_CONNECTIONS
+        };
         tokio::select! {
             biased;
             _ = &mut stopped => break Ok(()),
+            changed = policies.changed(), if watching => watching = changed.is_ok(),
             completed = relays.join_next(), if !relays.is_empty() => {
                 if let Some(Err(error)) = completed {
                     break Err(io::Error::other(error));
@@ -1015,11 +1051,11 @@ async fn serve(
                     Ok(value) => value,
                     Err(error) => break Err(error),
                 };
-                let policy = policy.clone();
+                let policies = policies.clone();
                 let inspection = inspection.clone();
                 let scope = AccessScope::new(sink.clone());
                 let egress = egress.clone();
-                relays.spawn(async move { let _ = connection(stream, &policy, inspection, scope, &egress).await; });
+                relays.spawn(async move { let _ = connection(stream, policies, inspection, scope, &egress).await; });
             }
         }
     };
@@ -1161,18 +1197,45 @@ async fn response(stream: &mut UnixStream, status: &'static [u8]) -> io::Result<
     timeout(SETUP_TIMEOUT, stream.write_all(status)).await?
 }
 
+async fn revoked(
+    policies: &mut Policies,
+    revocation: Arc<std::sync::atomic::AtomicBool>,
+    keep: impl Fn(Option<&HttpConnectPolicy>) -> bool,
+) {
+    loop {
+        if policies.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+        if !keep(policies.borrow_and_update().as_deref()) {
+            revocation.store(true, Ordering::SeqCst);
+            return;
+        }
+    }
+}
+
+fn web(policy: Option<&HttpConnectPolicy>) -> bool {
+    policy.is_some_and(HttpConnectPolicy::is_public_web)
+}
+
 async fn connection(
     mut client: UnixStream,
-    policy: &HttpConnectPolicy,
+    mut policies: Policies,
     inspection: Option<crate::secret_https::Inspection>,
     scope: AccessScope,
     egress: &Egress,
 ) -> io::Result<()> {
-    let (target, pending) = match timeout(SETUP_TIMEOUT, read_head(&mut client)).await {
+    let head = timeout(SETUP_TIMEOUT, read_head(&mut client)).await;
+    let policy = policies.borrow_and_update().clone();
+    let (target, pending) = match head {
         Ok(Ok((head, pending))) => match parse_headers(&head) {
             Ok(target) => (target, pending),
-            Err(error) if error.kind() == io::ErrorKind::Unsupported && policy.public_web => {
-                return crate::public_http::serve(client, head, pending, scope, egress).await;
+            Err(error) if error.kind() == io::ErrorKind::Unsupported && web(policy.as_deref()) => {
+                let revocation = scope.revocation();
+                return tokio::select! {
+                    biased;
+                    () = revoked(&mut policies, revocation, web) => Ok(()),
+                    result = crate::public_http::serve(client, head, pending, scope, egress) => result,
+                };
             }
             Err(error) => {
                 if let Some((host, port)) = raw_connect_target(&head) {
@@ -1197,7 +1260,10 @@ async fn connection(
         }
     };
     let (host, port) = (target.host(), target.port());
-    if !policy.allows_target(&target) {
+    let allows = |policy: Option<&HttpConnectPolicy>| {
+        policy.is_some_and(|policy| policy.allows_target(&target))
+    };
+    if !allows(policy.as_deref()) {
         scope.record(&host, port, AccessDecision::Denied);
         response(
             &mut client,
@@ -1236,13 +1302,31 @@ async fn connection(
             return Ok(());
         }
     };
+    let policy = if policies.has_changed().unwrap_or(false) {
+        policies.borrow_and_update().clone()
+    } else {
+        policy
+    };
+    if !allows(policy.as_deref()) {
+        scope.record(&host, port, AccessDecision::Denied);
+        response(
+            &mut client,
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        return Ok(());
+    }
     response(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     scope
         .counters()
         .from_guest
         .fetch_add(pending.len() as u64, Ordering::Relaxed);
     let client = Counted::new(client, scope.counters());
-    let result = tunnel(client, pending, remote, policy, inspection).await;
+    let result = tokio::select! {
+        biased;
+        () = revoked(&mut policies, scope.revocation(), allows) => Ok(()),
+        result = tunnel(client, pending, remote, web(policy.as_deref()), inspection) => result,
+    };
     scope.record(&host, port, AccessDecision::Allowed);
     result
 }
@@ -1275,7 +1359,7 @@ async fn tunnel<S>(
     client: S,
     pending: Vec<u8>,
     mut remote: TcpStream,
-    policy: &HttpConnectPolicy,
+    public_web: bool,
     inspection: Option<(crate::secret_https::Inspection, EgressEndpoint)>,
 ) -> io::Result<()>
 where
@@ -1288,7 +1372,7 @@ where
     relay(
         client,
         remote,
-        if policy.is_public_web() {
+        if public_web {
             ClientLifetime::Web
         } else {
             ClientLifetime::HalfClose
@@ -3273,7 +3357,7 @@ mod tests {
             .iter()
             .map(|record| (record.host.clone(), record.port, record.decision))
             .collect();
-        seen.sort_by(|left, right| (&left.0, left.1).cmp(&(&right.0, right.1)));
+        seen.sort_by_key(|(host, port, decision)| (host.clone(), *port, format!("{decision:?}")));
         seen
     }
 
@@ -3618,6 +3702,347 @@ mod tests {
             heads[1].starts_with("CONNECT 93.184.216.81:8443 HTTP/1.1\r\n"),
             "{}",
             heads[1]
+        );
+    }
+
+    async fn echo_server() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut read, mut write) = socket.into_split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        address
+    }
+
+    async fn open_tunnel(path: &Path, target: &str) -> Option<UnixStream> {
+        let mut client = UnixStream::connect(path).await.unwrap();
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut status = [0u8; 12];
+        timeout(Duration::from_secs(2), client.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        if &status != b"HTTP/1.1 200" {
+            assert_eq!(&status, b"HTTP/1.1 403", "{target}");
+            return None;
+        }
+        let mut rest = [0u8; 27];
+        client.read_exact(&mut rest).await.unwrap();
+        Some(client)
+    }
+
+    async fn status(path: &Path, target: &str) -> u16 {
+        match open_tunnel(path, target).await {
+            Some(mut client) => {
+                assert!(echoes(&mut client).await, "{target}");
+                200
+            }
+            None => 403,
+        }
+    }
+
+    async fn echoes(client: &mut UnixStream) -> bool {
+        if client.write_all(b"ping").await.is_err() {
+            return false;
+        }
+        let mut reply = [0u8; 4];
+        matches!(
+            timeout(Duration::from_secs(2), client.read_exact(&mut reply)).await,
+            Ok(Ok(_)) if &reply == b"ping"
+        )
+    }
+
+    async fn closed(client: &mut UnixStream) -> bool {
+        let mut byte = [0u8; 1];
+        matches!(
+            timeout(Duration::from_secs(2), client.read(&mut byte)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn swapped_policy_rules_the_next_connection_and_closes_what_it_no_longer_allows() {
+        let echo = echo_server().await;
+        let _dial = TestDial::new(
+            &[
+                "93.184.216.90:443",
+                "93.184.216.91:443",
+                "93.184.216.92:443",
+            ],
+            echo,
+        );
+        let _dns = TestDns::new(
+            "web.swap.example",
+            Some(vec![Ipv4Addr::new(93, 184, 216, 92)]),
+        );
+        let (mut broker, directory, records) = broker_with(
+            HttpConnectPolicy::allowlist(["93.184.216.90", "93.184.216.91"]).unwrap(),
+            EgressConfig::default(),
+        )
+        .await;
+        let switch = broker.policy();
+        let path = directory.path().join("egress.sock");
+
+        let mut first = open_tunnel(&path, "93.184.216.90:443").await.unwrap();
+        let mut second = open_tunnel(&path, "93.184.216.91:443").await.unwrap();
+        assert!(echoes(&mut first).await && echoes(&mut second).await);
+
+        switch.set(Some(
+            HttpConnectPolicy::allowlist(["93.184.216.91"]).unwrap(),
+        ));
+        assert!(closed(&mut first).await);
+        assert!(echoes(&mut second).await);
+        assert_eq!(status(&path, "93.184.216.90:443").await, 403);
+        let mut third = open_tunnel(&path, "93.184.216.91:443").await.unwrap();
+        assert!(echoes(&mut third).await);
+
+        switch.set(Some(HttpConnectPolicy::public_web()));
+        assert!(closed(&mut second).await && closed(&mut third).await);
+        assert_eq!(status(&path, "93.184.216.91:443").await, 403);
+        let mut named = open_tunnel(&path, "web.swap.example:443").await.unwrap();
+        assert!(echoes(&mut named).await);
+
+        switch.set(None);
+        assert!(closed(&mut named).await);
+        assert_eq!(status(&path, "web.swap.example:443").await, 403);
+        assert_eq!(status(&path, "93.184.216.90:443").await, 403);
+
+        switch.set(Some(
+            HttpConnectPolicy::allowlist(["93.184.216.90"]).unwrap(),
+        ));
+        let mut back = open_tunnel(&path, "93.184.216.90:443").await.unwrap();
+        assert!(echoes(&mut back).await);
+        drop(back);
+
+        let seen = settled(&records, 9).await;
+        broker.shutdown().await.unwrap();
+        use AccessDecision::{Allowed, Denied, Revoked};
+        assert_eq!(
+            seen,
+            [
+                ("93.184.216.90".to_string(), 443, Allowed),
+                ("93.184.216.90".to_string(), 443, Denied),
+                ("93.184.216.90".to_string(), 443, Denied),
+                ("93.184.216.90".to_string(), 443, Revoked),
+                ("93.184.216.91".to_string(), 443, Denied),
+                ("93.184.216.91".to_string(), 443, Revoked),
+                ("93.184.216.91".to_string(), 443, Revoked),
+                ("web.swap.example".to_string(), 443, Denied),
+                ("web.swap.example".to_string(), 443, Revoked),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_swap_takes_effect_for_the_next_connection() {
+        let echo = echo_server().await;
+        let _dial = TestDial::new(&["93.184.216.93:443", "93.184.216.94:443"], echo);
+        let first = HttpConnectPolicy::allowlist(["93.184.216.93"]).unwrap();
+        let second = HttpConnectPolicy::allowlist(["93.184.216.94"]).unwrap();
+        let (mut broker, directory, _records) =
+            broker_with(first.clone(), EgressConfig::default()).await;
+        let switch = broker.policy();
+        let path = directory.path().join("egress.sock");
+        for _ in 0..25 {
+            switch.set(Some(first.clone()));
+            assert_eq!(status(&path, "93.184.216.93:443").await, 200);
+            assert_eq!(status(&path, "93.184.216.94:443").await, 403);
+            switch.set(Some(second.clone()));
+            assert_eq!(status(&path, "93.184.216.93:443").await, 403);
+            assert_eq!(status(&path, "93.184.216.94:443").await, 200);
+        }
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_tunnel_outlives_a_swap_storm_that_ends_denying_it() {
+        let echo = echo_server().await;
+        let _dial = TestDial::new(&["93.184.216.95:443", "93.184.216.96:443"], echo);
+        let kept = HttpConnectPolicy::allowlist(["93.184.216.95"]).unwrap();
+        let other = HttpConnectPolicy::allowlist(["93.184.216.96"]).unwrap();
+        let both = HttpConnectPolicy::allowlist(["93.184.216.95", "93.184.216.96"]).unwrap();
+        let (mut broker, directory, _records) =
+            broker_with(both.clone(), EgressConfig::default()).await;
+        let switch = broker.policy();
+        let path = directory.path().join("egress.sock");
+        let storm = {
+            let switch = switch.clone();
+            let (kept, other, both) = (kept.clone(), other.clone(), both.clone());
+            tokio::spawn(async move {
+                for round in 0..400 {
+                    switch.set(Some(match round % 3 {
+                        0 => kept.clone(),
+                        1 => other.clone(),
+                        _ => both.clone(),
+                    }));
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let mut clients = JoinSet::new();
+        for index in 0..MAX_CONNECTIONS {
+            let path = path.clone();
+            clients.spawn(async move {
+                let target = if index % 2 == 0 {
+                    "93.184.216.95:443"
+                } else {
+                    "93.184.216.96:443"
+                };
+                (target, open_tunnel(&path, target).await)
+            });
+        }
+        let mut open = Vec::new();
+        while let Some(joined) = clients.join_next().await {
+            let (target, client) = joined.unwrap();
+            if let Some(client) = client {
+                open.push((target, client));
+            }
+        }
+        storm.await.unwrap();
+        switch.set(Some(kept));
+        for (target, client) in &mut open {
+            if *target == "93.184.216.96:443" {
+                assert!(closed(client).await, "{target}");
+            } else {
+                let live = echoes(client).await;
+                assert!(live || closed(client).await, "{target}");
+            }
+        }
+        assert_eq!(status(&path, "93.184.216.96:443").await, 403);
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn switching_to_open_mode_admits_its_larger_connection_limit_at_once() {
+        let echo = echo_server().await;
+        let _dial = TestDial::new(&["93.184.216.98:443"], echo);
+        let _dns = TestDns::new(
+            "limit.swap.example",
+            Some(vec![Ipv4Addr::new(93, 184, 216, 98)]),
+        );
+        let (mut broker, directory, _records) = broker_with(
+            HttpConnectPolicy::allowlist(["limit.swap.example"]).unwrap(),
+            EgressConfig::default(),
+        )
+        .await;
+        let switch = broker.policy();
+        let path = directory.path().join("egress.sock");
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            held.push(open_tunnel(&path, "limit.swap.example:443").await.unwrap());
+        }
+        let mut waiting = UnixStream::connect(&path).await.unwrap();
+        waiting
+            .write_all(b"CONNECT limit.swap.example:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut status = [0u8; 12];
+        assert!(
+            timeout(Duration::from_millis(200), waiting.read_exact(&mut status))
+                .await
+                .is_err()
+        );
+        switch.set(Some(HttpConnectPolicy::public_web()));
+        timeout(Duration::from_secs(1), waiting.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+        for client in &mut held {
+            assert!(echoes(client).await);
+        }
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn leaving_open_mode_closes_plain_http_proxy_connections() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    while !seen.ends_with(b"\r\n\r\n") {
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(count) => seen.extend_from_slice(&buffer[..count]),
+                        }
+                    }
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nok")
+                        .await;
+                    let _ = socket.read(&mut buffer).await;
+                });
+            }
+        });
+        let _dial = TestDial::new(&["93.184.216.97:80"], upstream);
+        let _dns = TestDns::new(
+            "plain.swap.example",
+            Some(vec![Ipv4Addr::new(93, 184, 216, 97)]),
+        );
+        let (mut broker, directory, records) =
+            broker_with(HttpConnectPolicy::public_web(), EgressConfig::default()).await;
+        let switch = broker.policy();
+        let path = directory.path().join("egress.sock");
+        let mut streaming = Vec::new();
+        for _ in 0..2 {
+            let mut client = UnixStream::connect(&path).await.unwrap();
+            client
+                .write_all(
+                    b"GET http://plain.swap.example/ HTTP/1.1\r\nHost: plain.swap.example\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !response.ends_with(b"ok") {
+                let count = timeout(Duration::from_secs(2), client.read(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(count > 0);
+                response.extend_from_slice(&buffer[..count]);
+            }
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            streaming.push(client);
+        }
+        let mut kept = streaming.pop().unwrap();
+        let mut cut = streaming.pop().unwrap();
+        assert!(!closed(&mut kept).await);
+        switch.set(Some(HttpConnectPolicy::public_web()));
+        assert!(!closed(&mut kept).await);
+        switch.set(Some(
+            HttpConnectPolicy::allowlist(["plain.swap.example"]).unwrap(),
+        ));
+        assert!(closed(&mut cut).await);
+        assert!(closed(&mut kept).await);
+        let seen = settled(&records, 2).await;
+        broker.shutdown().await.unwrap();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "plain.swap.example".to_string(),
+                    80,
+                    AccessDecision::Revoked
+                ),
+                (
+                    "plain.swap.example".to_string(),
+                    80,
+                    AccessDecision::Revoked
+                ),
+            ]
         );
     }
 

@@ -1,5 +1,5 @@
 use crate::admission::{Admission, Need, Slot};
-use crate::{Error, Result, RuntimeConfig, Sandbox, SandboxConfig, SandboxId};
+use crate::{DiskMode, Error, Result, RuntimeConfig, Sandbox, SandboxConfig, SandboxId};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,10 +15,109 @@ use std::{
 pub(crate) struct Inner {
     pub config: RuntimeConfig,
     pub admission: Arc<Admission>,
+    pub disk: Arc<crate::disk_space::DiskGuard>,
+    pub clones: std::sync::Mutex<Option<bool>>,
     pub _lock: File,
     pub authority: Option<Arc<crate::secret_https::Authority>>,
+    pub disk_mode: DiskMode,
+    pub bases: crate::bases::Bases,
 }
 impl Inner {
+    fn uses_bases(&self) -> bool {
+        matches!(self.disk_mode, DiskMode::Reflink | DiskMode::Layer)
+    }
+
+    fn pinned(&self, source: &Path) -> bool {
+        source.starts_with(self.config.state_dir.join("snapshots"))
+    }
+
+    fn copy_claimed(
+        &self,
+        copy: crate::disk_copy::CopyHook,
+        source: &Path,
+        target: &Path,
+        spare: u64,
+    ) -> Result<u64> {
+        let directory = target.parent().unwrap_or(Path::new("/"));
+        let clones = self.clones();
+        let claim = self.disk.claim_leaving(
+            crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, clones)?,
+            spare,
+        )?;
+        claim.writing_into(directory);
+        self.copy_into(&claim, copy, source, target, clones)
+    }
+
+    fn link_or_copy(
+        &self,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+        base: &Path,
+        target: &Path,
+    ) -> Result<()> {
+        match link(base, target) {
+            Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                self.copy_claimed(crate::disk_copy::copy_disk, base, target, 0)?;
+                std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o400))?;
+                File::open(target)?.sync_all()?;
+                Ok(())
+            }
+            result => Ok(result?),
+        }
+    }
+
+    fn place_disk(
+        &self,
+        source: &Path,
+        directory: &Path,
+        digest: Option<&str>,
+        copy: crate::disk_copy::CopyHook,
+    ) -> Result<Disk> {
+        let raw = directory.join("root.raw");
+        let verify = |path: &Path| match digest {
+            Some(digest) if hash_file(path)? != digest => Err(Error::Integrity),
+            _ => Ok(()),
+        };
+        let mut build = |from: &Path, to: &Path| self.copy_claimed(copy, from, to, 0);
+        match self.disk_mode {
+            DiskMode::Layer => {
+                let place = |base: &Path| -> Result<Disk> {
+                    let _claim = self.disk.claim(0)?;
+                    let linked = directory.join(crate::layer::BASE_FILE);
+                    self.link_or_copy(|from, to| std::fs::hard_link(from, to), base, &linked)?;
+                    crate::layer::create(
+                        &directory.join(crate::layer::LAYER_FILE),
+                        std::fs::metadata(&linked)?.len(),
+                    )?;
+                    Ok(Disk::Layer)
+                };
+                if self.pinned(source) {
+                    verify(source)?;
+                    return place(source);
+                }
+                self.bases.with_base(source, &mut build, |base| {
+                    if let Some(digest) = digest {
+                        self.bases.verify(base, digest)?;
+                    }
+                    place(base)
+                })
+            }
+            DiskMode::Reflink if !self.pinned(source) => {
+                self.bases.with_base(source, &mut build, |base| {
+                    if let Some(digest) = digest {
+                        self.bases.verify(base, digest)?;
+                    }
+                    self.copy_claimed(crate::disk_copy::copy_disk, base, &raw, 0)?;
+                    Ok(Disk::Raw)
+                })
+            }
+            _ => {
+                self.copy_claimed(copy, source, &raw, 0)?;
+                verify(&raw)?;
+                Ok(Disk::Raw)
+            }
+        }
+    }
+
     pub(crate) fn validate_secrets(&self, config: &SandboxConfig) -> Result<()> {
         if config.secrets.is_empty() {
             return Ok(());
@@ -30,10 +129,37 @@ impl Inner {
             .ok_or_else(|| Error::InvalidInput("runtime has no host secret store".into()))?;
         let crate::Network::HttpConnect(policy) = &config.network else {
             return Err(Error::InvalidInput(
-                "network secrets require an HTTPS proxy policy".into(),
+                "a sandbox with secrets needs an open or allowlist network; remove its secrets or change its network".into(),
             ));
         };
         store.validate_bindings(&config.secrets, policy)
+    }
+
+    pub(crate) fn clones(&self) -> bool {
+        let mut known = self
+            .clones
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.is_none() {
+            *known = crate::disk_copy::clones_in(&self.config.state_dir.join("sandboxes"));
+        }
+        known.unwrap_or(false)
+    }
+
+    pub(crate) fn copy_into(
+        &self,
+        claim: &crate::DiskClaim,
+        copy: crate::disk_copy::CopyHook,
+        source: &Path,
+        target: &Path,
+        clones: bool,
+    ) -> Result<u64> {
+        let directory = target.parent().unwrap_or(Path::new("/"));
+        let estimated = crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, clones)?;
+        let full = crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, false)?;
+        copy(source, target, &mut || {
+            claim.grow(full.saturating_sub(estimated))
+        })
     }
 
     pub(crate) fn slot(&self, need: Need, reservation: Option<Reservation>) -> Result<Slot> {
@@ -122,6 +248,53 @@ pub(crate) struct Manifest {
     pub id: SandboxId,
     pub config: SandboxConfig,
     pub clean: bool,
+    #[serde(default)]
+    pub disk: Disk,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Disk {
+    #[default]
+    Raw,
+    Layer,
+}
+
+impl Disk {
+    fn manifest_version(self) -> u32 {
+        match self {
+            Disk::Raw => 2,
+            Disk::Layer => 3,
+        }
+    }
+
+    pub(crate) fn worker(self, directory: &Path) -> (PathBuf, kumoba_protocol::DiskFormat) {
+        match self {
+            Disk::Raw => (directory.join("root.raw"), kumoba_protocol::DiskFormat::Raw),
+            Disk::Layer => (
+                directory.join(crate::layer::LAYER_FILE),
+                kumoba_protocol::DiskFormat::Qcow2 {
+                    backing: directory.join(crate::layer::BASE_FILE),
+                },
+            ),
+        }
+    }
+}
+
+fn disk_mode(requested: Option<DiskMode>, bases: &Path) -> Result<DiskMode> {
+    if requested == Some(DiskMode::Copy) {
+        return Ok(DiskMode::Copy);
+    }
+    let reflinks = crate::disk_copy::clones_in(bases).unwrap_or(false);
+    match requested {
+        Some(DiskMode::Reflink) if !reflinks => Err(Error::InvalidInput(
+            "the state directory's filesystem cannot clone files".into(),
+        )),
+        Some(mode) => Ok(mode),
+        None if reflinks => Ok(DiskMode::Reflink),
+        None if cfg!(target_os = "linux") => Ok(DiskMode::Layer),
+        None => Ok(DiskMode::Copy),
+    }
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SnapshotManifest {
@@ -158,6 +331,18 @@ impl Runtime {
         let lock = locked(&config.state_dir.join("owner.lock"))?;
         private_dir(&config.state_dir.join("sandboxes"))?;
         private_dir(&config.state_dir.join("snapshots"))?;
+        let clones = std::sync::Mutex::new(crate::disk_copy::clones_in(
+            &config.state_dir.join("sandboxes"),
+        ));
+        let disk =
+            crate::disk_space::DiskGuard::new(config.state_dir.clone(), config.min_free_disk_bytes);
+        let bases = config.state_dir.join("bases");
+        if let Err(Error::InvalidInput(message)) = private_dir(&bases) {
+            return Err(Error::InvalidInput(message));
+        }
+        let disk_mode = disk_mode(config.disk_mode, &bases)?;
+        let bases = crate::bases::Bases::new(bases);
+        let _ = bases.collect();
         let trash = config.state_dir.join("trash");
         private_dir(&trash)?;
         for entry in std::fs::read_dir(&trash)? {
@@ -184,8 +369,12 @@ impl Runtime {
             inner: Arc::new(Inner {
                 config,
                 admission,
+                disk,
+                clones,
                 _lock: lock,
                 authority,
+                disk_mode,
+                bases,
             }),
         })
     }
@@ -213,6 +402,68 @@ impl Runtime {
         Ok(Reservation { slot })
     }
 
+    pub fn disk_space(&self) -> std::io::Result<crate::DiskSpace> {
+        self.inner.disk.space()
+    }
+
+    pub fn min_free_disk_bytes(&self) -> u64 {
+        self.inner.disk.min_free_bytes()
+    }
+
+    pub fn claim_disk(&self, bytes: u64) -> Result<crate::DiskClaim> {
+        self.inner.disk.claim(bytes)
+    }
+
+    pub fn disk_mode(&self) -> DiskMode {
+        self.inner.disk_mode
+    }
+
+    pub fn collect_bases(&self) -> Result<()> {
+        self.inner.bases.collect()
+    }
+
+    pub fn base_ready(&self, image: &Path) -> Option<bool> {
+        let source = std::fs::canonicalize(image).ok()?;
+        (self.inner.uses_bases() && !is_machine(&source) && source.is_file())
+            .then(|| self.inner.pinned(&source) || self.inner.bases.ready(&source))
+    }
+
+    pub async fn prepare_base(&self, image: &Path, spare_bytes: u64) -> Result<()> {
+        let inner = self.inner.clone();
+        let image = image.to_path_buf();
+        let (done, result) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("kumoba-base".into())
+            .spawn(move || {
+                let prepared =
+                    std::fs::canonicalize(&image)
+                        .map_err(Error::from)
+                        .and_then(|source| {
+                            if !inner.uses_bases() || is_machine(&source) || inner.pinned(&source) {
+                                return Ok(());
+                            }
+                            inner.bases.with_base(
+                                &source,
+                                &mut |from, to| {
+                                    inner.copy_claimed(
+                                        crate::disk_copy::copy_disk,
+                                        from,
+                                        to,
+                                        spare_bytes,
+                                    )
+                                },
+                                |_| Ok(()),
+                            )
+                        });
+                let _ = done.send(prepared);
+            })?;
+        result.await.map_err(|_| {
+            Error::Io(std::io::Error::other(
+                "preparing the shared disk stopped unexpectedly",
+            ))
+        })?
+    }
+
     pub fn capacity(&self) -> Capacity {
         let usage = self.inner.admission.usage();
         Capacity {
@@ -230,17 +481,15 @@ impl Runtime {
         config: SandboxConfig,
         digest: Option<String>,
     ) -> Result<Sandbox> {
-        self.create_verified_with_copy(config, digest, |source, target| {
-            crate::disk_copy::copy_disk(source, target)
-        })
-        .await
+        self.create_verified_with_copy(config, digest, crate::disk_copy::copy_disk)
+            .await
     }
 
     pub(crate) async fn create_verified_with_copy(
         &self,
         mut config: SandboxConfig,
         digest: Option<String>,
-        copy: fn(&Path, &Path) -> std::io::Result<u64>,
+        copy: crate::disk_copy::CopyHook,
     ) -> Result<Sandbox> {
         config.validate()?;
         self.inner.validate_secrets(&config)?;
@@ -271,28 +520,42 @@ impl Runtime {
                 .prefix(".creating-")
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in(&parent)?;
-            if machine {
+            let disk = if machine {
+                let sources: Vec<PathBuf> =
+                    MACHINE_FILES.iter().map(|name| source.join(name)).collect();
+                let clones = inner.clones();
+                let claim = inner
+                    .disk
+                    .claim(crate::disk_copy::bytes_needed(&sources, &parent, clones)?)?;
+                claim.writing_into(staging.path());
                 for name in MACHINE_FILES {
-                    copy(&source.join(name), &staging.path().join(name))?;
+                    inner.copy_into(
+                        &claim,
+                        copy,
+                        &source.join(name),
+                        &staging.path().join(name),
+                        clones,
+                    )?;
                 }
+                Disk::Raw
             } else {
-                copy(&source, &staging.path().join("root.raw"))?;
-            }
-            if let Some(digest) = digest
-                && hash_file(&staging.path().join("root.raw"))? != digest
+                inner.place_disk(&source, staging.path(), digest.as_deref(), copy)?
+            };
+            let (written, _) = disk.worker(staging.path());
+            if machine
+                && let Some(digest) = digest
+                && hash_file(&written)? != digest
             {
                 return Err(Error::Integrity);
             }
-            std::fs::set_permissions(
-                staging.path().join("root.raw"),
-                std::fs::Permissions::from_mode(0o600),
-            )?;
-            File::open(staging.path().join("root.raw"))?.sync_all()?;
+            std::fs::set_permissions(&written, std::fs::Permissions::from_mode(0o600))?;
+            File::open(&written)?.sync_all()?;
             let manifest = Manifest {
-                version: 2,
+                version: disk.manifest_version(),
                 id,
                 config,
                 clean: true,
+                disk,
             };
             save_manifest(staging.path(), &manifest)?;
             let directory = parent.join(id.to_string());
@@ -314,9 +577,14 @@ impl Runtime {
         let lock = locked(&directory.join("disk.lock"))?;
         let manifest: Manifest =
             serde_json::from_reader(File::open(directory.join("manifest.json"))?)?;
-        if manifest.version != 2 || manifest.id != id {
+        if manifest.id != id || !matches!(manifest.version, 2 | 3) {
             return Err(Error::InvalidInput(
                 "incompatible sandbox manifest; protocol v2 requires a rebuilt image".into(),
+            ));
+        }
+        if manifest.version != manifest.disk.manifest_version() {
+            return Err(Error::InvalidInput(
+                "the sandbox manifest does not match its disk".into(),
             ));
         }
         manifest.config.validate()?;
@@ -410,7 +678,8 @@ impl Runtime {
 
 pub(crate) fn snapshot(
     inner: Arc<Inner>,
-    source: &Path,
+    directory: &Path,
+    disk: Disk,
     config: SandboxConfig,
 ) -> Result<Snapshot> {
     let parent = inner.config.state_dir.join("snapshots");
@@ -419,7 +688,31 @@ pub(crate) fn snapshot(
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(&parent)?;
     let target = temp.path().join("root.raw");
-    crate::disk_copy::copy_disk(source, &target)?;
+    match disk {
+        Disk::Raw => {
+            inner.copy_claimed(
+                crate::disk_copy::copy_disk,
+                &directory.join("root.raw"),
+                &target,
+                0,
+            )?;
+        }
+        Disk::Layer => {
+            let layer = directory.join(crate::layer::LAYER_FILE);
+            let base = directory.join(crate::layer::BASE_FILE);
+            let clones = inner.clones();
+            let layer_bytes = std::os::unix::fs::MetadataExt::blocks(&std::fs::metadata(&layer)?)
+                .saturating_mul(512);
+            let claim = inner.disk.claim(
+                crate::disk_copy::bytes_needed(std::slice::from_ref(&base), &parent, clones)?
+                    .saturating_add(layer_bytes),
+            )?;
+            claim.writing_into(temp.path());
+            crate::layer::flatten(&layer, &base, &target, |from, to| {
+                inner.copy_into(&claim, crate::disk_copy::copy_disk, from, to, clones)
+            })?;
+        }
+    }
     File::open(&target)?.sync_all()?;
     let manifest = SnapshotManifest {
         version: 2,
@@ -503,4 +796,45 @@ pub(crate) fn remove_trash(path: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[tokio::test]
+    async fn a_base_on_another_filesystem_is_copied_instead_of_linked() {
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let mut config = RuntimeConfig::new(
+            "/usr/bin/false",
+            "/usr/bin/false",
+            "/usr/bin/false",
+            root.path().join("state"),
+        );
+        config.disk_mode = Some(DiskMode::Layer);
+        let runtime = Runtime::open(config).await.unwrap();
+        let base = root.path().join("base.raw");
+        std::fs::write(&base, b"shared disk").unwrap();
+        let target = root.path().join("linked.raw");
+        let cross_device = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::EXDEV));
+        runtime
+            .inner
+            .link_or_copy(cross_device, &base, &target)
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"shared disk");
+        let copied = std::fs::metadata(&target).unwrap();
+        assert_ne!(copied.ino(), std::fs::metadata(&base).unwrap().ino());
+        assert_eq!(copied.permissions().mode() & 0o777, 0o400);
+        let denied = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        assert!(
+            runtime
+                .inner
+                .link_or_copy(denied, &base, &root.path().join("other.raw"))
+                .is_err()
+        );
+    }
 }

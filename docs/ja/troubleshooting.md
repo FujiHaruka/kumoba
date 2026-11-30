@@ -46,9 +46,9 @@ kumobadがループバック以外のアドレスで待ち受けるのはTLSの�
 
 `invalid peer certificate: UnknownIssuer`(TypeScript SDKでは`unable to verify the first certificate`)は、クライアントがデーモンの証明書を信頼していないという意味です。署名したCAを`KUMOBA_CA_FILE`に指定します。証明書に含まれない名前やアドレスで接続したときも同じように失敗します。`CertificateRequired`や`UnknownCA`は、デーモンがクライアント証明書を求めているという意味です。`KUMOBAD_TLS_CLIENT_CA`のCAが署名した証明書と鍵を、`KUMOBA_CERT_FILE`と`KUMOBA_KEY_FILE`に指定します。kumobadは拒否したハンドシェイクを`tls_refused`として記録します。記録は10秒に1行までで、`suppressed`は前の行から記録しなかった拒否の数です。
 
-## `stop the sandbox before changing its network`と表示される
+## `the sandbox started with its network blocked; stop it to turn the network on`と表示される
 
-ネットワークの設定は起動時に適用されます。`kumoba stop <id>`、`kumoba update`、`kumoba start <id>`の順に実行してください。
+ネットワークを`blocked`にして起動したサンドボックスにはエグレスプロキシがないため、起動中にネットワークを有効にできません。`kumoba stop <id>`、`kumoba update`、`kumoba start <id>`の順に実行してください。それ以外のネットワークの変更は、起動中のサンドボックスにもすぐに適用されます。0.10以前のkumobadは、起動中のサンドボックスへのネットワークの変更をすべて`stop the sandbox before changing its network`で拒否します。
 
 ## `this sandbox's image has no shell support`と表示される
 
@@ -85,6 +85,14 @@ macOS サンドボックスで `kumoba desktop` を実行すると、`the live v
 貼り付け、コピー、US 配列にない文字の入力には、サンドボックスのデスクトップに誰かがログインしている必要があります。ログイン前は何も起きず、`~/.kumoba/state/runtime/sandboxes/<id>/worker.log` に `nobody is signed in to the sandbox's desktop` と記録されます。
 
 ページが開いて macOS のログイン画面が表示される場合、それがサンドボックスの画面です。まだ誰もログインしていません。`~/.kumoba/images/macos/password` のパスワードで `kumoba` としてログインしてください。
+
+## サンドボックスの作成に数分かかる
+
+kumobad がイメージをコピーしています。`kumoba info` で `diskMode` と、イメージごとの `baseReady` を確認してください。`diskMode` が `layer` か `reflink` で `baseReady` が `false` のときは、イメージの現在の版の共有コピーがまだありません。kumobad は起動後とイメージが変わった後にバックグラウンドで作り、それより先に来た作成はその場で作ります。以降の作成はミリ秒で終わります。共有コピーがいつまでもできないときは、kumobad のログに理由が出ます。`neededMib`、`freeMib`、`minFreeMib` を含む `base_skipped` の行は、コピーすると空きが `minFreeMib`（`KUMOBAD_MIN_FREE_DISK_MIB` に、作成と動作中のサンドボックスのための 2 GiB を足した値）を下回ることを示すので、ディスクの空きを増やしてください（次の項目を参照）。`base_failed` の行にはエラーが入ります。`diskMode` が `copy` のときは、作成のたびにイメージ全体をコピーします。レイヤーを使うには `KUMOBAD_DISK_MODE=copy` を外してください。
+
+## `not enough free disk`（507 `disk_full`）になる
+
+作成、起動つきの作成、`kumoba run` のいずれかが、`KUMOBAD_STATE_DIR` の空き容量を `KUMOBAD_MIN_FREE_DISK_MIB` より少なくするか、イメージのコピーがそもそも入りきりません。kumobad は何もコピーする前に断るので、途中まで書かれたものは残りません。429 と違って時間がたっても解消しないため、TypeScript SDK は再試行できないエラーとして扱います。`kumoba capacity` の `disk.freeBytes` で空き容量を、`disk.stoppedSandboxBytes` で停止中のサンドボックスが使っている容量を確認できます。不要なサンドボックスを削除するか、`kumoba prune-stopped --older-than-ms 86400000 --dry-run` で 1 日以上前に止まったサンドボックスとその容量を確認し、`--dry-run` を外して削除してください。Linux では、状態ディレクトリを reflink に対応したファイルシステム（Btrfs、または `reflink=1` で作った XFS）に置くと、コピーにほとんど容量を使いません。
 
 ## `running sandbox capacity exhausted`（429 `capacity`）になる
 

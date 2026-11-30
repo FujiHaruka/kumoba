@@ -61,6 +61,7 @@ struct Running {
     upload_available: bool,
     os: String,
     desktop: Option<crate::DesktopInfo>,
+    egress: Option<crate::egress::PolicySwitch>,
 }
 impl Running {
     fn request_kill(&mut self) {
@@ -188,6 +189,12 @@ impl Sandbox {
     pub fn take_exit(&mut self) -> Option<crate::VmExit> {
         self.last_exit.take()
     }
+    pub fn disk_bytes(&self) -> Result<u64> {
+        if matches!(self.phase, Phase::Deleted) {
+            return Ok(0);
+        }
+        Ok(crate::disk_space::directory_bytes(&self.directory)?)
+    }
     pub fn worker_log_modified(&self) -> Option<std::time::SystemTime> {
         std::fs::metadata(self.directory.join("worker.log"))
             .and_then(|metadata| metadata.modified())
@@ -271,11 +278,19 @@ impl Sandbox {
                 (Some(path), Some(broker))
             }
         };
+        let (disk, disk_format) = self.manifest.disk.worker(&self.directory);
+        if let kumoba_protocol::DiskFormat::Qcow2 { backing } = &disk_format
+            && !self.manifest.clean
+        {
+            let (layer, base) = (disk.clone(), backing.clone());
+            tokio::task::spawn_blocking(move || crate::layer::repair(&layer, &base)).await??;
+        }
+        let egress = broker.as_ref().map(crate::egress::Broker::policy);
         let worker = WorkerConfig {
             version: VERSION,
             library: self.inner.config.library.clone(),
             firmware: self.inner.config.firmware.clone(),
-            disk: self.directory.join("root.raw"),
+            disk,
             socket: socket.clone(),
             egress_socket,
             console: "/dev/null".into(),
@@ -284,6 +299,7 @@ impl Sandbox {
             lock_fd: self.lock.as_raw_fd(),
             mounts: self.manifest.config.mounts.clone(),
             machine,
+            disk_format,
         };
         self.manifest.clean = false;
         save_manifest(&self.directory, &self.manifest)?;
@@ -371,6 +387,7 @@ impl Sandbox {
             upload_available: false,
             os: "linux".into(),
             desktop: None,
+            egress,
         }));
         let Phase::Running(vm) = &mut self.phase else {
             unreachable!()
@@ -475,16 +492,38 @@ impl Sandbox {
 
     pub fn set_network(&mut self, network: Network) -> Result<()> {
         self.available()?;
-        if self.state()? != State::Stopped {
-            return Err(Error::Busy);
-        }
+        let live = match (self.state()?, &self.phase) {
+            (State::Stopped, _) => None,
+            (State::Running, Phase::Running(vm)) => match (&vm.egress, &network) {
+                (Some(egress), _) => Some(egress.clone()),
+                (None, Network::Disabled) => None,
+                (None, Network::HttpConnect(_)) => return Err(Error::NetworkOff),
+            },
+            _ => return Err(Error::Busy),
+        };
         let mut next = self.manifest.config.clone();
         next.network = network;
-        next.validate()?;
+        if live.is_some() && matches!(next.network, Network::Disabled) {
+            let mut check = next.clone();
+            check.secrets.clear();
+            check.validate()?;
+        } else {
+            next.validate()?;
+            if live.is_some() {
+                self.inner.validate_secrets(&next)?;
+            }
+        }
+        let policy = match &next.network {
+            Network::HttpConnect(policy) => Some(policy.clone()),
+            Network::Disabled => None,
+        };
         let previous = std::mem::replace(&mut self.manifest.config, next);
         if let Err(error) = save_manifest(&self.directory, &self.manifest) {
             self.manifest.config = previous;
             return Err(error);
+        }
+        if let Some(live) = live {
+            live.set(policy);
         }
         Ok(())
     }
@@ -902,12 +941,13 @@ impl Sandbox {
         let guard = CopyGuard(self.copying.clone());
         let lock = self.lock.try_clone()?;
         let inner = self.inner.clone();
-        let source = self.directory.join("root.raw");
+        let directory = self.directory.clone();
+        let disk = self.manifest.disk;
         let config = self.manifest.config.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let _lock = lock;
-            crate::runtime::snapshot(inner, &source, config)
+            crate::runtime::snapshot(inner, &directory, disk, config)
         })
         .await?
     }
@@ -966,6 +1006,7 @@ pub(crate) async fn connect_guest(socket: &std::path::Path, port: u16) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HttpConnectPolicy;
     use kumoba_protocol::ExecEvent;
     use tokio::io::AsyncReadExt;
 
@@ -992,10 +1033,177 @@ mod tests {
                 upload_available: false,
                 os: "linux".into(),
                 desktop: None,
+                egress: None,
             },
             killed,
             exit: exit_tx,
         }
+    }
+
+    async fn connect_status(path: &std::path::Path, target: &str) -> String {
+        let mut client = UnixStream::connect(path).await.unwrap();
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut status = [0u8; 12];
+        client.read_exact(&mut status).await.unwrap();
+        String::from_utf8(status.to_vec()).unwrap()
+    }
+
+    fn saved_network(sandbox: &Sandbox) -> Network {
+        let manifest: Manifest =
+            serde_json::from_reader(File::open(sandbox.directory.join("manifest.json")).unwrap())
+                .unwrap();
+        manifest.config.network
+    }
+
+    #[tokio::test]
+    async fn a_started_sandbox_takes_a_new_network_policy_in_place() {
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"image").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let runtime = crate::Runtime::open(crate::RuntimeConfig::new(
+            &exe,
+            &exe,
+            &exe,
+            state.path().join("state"),
+        ))
+        .await
+        .unwrap();
+        let first =
+            HttpConnectPolicy::new([crate::EgressEndpoint::new("first.example", 443).unwrap()])
+                .unwrap();
+        let second = HttpConnectPolicy::allowlist(["second.example"]).unwrap();
+        let mut config = crate::SandboxConfig::new(&image);
+        config.network = Network::HttpConnect(first.clone());
+        let mut sandbox = runtime.create(config).await.unwrap();
+
+        let sockets = tempfile::tempdir().unwrap();
+        let path = sockets.path().join("egress.sock");
+        let mut broker = crate::egress::Broker::bind(&path, first, None, None, Arc::default())
+            .await
+            .unwrap();
+        let (host, _guest) = UnixStream::pair().unwrap();
+        let mut fake = running(host);
+        fake.vm.egress = Some(broker.policy());
+        sandbox.phase = Phase::Running(Box::new(fake.vm));
+        assert_eq!(
+            connect_status(&path, "second.example:443").await,
+            "HTTP/1.1 403"
+        );
+
+        sandbox
+            .set_network(Network::HttpConnect(second.clone()))
+            .unwrap();
+        assert_eq!(sandbox.state().unwrap(), State::Running);
+        assert_eq!(
+            saved_network(&sandbox),
+            Network::HttpConnect(second.clone())
+        );
+        assert_eq!(
+            connect_status(&path, "first.example:443").await,
+            "HTTP/1.1 403"
+        );
+        assert_ne!(
+            connect_status(&path, "second.example:443").await,
+            "HTTP/1.1 403"
+        );
+
+        sandbox.set_network(Network::Disabled).unwrap();
+        assert_eq!(saved_network(&sandbox), Network::Disabled);
+        assert_eq!(
+            connect_status(&path, "second.example:443").await,
+            "HTTP/1.1 403"
+        );
+
+        sandbox
+            .set_network(Network::HttpConnect(second.clone()))
+            .unwrap();
+        assert_ne!(
+            connect_status(&path, "second.example:443").await,
+            "HTTP/1.1 403"
+        );
+
+        let (host, _guest) = UnixStream::pair().unwrap();
+        let mut blocked = running(host);
+        blocked.vm.egress = None;
+        sandbox.phase = Phase::Running(Box::new(blocked.vm));
+        assert!(matches!(
+            sandbox.set_network(Network::HttpConnect(second.clone())),
+            Err(Error::NetworkOff)
+        ));
+        assert_eq!(saved_network(&sandbox), Network::HttpConnect(second));
+        sandbox.set_network(Network::Disabled).unwrap();
+        assert_eq!(saved_network(&sandbox), Network::Disabled);
+        sandbox.phase = Phase::Stopped;
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocking_a_started_sandbox_works_with_secrets_and_explains_itself_at_start() {
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"image").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let first =
+            HttpConnectPolicy::new([crate::EgressEndpoint::new("first.example", 443).unwrap()])
+                .unwrap();
+        let store = crate::SecretStore::new();
+        let secret = store
+            .create(
+                "token",
+                crate::SecretValue::new("token-value-123").unwrap(),
+                first.clone(),
+            )
+            .unwrap();
+        let mut runtime_config =
+            crate::RuntimeConfig::new(&exe, &exe, &exe, state.path().join("state"));
+        runtime_config.secret_store = Some(store);
+        let runtime = crate::Runtime::open(runtime_config).await.unwrap();
+        let mut config = crate::SandboxConfig::new(&image);
+        config.network = Network::HttpConnect(first.clone());
+        config.secrets = [("TOKEN".to_string(), secret.id)].into();
+        let mut sandbox = runtime.create(config).await.unwrap();
+
+        assert!(matches!(
+            sandbox.set_network(Network::Disabled),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(saved_network(&sandbox), Network::HttpConnect(first.clone()));
+
+        let sockets = tempfile::tempdir().unwrap();
+        let path = sockets.path().join("egress.sock");
+        let mut broker =
+            crate::egress::Broker::bind(&path, first.clone(), None, None, Arc::default())
+                .await
+                .unwrap();
+        let (host, _guest) = UnixStream::pair().unwrap();
+        let mut fake = running(host);
+        fake.vm.egress = Some(broker.policy());
+        sandbox.phase = Phase::Running(Box::new(fake.vm));
+
+        let elsewhere = HttpConnectPolicy::allowlist(["second.example"]).unwrap();
+        assert!(matches!(
+            sandbox.set_network(Network::HttpConnect(elsewhere)),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(saved_network(&sandbox), Network::HttpConnect(first.clone()));
+
+        sandbox.set_network(Network::Disabled).unwrap();
+        assert_eq!(saved_network(&sandbox), Network::Disabled);
+        assert_eq!(
+            connect_status(&path, "first.example:443").await,
+            "HTTP/1.1 403"
+        );
+
+        sandbox.phase = Phase::Stopped;
+        let Err(Error::InvalidInput(message)) = sandbox.start().await else {
+            panic!("a blocked sandbox with secrets must not start");
+        };
+        assert!(message.contains("remove its secrets"), "{message}");
+        broker.shutdown().await.unwrap();
     }
 
     async fn answer(guest: &mut UnixStream, event: ExecEvent) {

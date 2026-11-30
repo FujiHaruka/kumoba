@@ -36,6 +36,7 @@ aho-corasick.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["signal", "io-std", "test-util"] }
+imago = { version = "=0.2.3", features = ["sync-wrappers"] }
 
 [lints]
 workspace = true

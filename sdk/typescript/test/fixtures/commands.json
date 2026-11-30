@@ -395,6 +395,34 @@
     },
     {
       "in": {
+        "dryRun": "query",
+        "olderThanMs": "query"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "dryRun": {
+            "description": "List what would be deleted and the bytes it holds, deleting nothing",
+            "type": "boolean"
+          },
+          "olderThanMs": {
+            "description": "Only sandboxes stopped (or, if never started, created) at least this many milliseconds ago; 0 takes every stopped sandbox",
+            "type": "integer"
+          }
+        },
+        "required": ["olderThanMs"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "prune-stopped",
+      "output": "json",
+      "path": "/v1/sandboxes/prune-stopped",
+      "positional": [],
+      "rest": null,
+      "summary": "Delete stopped sandboxes and their disks, oldest first, to free disk space"
+    },
+    {
+      "in": {
         "id": "path"
       },
       "input": "none",
@@ -459,7 +487,7 @@
           "network": {
             "additionalProperties": false,
             "default": null,
-            "description": "Replace the network policy; the sandbox must be stopped",
+            "description": "Replace the network policy; on a started sandbox it applies at once and closes open connections it no longer allows",
             "properties": {
               "hosts": {
                 "default": [],
@@ -538,7 +566,8 @@
     },
     {
       "in": {
-        "id": "path"
+        "id": "path",
+        "ifIdleForMs": "query"
       },
       "input": "none",
       "inputSchema": {
@@ -546,6 +575,10 @@
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "ifIdleForMs": {
+            "description": "Stop only if the sandbox has no open operations and no activity for at least this many milliseconds, checked when the stop takes the sandbox; otherwise answer 409 not_idle and leave it running",
+            "type": "integer"
           }
         },
         "required": ["id"],

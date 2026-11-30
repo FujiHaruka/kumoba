@@ -25,6 +25,7 @@ export type FakeSandbox = {
   activeOperations?: number;
   openPreviews?: number;
   state: "started" | "stopped" | "destroyed";
+  bootedNetworkMode?: string;
   files: Map<string, Buffer>;
   secrets: { name: string; envVars: string[] }[];
 };
@@ -82,6 +83,7 @@ export type FakeKumobad = {
   listFilters: string[][];
   listLimits: (string | null)[];
   listIdle: [string | null, string | null][];
+  stopIdle: (string | null)[];
   listCap: number;
   downloadCut: { bytes: number; finish: "end" | "abort" | "hang" } | undefined;
   downloadsClosed: number;
@@ -94,8 +96,10 @@ export type FakeKumobad = {
   stalledClosed: number;
   maxRunning: number;
   maxRunningSource: unknown;
-  memory: { memoryMibInUse: number; memoryMibBudget?: number } | undefined;
+  capacityExtra: Record<string, unknown>;
   createRefusal: { status: number; body: unknown } | undefined;
+  pruneQueries: string[];
+  pruneReply: unknown;
   olderDaemon: boolean;
   draining: { strict: boolean } | undefined;
   createBodies: Record<string, unknown>[];
@@ -184,6 +188,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     listFilters: [],
     listLimits: [],
     listIdle: [],
+    stopIdle: [],
     listCap: Number.POSITIVE_INFINITY,
     downloadCut: undefined,
     downloadsClosed: 0,
@@ -196,8 +201,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     stalledClosed: 0,
     maxRunning: Number.POSITIVE_INFINITY,
     maxRunningSource: undefined,
-    memory: undefined,
+    capacityExtra: {},
     createRefusal: undefined,
+    pruneQueries: [],
+    pruneReply: { dryRun: false, sandboxes: [], freedBytes: 0 },
     olderDaemon: false,
     draining: undefined,
     createBodies: [],
@@ -314,8 +321,9 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           hostname: "kumoba-1",
           version: "0.9.0",
           guestProtocolVersion: 3,
+          diskMode: "layer",
           images: [
-            { name: "default", digest: `sha256:${"a".repeat(64)}` },
+            { name: "default", digest: `sha256:${"a".repeat(64)}`, baseReady: true },
             { name: "test", digest: null },
           ],
           platform: {
@@ -337,6 +345,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         });
         return;
       }
+      if (method === "POST" && url.pathname === "/v1/sandboxes/prune-stopped") {
+        fake.pruneQueries.push(url.search);
+        send(response, 200, fake.pruneReply);
+        return;
+      }
       if (url.pathname === "/v1/drain" && (method === "POST" || method === "DELETE")) {
         fake.draining =
           method === "POST" ? { strict: url.searchParams.get("strict") === "true" } : undefined;
@@ -351,7 +364,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           running: running(fake),
           maxRunning: fake.maxRunning,
           maxRunningSource: fake.maxRunningSource,
-          ...fake.memory,
+          ...fake.capacityExtra,
           draining: fake.draining !== undefined,
           drainStrict: fake.draining?.strict === true,
         });
@@ -394,6 +407,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           createdAtMs: Date.now() + counter,
           lastActivityAtMs: Date.now(),
           state: raw.start === true ? "started" : "stopped",
+          bootedNetworkMode: (input.network ?? { mode: "open" }).mode,
           files: new Map(),
           secrets: [],
         };
@@ -464,10 +478,15 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         if (patch.labels) sandbox.labels = patch.labels;
         if (patch.autoStopMinutes !== undefined) sandbox.autoStopMinutes = patch.autoStopMinutes;
         if (patch.network) {
-          if (sandbox.state === "started") {
+          if (
+            sandbox.state === "started" &&
+            sandbox.bootedNetworkMode === "blocked" &&
+            patch.network.mode !== "blocked"
+          ) {
             send(response, 409, {
               error: "conflict",
-              message: "stop the sandbox before changing its network",
+              message:
+                "the sandbox started with its network blocked; stop it to turn the network on",
             });
             return;
           }
@@ -494,7 +513,26 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         running(fake) >= fake.maxRunning
       ) {
         capacityExhausted(response);
+      } else if (method === "POST" && action === "stop" && url.searchParams.has("ifIdleForMs")) {
+        const idleForMs = Number(url.searchParams.get("ifIdleForMs"));
+        fake.stopIdle.push(url.searchParams.get("ifIdleForMs"));
+        if (
+          sandbox.state === "started" &&
+          ((sandbox.activeOperations ?? 0) > 0 || Date.now() - sandbox.lastActivityAtMs < idleForMs)
+        ) {
+          send(response, 409, {
+            error: "not_idle",
+            message:
+              "the sandbox has open operations or was active recently, so it was left running",
+          });
+        } else {
+          sandbox.state = "stopped";
+          send(response, 200, summary(sandbox));
+        }
       } else if (method === "POST" && (action === "start" || action === "stop")) {
+        if (action === "start" && sandbox.state !== "started") {
+          sandbox.bootedNetworkMode = sandbox.network.mode;
+        }
         sandbox.state = action === "start" ? "started" : "stopped";
         send(response, 200, summary(sandbox));
       } else if (method === "PUT" && action === "secrets") {

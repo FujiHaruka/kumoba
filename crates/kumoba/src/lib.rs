@@ -8,9 +8,13 @@ pub use kumoba_protocol::HostMount;
 pub use mounts::validate_host_mounts;
 mod platform;
 pub use platform::HostPlatform;
+mod bases;
 mod desktop;
 mod disk_copy;
+mod disk_space;
+pub use disk_space::{DiskClaim, DiskSpace, disk_space};
 mod egress;
+mod layer;
 pub use egress::{
     AccessDecision, AccessRecord, EgressConfig, PrivateAllow, PrivatePorts, UpstreamProxy,
 };
@@ -25,9 +29,9 @@ mod snapshot_image;
 pub use snapshot_image::{SnapshotImage, SnapshotImageInfo};
 
 pub use config::{
-    AccessSink, Command, ExecOutput, ExecSummary, ExitSink, GuestPath, Network, RuntimeConfig,
-    SANDBOX_MEMORY_MIB, SANDBOX_VCPUS, SandboxConfig, SandboxId, State, StopOutcome, Termination,
-    VmExit,
+    AccessSink, Command, DiskMode, ExecOutput, ExecSummary, ExitSink, GuestPath, Network,
+    RuntimeConfig, SANDBOX_MEMORY_MIB, SANDBOX_VCPUS, SandboxConfig, SandboxId, State, StopOutcome,
+    Termination, VmExit,
 };
 pub use runtime::{Capacity, MACHINE_FILES, MAX_RUNNING_LIMIT, Reservation, Runtime, Snapshot};
 pub use session::{Sandbox, Tunnel};
@@ -51,8 +55,21 @@ pub enum Error {
         "the sandbox needs {memory_mib} MiB of memory, more than this host's memory budget of {budget_mib} MiB"
     )]
     ExceedsHostMemory { memory_mib: u64, budget_mib: u64 },
+    #[error(
+        "not enough free disk: the copy needs {} MiB, {} MiB are free and {} MiB must stay free",
+        needed_bytes >> 20,
+        free_bytes >> 20,
+        min_free_bytes >> 20
+    )]
+    DiskFull {
+        needed_bytes: u64,
+        free_bytes: u64,
+        min_free_bytes: u64,
+    },
     #[error("sandbox has a pending disk operation")]
     Busy,
+    #[error("the sandbox started with its network blocked; stop it to turn the network on")]
+    NetworkOff,
     #[error("boot failed: {0}")]
     Boot(String),
     #[error("guest operation failed: {0}")]

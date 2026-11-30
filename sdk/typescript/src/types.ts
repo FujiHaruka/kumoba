@@ -87,6 +87,13 @@ export type MaxRunningSource =
       sandboxMib: number;
     };
 
+export type DiskUsage = {
+  freeBytes: number;
+  totalBytes: number;
+  stoppedSandboxBytes: number;
+  minFreeBytes: number;
+};
+
 export type Capacity = {
   running: number;
   maxRunning: number;
@@ -95,6 +102,7 @@ export type Capacity = {
   macosMaxRunning?: number | undefined;
   memoryMibInUse?: number | undefined;
   memoryMibBudget?: number | undefined;
+  disk?: DiskUsage | undefined;
   draining?: boolean | undefined;
   drainStrict?: boolean | undefined;
 };
@@ -108,8 +116,14 @@ export type HostInfo = {
   hostname: string;
   version: string;
   guestProtocolVersion: number;
+  diskMode?: "reflink" | "layer" | "copy" | undefined;
   /** `digest` is `sha256:<hex>` of the image's content, or `null` while it is being hashed. */
-  images: { name: string; kind?: "linux" | "macos" | undefined; digest: string | null }[];
+  images: {
+    name: string;
+    kind?: "linux" | "macos" | undefined;
+    digest: string | null;
+    baseReady?: boolean | undefined;
+  }[];
   platform: {
     os: string;
     arch: string;
@@ -127,6 +141,32 @@ export type HostInfo = {
   labels: Record<string, string>;
   draining?: boolean | undefined;
   drainStrict?: boolean | undefined;
+  disk?: DiskUsage | undefined;
+};
+
+export type PruneOptions = CallOptions & { olderThanMs: number; dryRun?: boolean };
+
+export type PrunedSandbox = {
+  id: string;
+  createdAt: Date;
+  stoppedAt?: Date;
+  bytes: number;
+};
+
+export type PruneResult = {
+  dryRun: boolean;
+  sandboxes: PrunedSandbox[];
+  freedBytes: number;
+};
+
+export type StopOptions = CallOptions & {
+  /**
+   * Stop only if the sandbox has no open operation and no activity for this many
+   * milliseconds when kumobad takes it, the test `list({ idle: true })` uses. Otherwise
+   * the call throws a `KumobaError` with code `not_idle`, which is not retryable, and the
+   * sandbox keeps running. kumobad 0.10 and earlier refuse it with `invalid_request`.
+   */
+  ifIdleForMs?: number;
 };
 
 export type ListOptions = CallOptions & {
@@ -144,7 +184,11 @@ export type ListOptions = CallOptions & {
 export type UpdateOptions = CallOptions & {
   labels?: Record<string, string>;
   autoStopMinutes?: number;
-  /** New network policy; only accepted while the sandbox is stopped, applied on the next start. */
+  /**
+   * New network policy. On a started sandbox it applies at once: new connections follow it and
+   * open connections it no longer allows are closed. A sandbox started with `"blocked"` must be
+   * stopped before its network can be turned on.
+   */
   network?: NetworkOption;
 };
 
@@ -251,7 +295,13 @@ export type DisplayInfo = { width: number; height: number };
  * What happened to a proxied connection. Newer daemons may report values this SDK does
  * not know yet; those come through as plain strings.
  */
-export type AccessDecision = "allowed" | "denied" | "failed" | "dropped" | (string & {});
+export type AccessDecision =
+  | "allowed"
+  | "denied"
+  | "failed"
+  | "revoked"
+  | "dropped"
+  | (string & {});
 
 /** One proxied connection attempt, as recorded by kumobad's egress broker. */
 export type AccessEntry = {
@@ -264,6 +314,7 @@ export type AccessEntry = {
    * `denied` covers allowlist misses and attempts at private or metadata addresses.
    * `failed` means the destination was allowed but could not be reached: the DNS lookup
    * failed or timed out, or the connection or the upstream proxy failed.
+   * `revoked` means it was allowed, then closed because the sandbox's network changed.
    * `dropped` is a marker, not a connection: `dropped` says how many records from this
    * sandbox were not kept because it exceeded 10000 per hour or the daemon fell behind.
    */

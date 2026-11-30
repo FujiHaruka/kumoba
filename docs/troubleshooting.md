@@ -58,9 +58,9 @@ Paste, copy and characters outside the US layout need someone signed in to the s
 
 If the page opens and shows the macOS login window, that is the sandbox's screen: nobody is logged in yet. Sign in as `kumoba` with the password in `~/.kumoba/images/macos/password`.
 
-## `stop the sandbox before changing its network`
+## `the sandbox started with its network blocked; stop it to turn the network on`
 
-Network changes apply at boot. Run `kumoba stop <id>`, then `kumoba update`, then `kumoba start <id>`.
+A sandbox started with network `blocked` has no egress proxy, so its network can't be turned on while it runs. Run `kumoba stop <id>`, then `kumoba update`, then `kumoba start <id>`. Any other network change applies to a started sandbox at once. A kumobad from 0.10 or earlier answers every network change on a started sandbox with `stop the sandbox before changing its network`.
 
 ## `this sandbox's image has no shell support`
 
@@ -86,9 +86,17 @@ The command left a process running in the background that still holds its output
 
 The reader of `kumoba exec` or `kumoba run` output closed early, as in `kumoba exec <id> -- cat big.log | head`. That's the normal status for a closed pipe.
 
+## Creating a sandbox takes minutes
+
+kumobad is copying the image. `kumoba info` shows `diskMode` and, for each image, `baseReady`. With `diskMode` `layer` or `reflink` and `baseReady: false`, kumobad has no shared copy of the image's current version yet: it makes one in the background after it starts and after the image changes, and a create that comes first makes it instead. Later creates take milliseconds. If the copy never appears, the kumobad log says why: a `base_skipped` line with `neededMib`, `freeMib` and `minFreeMib` means the copy would leave less free disk than `minFreeMib` (`KUMOBAD_MIN_FREE_DISK_MIB` plus 2 GiB kept for creates and running sandboxes), so free some space (see the next section); a `base_failed` line carries the error. With `diskMode` `copy`, every create copies the whole image; remove `KUMOBAD_DISK_MODE=copy` to use layers.
+
 ## `running sandbox capacity exhausted` (429 `capacity`)
 
 `KUMOBAD_MAX_RUNNING` sandboxes are already running or booting. A create that starts, `kumoba run` and the TypeScript SDK's `create()` refuse at once, before any disk is copied, so retrying costs little; the reply carries `Retry-After: 5`. Stop or delete a sandbox, raise `KUMOBAD_MAX_RUNNING` (with `auto`, lower `KUMOBAD_SANDBOX_MEMORY_MIB` or `KUMOBAD_RESERVED_MEMORY_MIB`), or pass `waitMs` (`--wait-ms` in the CLI) to wait for a free slot. `kumoba capacity` shows how many slots are in use. With `KUMOBAD_ADMIT_BY_MEMORY=1` the same 429 also means the new sandbox's `memoryMib` does not fit in what is left of the memory budget: `memoryMibInUse` and `memoryMibBudget` in `kumoba capacity` show how much is taken. Ask for less memory, stop a large sandbox, or lower `KUMOBAD_RESERVED_MEMORY_MIB`.
+
+## `not enough free disk` (507 `disk_full`)
+
+A create, a create with `start` or `kumoba run` would have left less free disk in `KUMOBAD_STATE_DIR` than `KUMOBAD_MIN_FREE_DISK_MIB`, or its copy of the image would not fit at all. kumobad refused it before copying anything, so nothing was left behind. Unlike 429 it does not clear by itself, and the TypeScript SDK marks it not retryable. `kumoba capacity` shows `disk.freeBytes` and `disk.stoppedSandboxBytes`, what stopped sandboxes hold. Delete sandboxes you no longer need, or run `kumoba prune-stopped --older-than-ms 86400000 --dry-run` to see which stopped sandboxes are older than a day and how much they hold, then again without `--dry-run` to delete them. On Linux, a filesystem with reflinks (Btrfs, or XFS made with `reflink=1`) for the state directory makes each copy nearly free.
 
 ## `running sandbox capacity exhausted` when starting a macOS sandbox
 
