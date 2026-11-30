@@ -73,6 +73,8 @@ kumoba list
 
 The SDK takes `cert` and `key` the same way it takes `ca`. A client without a certificate, or with one another CA signed, is refused during the TLS handshake, before kumobad reads the request, and kumobad logs `tls_refused` (at most once every 10 seconds, with a count of the refusals it left out). The token is still required.
 
+kumobad does not check certificate revocation lists. To revoke a client certificate, issue the clients you keep certificates from a new CA, point `KUMOBAD_TLS_CLIENT_CA` at that CA and restart kumobad. A revoked client still needs the token as well; if the token may have leaked along with the certificate, replace the token file and restart too.
+
 ## Open previews and the live view
 
 `expose` and `desktop` links point at `KUMOBAD_PREVIEW_URL`, here `https://sandboxes.example.com:7789`. A browser that opens them has to trust the certificate: with a private CA, add `ca.pem` to the browser's or the system's trusted certificates. The preview listener never asks for a client certificate, since browsers usually have none. Its links are signed, bound to one sandbox and port, and expire, so share them like passwords.
