@@ -23,7 +23,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 413 | `request_too_large` | The request body is over its limit: 1 MiB for a JSON body, 10 MiB for a preview |
 | 422 | `guest_error` | The command or file operation failed inside the VM, or the image lacks what the call needs, such as a desktop or shell support |
 | 426 | `upgrade_required` | A `shell` request without the `kumoba-shell.v1` upgrade |
-| 429 | `capacity` | `KUMOBAD_MAX_RUNNING` sandboxes are already running |
+| 429 | `capacity` | Every running slot is in use: `KUMOBAD_MAX_RUNNING` sandboxes are running or starting, or two macOS sandboxes already run. The reply carries `Retry-After: 5` |
 | 500 | `internal` | The daemon failed, such as a guest connection that broke |
 | 502 | `bad_gateway` | A preview's port or live view in the sandbox could not be reached, or sent a reply kumobad cannot read |
 | 504 | `gateway_timeout` | A preview's app sent no response headers within 30 s |
@@ -33,6 +33,12 @@ Earlier releases answered these three preview failures with `internal`. Later re
 ## Images
 
 `GET /v1/images` → `{"images": ["default", "test"]}`
+
+## Capacity
+
+`GET /v1/capacity` → `{"running": 3, "maxRunning": 4}`
+
+`running` counts the running slots in use: sandboxes that run, boot, or have a slot held for a create with `start` that is still copying its disk. `maxRunning` is `KUMOBAD_MAX_RUNNING`. On a Mac the reply also has `macosRunning` and `macosMaxRunning` for macOS sandboxes, which take a slot of each kind. Use it to wait or queue instead of creating blindly; the numbers can change before your next call, so a create can still answer 429.
 
 ## Sandboxes
 
@@ -48,13 +54,17 @@ Earlier releases answered these three preview failures with `internal`. Later re
   "memoryMib": 4096,
   "autoStopMinutes": 15,
   "autoDeleteMinutes": null,
-  "network": {"mode": "allowlist", "hosts": ["api.github.com"]}
+  "network": {"mode": "allowlist", "hosts": ["api.github.com"]},
+  "start": true,
+  "waitMs": 0
 }
 ```
 
 Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` holds exact host names and `*.domain` wildcards (which match subdomains, not the domain itself), reachable on ports 80 and 443. `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it. A `labels` key must not be empty or contain `:`, since a `label` filter could never match it; create, `PATCH` and `/v1/run` answer such a key with 400 `invalid_request`.
 
-The new sandbox is **stopped**. Returns a summary:
+Without `start` the new sandbox is **stopped**. With `"start": true` kumobad holds a running slot before it copies the image's disk, then boots the sandbox and answers once it has started. When no slot is free it answers 429 `capacity` at once, with nothing created. `waitMs` (only with `start`, at most 600000) waits up to that many milliseconds for a slot first; slots go to waiting requests in the order they asked. If the boot fails, or the client disconnects before the answer, kumobad deletes the sandbox, so a failed create with `start` leaves no disk behind. On a Mac a macOS sandbox can still fail its boot with 429 when VMs of other apps hold Apple's two-VM limit; that is only known once the VM starts. A kumobad from 0.8 or earlier answers `start` and `waitMs` with 400 `invalid_request` and the message `` unknown field `start` ``.
+
+Returns a summary, `"state": "started"` with `start` and `"stopped"` without:
 
 ```json
 {
@@ -68,7 +78,7 @@ The new sandbox is **stopped**. Returns a summary:
   "network": {"mode": "allowlist", "hosts": ["api.github.com"]},
   "createdAtMs": 1760000000000,
   "lastActivityAtMs": 1760000000000,
-  "state": "stopped"
+  "state": "started"
 }
 ```
 
@@ -81,7 +91,7 @@ The new sandbox is **stopped**. Returns a summary:
 
 ### Start and stop
 
-- `POST /v1/sandboxes/{id}/start` → summary with `"state": "started"`. Boots the VM and waits for the guest agent. While it boots, listing and getting the sandbox answer at once with `"state": "stopped"`; it reads `started` once the boot completes. Stopping or deleting it, or running a command in it, waits for the boot to finish first.
+- `POST /v1/sandboxes/{id}/start` → summary with `"state": "started"`. Boots the VM and waits for the guest agent. With no running slot free it answers 429 `capacity` at once. While it boots, listing and getting the sandbox answer at once with `"state": "stopped"`; it reads `started` once the boot completes. Stopping or deleting it, or running a command in it, waits for the boot to finish first.
 - `POST /v1/sandboxes/{id}/stop` → summary with `"state": "stopped"`. The disk is kept.
 
 Every exec, file or preview call counts as activity for auto-stop.
@@ -112,7 +122,7 @@ A bare `argv[0]` such as `python3` is looked up on the guest's `PATH` through `/
 
 ### One-shot
 
-`POST /v1/run` takes the exec fields plus the create fields (`image`, default `"default"`, `cpu`, `memoryMib`, `labels`, `network`). It creates a sandbox, starts it, streams the command's events exactly like exec, and deletes the sandbox when the command ends or the client disconnects, including a disconnect while the sandbox is still booting. The stream starts with `{"type":"sandbox","id":"..."}`. The sandbox's summary carries `"ephemeral": true` while it exists, and if kumobad stops during a run it deletes that sandbox when it starts again.
+`POST /v1/run` takes the exec fields plus the create fields (`image`, default `"default"`, `cpu`, `memoryMib`, `labels`, `network`, `waitMs`). Like a create with `start`, it holds a running slot before it copies the disk, so at the limit it answers 429 `capacity` at once. It creates a sandbox, starts it, streams the command's events exactly like exec, and deletes the sandbox when the command ends or the client disconnects, including a disconnect while the sandbox is still booting. The stream starts with `{"type":"sandbox","id":"..."}`. The sandbox's summary carries `"ephemeral": true` while it exists, and if kumobad stops during a run it deletes that sandbox when it starts again.
 
 ## Shell
 

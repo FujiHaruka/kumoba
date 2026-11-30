@@ -86,6 +86,10 @@ The command left a process running in the background that still holds its output
 
 The reader of `kumoba exec` or `kumoba run` output closed early, as in `kumoba exec <id> -- cat big.log | head`. That's the normal status for a closed pipe.
 
+## `running sandbox capacity exhausted` (429 `capacity`)
+
+`KUMOBAD_MAX_RUNNING` sandboxes are already running or booting. A create that starts, `kumoba run` and the TypeScript SDK's `create()` refuse at once, before any disk is copied, so retrying costs little; the reply carries `Retry-After: 5`. Stop or delete a sandbox, raise `KUMOBAD_MAX_RUNNING`, or pass `waitMs` (`--wait-ms` in the CLI) to wait for a free slot. `kumoba capacity` shows how many slots are in use.
+
 ## `running sandbox capacity exhausted` when starting a macOS sandbox
 
 Apple allows two macOS VMs running on a Mac at once, counting VMs from other apps such as UTM or Tart. Stop a macOS sandbox, or quit the other app's VM, and start again. See [Run macOS in a sandbox](/guide/macos#limits).

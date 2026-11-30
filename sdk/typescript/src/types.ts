@@ -60,6 +60,14 @@ export type CreateOptions = CallOptions & {
   user?: string;
   /** Boot the VM right away. Defaults to true. */
   start?: boolean;
+  waitMs?: number;
+};
+
+export type Capacity = {
+  running: number;
+  maxRunning: number;
+  macosRunning?: number | undefined;
+  macosMaxRunning?: number | undefined;
 };
 
 export type ListOptions = CallOptions & {

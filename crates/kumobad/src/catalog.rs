@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 pub enum Operation {
     Commands,
     Images,
+    Capacity,
     AccessLog,
     Create,
     List,
@@ -127,6 +128,17 @@ pub static SPECS: &[Spec] = &[
         rest: None,
     },
     Spec {
+        operation: Operation::Capacity,
+        name: "capacity",
+        summary: "Show how many running slots are in use and the limit",
+        method: Method::GET,
+        path: "/v1/capacity",
+        query: &[],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+    },
+    Spec {
         operation: Operation::Run,
         name: "run",
         summary: "Run one command in a fresh sandbox and delete it afterwards",
@@ -140,7 +152,7 @@ pub static SPECS: &[Spec] = &[
     Spec {
         operation: Operation::Create,
         name: "create",
-        summary: "Create a sandbox; it starts stopped",
+        summary: "Create a sandbox; it stays stopped unless start is set",
         method: Method::POST,
         path: "/v1/sandboxes",
         query: &[],

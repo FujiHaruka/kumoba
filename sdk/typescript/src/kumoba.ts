@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Api, toInfo } from "./api.js";
+import { Api, type CreateRequest, toInfo } from "./api.js";
 import { KumobaError } from "./errors.js";
 import {
   CLEANUP_TIMEOUT_MS,
@@ -17,6 +17,7 @@ import type {
   AccessEntry,
   AccessLogOptions,
   CallOptions,
+  Capacity,
   CreateOptions,
   ListOptions,
   RunOptions,
@@ -24,7 +25,7 @@ import type {
 } from "./types.js";
 
 export type OneShotOptions = RunOptions &
-  Pick<CreateOptions, "image" | "cpu" | "memoryMib" | "labels" | "network">;
+  Pick<CreateOptions, "image" | "cpu" | "memoryMib" | "labels" | "network" | "waitMs">;
 
 export type ListPage = { sandboxes: Sandbox[]; truncated: boolean };
 
@@ -93,6 +94,14 @@ function pemFile(
   }
 }
 
+function refusesStartOnCreate(error: unknown): boolean {
+  return (
+    error instanceof KumobaError &&
+    error.status === 400 &&
+    error.message.includes("unknown field `start`")
+  );
+}
+
 function kumobaHome(env: NodeJS.ProcessEnv): string {
   return env.KUMOBA_HOME ?? join(homedir(), ".kumoba");
 }
@@ -148,6 +157,7 @@ export class Kumoba {
   private readonly api: Api;
   private readonly defaultUser: string | undefined;
   private readonly publicUrl: string | null;
+  private createStarts = true;
 
   /**
    * With no options, connects to the kumobad that `KUMOBA_URL` names or, failing that,
@@ -181,6 +191,7 @@ export class Kumoba {
       ...(options.memoryMib !== undefined ? { memoryMib: options.memoryMib } : {}),
       ...(options.labels !== undefined ? { labels: options.labels } : {}),
       ...(options.network !== undefined ? { network: toNetwork(options.network) } : {}),
+      ...(options.waitMs !== undefined ? { waitMs: options.waitMs } : {}),
     };
     return collectRun((onEvent) => this.api.run(request, onEvent, options.signal), options);
   }
@@ -190,24 +201,37 @@ export class Kumoba {
     return withDeadline(options, (signal) => this.api.images(signal));
   }
 
+  async capacity(options: CallOptions = {}): Promise<Capacity> {
+    return withDeadline(options, (signal) => this.api.capacity(signal));
+  }
+
   /** Create a sandbox and, unless `start: false`, boot it. */
   async create(options: CreateOptions = {}): Promise<Sandbox> {
     return withDeadline(options, async (signal) => {
-      const summary = await this.api.create(
-        {
-          image: options.image ?? "default",
-          labels: options.labels ?? {},
-          cpu: options.cpu ?? 2,
-          memoryMib: options.memoryMib ?? 4096,
-          autoStopMinutes: options.autoStopMinutes ?? 15,
-          autoDeleteMinutes:
-            options.autoDeleteMinutes === undefined ? null : options.autoDeleteMinutes,
-          network: toNetwork(options.network),
-        },
-        signal
-      );
+      const request: CreateRequest = {
+        image: options.image ?? "default",
+        labels: options.labels ?? {},
+        cpu: options.cpu ?? 2,
+        memoryMib: options.memoryMib ?? 4096,
+        autoStopMinutes: options.autoStopMinutes ?? 15,
+        autoDeleteMinutes:
+          options.autoDeleteMinutes === undefined ? null : options.autoDeleteMinutes,
+        network: toNetwork(options.network),
+      };
+      const waitMs = options.waitMs !== undefined ? { waitMs: options.waitMs } : {};
+      const start = options.start ?? true;
+      if (start && this.createStarts) {
+        try {
+          const summary = await this.api.create({ ...request, start: true, ...waitMs }, signal);
+          return new Sandbox(this.context(options.user), toInfo(summary));
+        } catch (error) {
+          if (!refusesStartOnCreate(error)) throw error;
+          this.createStarts = false;
+        }
+      }
+      const summary = await this.api.create({ ...request, ...waitMs }, signal);
       const sandbox = new Sandbox(this.context(options.user), toInfo(summary));
-      if (options.start ?? true) {
+      if (start) {
         try {
           await sandbox.start({ signal });
         } catch (error) {

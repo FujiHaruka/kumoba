@@ -22,7 +22,7 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_TLS_CERT` | none | PEM certificate chain. With `KUMOBAD_TLS_KEY`, both TCP listeners speak TLS; the Unix socket stays plain. See [Run sandboxes on another machine](/guide/remote-daemon) |
 | `KUMOBAD_TLS_KEY` | none | PEM private key of that certificate |
 | `KUMOBAD_TLS_CLIENT_CA` | none | PEM CA certificates. The API listener then accepts only clients with a certificate one of them signed (mutual TLS). The token is still required, and previews take no client certificate |
-| `KUMOBAD_MAX_RUNNING` | `4` | Sandboxes running at once |
+| `KUMOBAD_MAX_RUNNING` | `4` | Sandboxes running or booting at once. A create with `start`, and `/v1/run`, take a slot before they copy the disk and answer 429 `capacity` at once when none is free; `GET /v1/capacity` reads the count |
 | `KUMOBAD_ALLOW_PRIVATE_HOSTS` | none | Intranet host names and IPv4 CIDRs sandboxes may reach |
 | `KUMOBAD_UPSTREAM_PROXY` | none | `http://[user:pass@]host[:port]` proxy for outbound traffic |
 | `KUMOBAD_NO_PROXY` | none | Host names reached directly instead of through the proxy |

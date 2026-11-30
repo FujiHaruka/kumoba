@@ -39,11 +39,20 @@ fn json_response(status: u16, value: Value) -> Response<Body> {
         .expect("static response headers")
 }
 
+const CAPACITY_RETRY_SECONDS: &str = "5";
+
 fn error_response(error: ApiError) -> Response<Body> {
-    json_response(
+    let mut response = json_response(
         error.status(),
         json!({"error": error.code(), "message": error.to_string()}),
-    )
+    );
+    if error.status() == 429 {
+        response.headers_mut().insert(
+            hyper::header::RETRY_AFTER,
+            hyper::header::HeaderValue::from_static(CAPACITY_RETRY_SECONDS),
+        );
+    }
+    response
 }
 
 fn stream_response(content_type: &str, receiver: mpsc::Receiver<Bytes>) -> Response<Body> {
@@ -186,6 +195,7 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
     match resolved.operation {
         Operation::Commands => Ok(json_response(200, crate::catalog::catalog())),
         Operation::Images => Ok(json_response(200, json!({"images": service.image_names()}))),
+        Operation::Capacity => Ok(json_response(200, capacity(service.runtime.capacity()))),
         Operation::AccessLog => {
             let params = query(&request);
             let now = crate::service::now_ms();
@@ -221,6 +231,15 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
         }
         Operation::Create => {
             let body: CreateRequest = read_json(request.into_body()).await?;
+            if body.start {
+                return launch(service, body, false, |_, summary| async move {
+                    Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+                })
+                .await;
+            }
+            if body.wait_ms > 0 {
+                return Err(ApiError::bad_request("waitMs needs start"));
+            }
             Ok(json_response(
                 200,
                 serde_json::to_value(service.create(body, false).await?).unwrap(),
@@ -711,11 +730,49 @@ async fn desktop(
 
 async fn run(service: Arc<Service>, body: RunRequest) -> ApiResult<Response<Body>> {
     let (create, exec_request) = body.split();
-    crate::model::check_label_keys(&create.labels).map_err(ApiError::bad_request)?;
+    launch(service, create, true, |service, summary| async move {
+        exec(service, &summary.meta.id, exec_request, true).await
+    })
+    .await
+}
+
+fn capacity(capacity: kumoba::Capacity) -> Value {
+    let mut value = json!({
+        "running": capacity.running,
+        "maxRunning": capacity.max_running,
+    });
+    if cfg!(target_os = "macos") {
+        value["macosRunning"] = capacity.macos_running.into();
+        value["macosMaxRunning"] = capacity.macos_max_running.into();
+    }
+    value
+}
+
+async fn launch<F, Fut>(
+    service: Arc<Service>,
+    create: CreateRequest,
+    ephemeral: bool,
+    then: F,
+) -> ApiResult<Response<Body>>
+where
+    F: FnOnce(Arc<Service>, crate::model::Summary) -> Fut + Send + 'static,
+    Fut: Future<Output = ApiResult<Response<Body>>> + Send,
+{
     let (mut reply, response) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let id = match service.create(create, true).await {
-            Ok(summary) => summary.meta.id,
+        let reserved = tokio::select! {
+            reserved = service.reserve(&create) => reserved,
+            () = reply.closed() => return,
+        };
+        let created = match reserved {
+            Ok(reservation) => service
+                .create(create, ephemeral)
+                .await
+                .map(|summary| (summary.meta.id, reservation)),
+            Err(error) => Err(error),
+        };
+        let (id, reservation) = match created {
+            Ok(created) => created,
             Err(error) => {
                 let _ = reply.send(Err(error));
                 return;
@@ -723,23 +780,35 @@ async fn run(service: Arc<Service>, body: RunRequest) -> ApiResult<Response<Body
         };
         let started = tokio::select! {
             started = async {
-                service.start(&id).await?;
-                exec(service.clone(), &id, exec_request, true).await
+                let summary = service.start_reserved(&id, reservation).await?;
+                then(service.clone(), summary).await
             } => Some(started),
             () = reply.closed() => None,
         };
         if !matches!(started, Some(Ok(_)))
             && let Err(error) = service.delete(&id).await
         {
-            crate::service::log("run_delete_failed", &id, Some(error));
+            let event = if ephemeral {
+                "run_delete_failed"
+            } else {
+                "create_delete_failed"
+            };
+            crate::service::log(event, &id, Some(error));
         }
-        if let Some(started) = started {
-            let _ = reply.send(started);
+        if let Some(started) = started
+            && reply.send(started).is_err()
+            && !ephemeral
+            && let Err(error) = service.delete(&id).await
+        {
+            crate::service::log("create_delete_failed", &id, Some(error));
         }
     });
-    response
-        .await
-        .unwrap_or_else(|_| Err(ApiError::Status(500, "the run stopped unexpectedly".into())))
+    response.await.unwrap_or_else(|_| {
+        Err(ApiError::Status(
+            500,
+            "the sandbox stopped starting unexpectedly".into(),
+        ))
+    })
 }
 
 struct EventWriter {
@@ -1941,13 +2010,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn run_deletes_its_sandbox_when_the_client_disconnects_during_boot() {
-        use http_body_util::{BodyExt, Full};
+    async fn connect(
+        service: Arc<crate::service::Service>,
+    ) -> (
+        hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        tokio::task::JoinHandle<hyper::Result<()>>,
+    ) {
         use hyper_util::rt::TokioIo;
-        let daemon = crate::testing::Daemon::new();
-        let runtime = daemon.runtime().await;
-        let service = daemon.service(runtime.clone()).await;
         let (server, client) = UnixStream::pair().unwrap();
         crate::listen::serve(
             server,
@@ -1956,17 +2025,44 @@ mod tests {
             super::Listener::Api,
             crate::listen::Limits::default(),
         );
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client))
             .await
             .unwrap();
-        let connection = tokio::spawn(connection);
-        let request = Request::post("/v1/run")
-            .header("authorization", "Bearer token")
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from_static(
-                br#"{"argv":["true"],"network":{"mode":"blocked"}}"#,
-            )))
-            .unwrap();
+        (sender, tokio::spawn(connection))
+    }
+
+    async fn reply(
+        sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        request: Request<Full<Bytes>>,
+    ) -> (u16, Option<String>, serde_json::Value) {
+        let response = sender.send_request(request).await.unwrap();
+        let status = response.status().as_u16();
+        let retry = response
+            .headers()
+            .get(hyper::header::RETRY_AFTER)
+            .map(|value| value.to_str().unwrap().to_string());
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, retry, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn sandbox_dirs(daemon: &crate::testing::Daemon) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(daemon.state_dir().join("sandboxes"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn leaves_no_sandbox_when_the_client_disconnects_during_boot(
+        path: &str,
+        body: &'static str,
+    ) {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime.clone()).await;
+        let (mut sender, connection) = connect(service).await;
+        let request = json_request("POST", path, body);
         let response = tokio::spawn(async move {
             let response = sender.send_request(request).await?;
             response.into_body().collect().await.map(|_| ())
@@ -1975,7 +2071,7 @@ mod tests {
         while runtime.list().await.unwrap().is_empty() {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "run never created a sandbox"
+                "{path} never created a sandbox"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1991,10 +2087,181 @@ mod tests {
         while !runtime.list().await.unwrap().is_empty() {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the sandbox outlived the disconnected run"
+                "the sandbox outlived the disconnected {path}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert_eq!(runtime.capacity().running, 0);
+    }
+
+    #[tokio::test]
+    async fn run_deletes_its_sandbox_when_the_client_disconnects_during_boot() {
+        leaves_no_sandbox_when_the_client_disconnects_during_boot(
+            "/v1/run",
+            r#"{"argv":["true"],"network":{"mode":"blocked"}}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn create_with_start_deletes_its_sandbox_when_the_client_disconnects_during_boot() {
+        leaves_no_sandbox_when_the_client_disconnects_during_boot(
+            "/v1/sandboxes",
+            r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn create_with_start_at_the_limit_is_refused_before_any_disk_is_copied() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_with(Duration::from_secs(60), 1).await;
+        let service = daemon.service(runtime.clone()).await;
+        let holder = service
+            .create(
+                serde_json::from_str(r#"{"image":"default"}"#).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        let _slot = runtime
+            .reserve(&kumoba::SandboxConfig::new(daemon.image()), Duration::ZERO)
+            .await
+            .unwrap();
+        std::fs::remove_file(daemon.image()).unwrap();
+        let before = sandbox_dirs(&daemon);
+        assert_eq!(before, std::slice::from_ref(&holder.meta.id));
+        let (mut sender, _connection) = connect(service).await;
+        for (path, body) in [
+            (
+                "/v1/sandboxes",
+                r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
+            ),
+            (
+                "/v1/run",
+                r#"{"argv":["true"],"network":{"mode":"blocked"}}"#,
+            ),
+        ] {
+            let begun = std::time::Instant::now();
+            let (status, retry, body) = reply(&mut sender, json_request("POST", path, body)).await;
+            assert!(begun.elapsed() < Duration::from_secs(1), "{path}");
+            assert_eq!(status, 429, "{path}: {body}");
+            assert_eq!(body["error"], "capacity", "{path}");
+            assert_eq!(retry.as_deref(), Some("5"), "{path}");
+            assert_eq!(sandbox_dirs(&daemon), before, "{path} left a disk behind");
+        }
+        let (status, retry, body) = reply(
+            &mut sender,
+            json_request(
+                "POST",
+                &format!("/v1/sandboxes/{}/start", holder.meta.id),
+                "",
+            ),
+        )
+        .await;
+        assert_eq!((status, retry.as_deref()), (429, Some("5")), "{body}");
+        assert_eq!(body["error"], "capacity");
+    }
+
+    #[tokio::test]
+    async fn capacity_counts_the_slots_in_use_against_the_limit() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_with(Duration::from_secs(60), 3).await;
+        let service = daemon.service(runtime.clone()).await;
+        let (mut sender, _connection) = connect(service).await;
+        let (status, _, body) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            (body["running"].clone(), body["maxRunning"].clone()),
+            (0.into(), 3.into())
+        );
+        let _slot = runtime
+            .reserve(&kumoba::SandboxConfig::new(daemon.image()), Duration::ZERO)
+            .await
+            .unwrap();
+        let (_, _, body) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(body["running"], 1);
+        assert_eq!(
+            body.get("macosRunning").is_some(),
+            cfg!(target_os = "macos")
+        );
+    }
+
+    #[tokio::test]
+    async fn create_with_start_waits_for_a_slot_when_asked() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_with(Duration::from_secs(60), 1).await;
+        let service = daemon.service(runtime.clone()).await;
+        let slot = runtime
+            .reserve(&kumoba::SandboxConfig::new(daemon.image()), Duration::ZERO)
+            .await
+            .unwrap();
+        let (mut sender, _connection) = connect(service).await;
+        let request = json_request(
+            "POST",
+            "/v1/sandboxes",
+            r#"{"image":"default","start":true,"waitMs":10000,"network":{"mode":"blocked"}}"#,
+        );
+        let waiting = tokio::spawn(async move { sender.send_request(request).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished());
+        assert!(
+            sandbox_dirs(&daemon).is_empty(),
+            "nothing is copied while waiting"
+        );
+        drop(slot);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while runtime.list().await.unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the waiting create never got the freed slot"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(runtime.capacity().running, 1);
+        waiting.abort();
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_wait_without_start_or_over_the_cap() {
+        for body in [
+            r#"{"image":"default","waitMs":1000}"#,
+            r#"{"image":"default","start":true,"waitMs":600001}"#,
+            r#"{"argv":["true"],"waitMs":600001}"#,
+        ] {
+            let path = if body.contains("argv") {
+                "/v1/run"
+            } else {
+                "/v1/sandboxes"
+            };
+            let (status, body) = api_error(json_request("POST", path, body)).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(
+                body["message"].as_str().unwrap().contains("waitMs"),
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_with_start_that_fails_to_boot_leaves_no_sandbox() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_booting_for(Duration::from_millis(300)).await;
+        let service = daemon.service(runtime.clone()).await;
+        let (mut sender, _connection) = connect(service).await;
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request(
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, 500, "{body}");
+        assert!(runtime.list().await.unwrap().is_empty());
+        assert!(sandbox_dirs(&daemon).is_empty());
+        assert_eq!(runtime.capacity().running, 0);
     }
 
     async fn api_error<B>(request: Request<B>) -> (u16, serde_json::Value)

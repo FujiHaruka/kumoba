@@ -33,6 +33,22 @@
       "summary": "List the images sandboxes can boot"
     },
     {
+      "in": {},
+      "input": "none",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "capacity",
+      "output": "json",
+      "path": "/v1/capacity",
+      "positional": [],
+      "rest": null,
+      "summary": "Show how many running slots are in use and the limit"
+    },
+    {
       "in": {
         "argv": "body",
         "cpu": "body",
@@ -43,7 +59,8 @@
         "memoryMib": "body",
         "network": "body",
         "timeoutMs": "body",
-        "user": "body"
+        "user": "body",
+        "waitMs": "body"
       },
       "input": "json",
       "inputSchema": {
@@ -135,6 +152,14 @@
             "default": null,
             "description": "Guest user to run as",
             "type": ["string", "null"]
+          },
+          "waitMs": {
+            "default": 0,
+            "description": "Wait up to this many milliseconds for a running slot (at most 600000)",
+            "format": "uint64",
+            "maximum": 600000,
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": ["argv"],
@@ -156,7 +181,9 @@
         "image": "body",
         "labels": "body",
         "memoryMib": "body",
-        "network": "body"
+        "network": "body",
+        "start": "body",
+        "waitMs": "body"
       },
       "input": "json",
       "inputSchema": {
@@ -229,6 +256,19 @@
               }
             },
             "type": "object"
+          },
+          "start": {
+            "default": false,
+            "description": "Also boot it; at the running limit this fails with capacity before any disk is copied",
+            "type": "boolean"
+          },
+          "waitMs": {
+            "default": 0,
+            "description": "With start, wait up to this many milliseconds for a running slot (at most 600000)",
+            "format": "uint64",
+            "maximum": 600000,
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": ["image"],
@@ -240,7 +280,7 @@
       "path": "/v1/sandboxes",
       "positional": [],
       "rest": null,
-      "summary": "Create a sandbox; it starts stopped"
+      "summary": "Create a sandbox; it stays stopped unless start is set"
     },
     {
       "in": {

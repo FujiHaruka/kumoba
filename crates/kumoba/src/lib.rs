@@ -25,7 +25,7 @@ pub use config::{
     AccessSink, Command, ExecOutput, ExecSummary, GuestPath, Network, RuntimeConfig, SandboxConfig,
     SandboxId, State, StopOutcome, Termination,
 };
-pub use runtime::{Runtime, Snapshot};
+pub use runtime::{Capacity, Reservation, Runtime, Snapshot};
 pub use session::{Sandbox, Tunnel};
 
 pub type Result<T> = std::result::Result<T, Error>;

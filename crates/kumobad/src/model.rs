@@ -50,7 +50,20 @@ pub struct CreateRequest {
     #[serde(default)]
     #[schemars(description = "Outbound network policy")]
     pub network: NetworkSpec,
+    #[serde(default)]
+    #[schemars(
+        description = "Also boot it; at the running limit this fails with capacity before any disk is copied"
+    )]
+    pub start: bool,
+    #[serde(default)]
+    #[schemars(
+        description = "With start, wait up to this many milliseconds for a running slot (at most 600000)",
+        range(max = 600_000)
+    )]
+    pub wait_ms: u64,
 }
+
+pub const MAX_WAIT_MS: u64 = 600_000;
 
 fn default_cpu() -> u8 {
     2
@@ -167,6 +180,12 @@ pub struct RunRequest {
         extend("propertyNames" = {"pattern": "^[^:]+$"})
     )]
     pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Wait up to this many milliseconds for a running slot (at most 600000)",
+        range(max = 600_000)
+    )]
+    pub wait_ms: u64,
 }
 
 impl RunRequest {
@@ -180,6 +199,8 @@ impl RunRequest {
                 auto_stop_minutes: 0,
                 auto_delete_minutes: None,
                 network: self.network,
+                start: true,
+                wait_ms: self.wait_ms,
             },
             ExecRequest {
                 argv: self.argv,

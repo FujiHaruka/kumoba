@@ -163,6 +163,63 @@ describe("Kumoba", () => {
   });
 });
 
+describe("running capacity", () => {
+  it("refuses a create at the running limit without creating a sandbox", async () => {
+    fake.maxRunning = 1;
+    await kumoba.create();
+    const refused = await kumoba.create().catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(KumobaError);
+    expect(refused).toMatchObject({ status: 429, code: "capacity", retryable: true });
+    expect(fake.sandboxes.size).toBe(1);
+    expect(fake.createBodies).toHaveLength(2);
+    expect(fake.createBodies.every((each) => each.start === true)).toBe(true);
+  });
+
+  it("reads the slots in use and the limit", async () => {
+    fake.maxRunning = 3;
+    await kumoba.create();
+    await kumoba.create({ start: false });
+    expect(await kumoba.capacity()).toEqual({ running: 1, maxRunning: 3 });
+  });
+
+  it("asks only for a stopped sandbox when start is false", async () => {
+    await kumoba.create({ start: false });
+    expect(fake.createBodies[0]).not.toHaveProperty("start");
+  });
+
+  it("passes waitMs to create and run", async () => {
+    await kumoba.create({ waitMs: 30_000 });
+    await kumoba.run("true", { waitMs: 5_000 });
+    expect(fake.createBodies[0]).toMatchObject({ start: true, waitMs: 30_000 });
+    expect(fake.execs[0]).toMatchObject({ waitMs: 5_000 });
+  });
+
+  it("creates then starts on an older daemon and remembers it", async () => {
+    fake.olderDaemon = true;
+    const first = await kumoba.create();
+    const second = await kumoba.create();
+    expect([first.state, second.state]).toEqual(["started", "started"]);
+    expect(fake.createBodies.map((each) => "start" in each)).toEqual([true, false, false]);
+  });
+
+  it("still deletes the copy it could not start on an older daemon", async () => {
+    fake.olderDaemon = true;
+    fake.maxRunning = 1;
+    await kumoba.create();
+    await expect(kumoba.create()).rejects.toMatchObject({ code: "capacity" });
+    expect(fake.sandboxes.size).toBe(1);
+  });
+
+  it("tells an older daemon's caller that it cannot wait for a slot", async () => {
+    fake.olderDaemon = true;
+    await expect(kumoba.create({ waitMs: 1_000 })).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringContaining("waitMs"),
+    });
+    expect(fake.sandboxes.size).toBe(0);
+  });
+});
+
 describe("over TLS", () => {
   const fixture = (name: string) =>
     fileURLToPath(new URL(`./fixtures/tls/${name}`, import.meta.url));
@@ -925,7 +982,21 @@ describe("cancellation and timeouts", () => {
     await until(() => fake.stalledClosed === fake.stalled.length);
   });
 
-  it("deletes the sandbox when create is cancelled or times out while it boots", async () => {
+  it("leaves the cleanup of a cancelled create to the daemon that boots it", async () => {
+    fake.stall = (method, path) => method === "POST" && path === "/v1/sandboxes";
+    const controller = new AbortController();
+    const pending = outcome(kumoba.create({ signal: controller.signal }));
+    await until(() => fake.stalled.length === 1);
+    controller.abort();
+    expect(await pending).toMatchObject({ code: "aborted" });
+    await until(() => fake.stalledClosed === 1);
+    expect(await outcome(kumoba.create({ timeoutMs: 500 }))).toMatchObject({ code: "timeout" });
+    await until(() => fake.stalledClosed === 2);
+    expect(fake.stalled).toEqual(["POST /v1/sandboxes", "POST /v1/sandboxes"]);
+  });
+
+  it("deletes the sandbox when create is cancelled or times out while an older daemon boots it", async () => {
+    fake.olderDaemon = true;
     fake.stall = (method, path) => method === "POST" && path.endsWith("/start");
     const controller = new AbortController();
     const pending = outcome(kumoba.create({ signal: controller.signal }));
@@ -942,6 +1013,7 @@ describe("cancellation and timeouts", () => {
   it("gives up cleaning up after a cancelled call when the daemon does not answer", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
+      fake.olderDaemon = true;
       fake.stall = (method, path) =>
         method === "DELETE" || (method === "POST" && path.endsWith("/start"));
       const controller = new AbortController();

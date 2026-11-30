@@ -26,15 +26,24 @@ impl Daemon {
     }
 
     pub async fn runtime_booting_for(&self, boot_timeout: Duration) -> Runtime {
+        self.runtime_with(boot_timeout, 2).await
+    }
+
+    pub async fn runtime_with(&self, boot_timeout: Duration, max_running: usize) -> Runtime {
         let worker = self.root.path().join("worker");
         let mut config =
             RuntimeConfig::new(&worker, &worker, &worker, self.root.path().join("runtime"));
         config.boot_timeout = boot_timeout;
+        config.max_running = max_running;
         Runtime::open(config).await.unwrap()
     }
 
     pub fn image(&self) -> PathBuf {
         self.root.path().join("default.raw")
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        self.root.path().join("runtime")
     }
 
     pub fn meta_dir(&self) -> PathBuf {
