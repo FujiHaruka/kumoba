@@ -41,7 +41,7 @@ impl crate::listen::Handler for Fleet {
             return closing(json_response(200, json!({"ok": true})));
         }
         if path.starts_with("/v1/preview/") {
-            return super::preview::forward(&self, request)
+            return super::preview::forward(&self, request, listener == Listener::Browser)
                 .await
                 .unwrap_or_else(error_response);
         }

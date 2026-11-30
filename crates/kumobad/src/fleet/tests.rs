@@ -628,6 +628,15 @@ async fn fake_preview() -> (String, tokio::sync::mpsc::UnboundedReceiver<(String
                                     .header("upgrade", "websocket")
                                     .body(Full::new(Bytes::new()));
                             }
+                            if request.uri().path().ends_with(".html") {
+                                return hyper::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "text/html")
+                                    .header("set-cookie", "guest=1")
+                                    .body(Full::new(Bytes::from_static(
+                                        b"<script>steal()</script>",
+                                    )));
+                            }
                             hyper::Response::builder()
                                 .status(302)
                                 .header("location", "/v1/preview/tok/next?x=1")
@@ -707,6 +716,44 @@ async fn previews_go_to_their_host_with_websockets_and_redirects() {
         .call("GET", "/v1/preview/nohost/tok/", Value::Null)
         .await;
     assert_eq!(status, 404, "{body}");
+
+    let mut browser = connect(fleet.fleet.clone(), Listener::Browser).await;
+    let page_path = format!("/v1/preview/{}/tok/app.html", host.id);
+    let get = |path: &str| {
+        Request::get(path)
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let rendered = browser.send_request(get(&page_path)).await.unwrap();
+    assert_eq!(rendered.headers()["content-type"], "text/html");
+    assert!(rendered.headers().get("set-cookie").is_none());
+    assert!(rendered.headers().get("content-disposition").is_none());
+    let _ = rendered.into_body().collect().await;
+    let neutral = fleet.sender.send_request(get(&page_path)).await.unwrap();
+    assert_eq!(neutral.status(), 200);
+    assert_eq!(
+        neutral.headers()["content-type"],
+        "application/octet-stream"
+    );
+    assert_eq!(neutral.headers()["content-security-policy"], "sandbox");
+    assert_eq!(neutral.headers()["content-disposition"], "attachment");
+    assert!(neutral.headers().get("set-cookie").is_none());
+    assert_eq!(
+        neutral.into_body().collect().await.unwrap().to_bytes(),
+        Bytes::from_static(b"<script>steal()</script>")
+    );
+    let redirect = fleet
+        .sender
+        .send_request(get(&format!("/v1/preview/{}/tok/page", host.id)))
+        .await
+        .unwrap();
+    assert_eq!(redirect.status(), 302);
+    assert!(
+        redirect.headers().get("location").is_none(),
+        "the API listener drops redirect targets as kumobad does"
+    );
+    let _ = redirect.into_body().collect().await;
 
     let summary = host
         .service

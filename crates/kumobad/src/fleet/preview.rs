@@ -36,6 +36,7 @@ impl Fleet {
 pub async fn forward(
     fleet: &Arc<Fleet>,
     mut request: Request<Incoming>,
+    browse: bool,
 ) -> ApiResult<Response<Body>> {
     let rest = request
         .uri()
@@ -83,17 +84,29 @@ pub async fn forward(
         .send_request(request)
         .await
         .map_err(|error| upstream::unavailable(&host_id, &error.to_string()))?;
-    if let Some(location) = response
-        .headers()
-        .get(hyper::header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|location| host_path(&host_id, location))
-        .and_then(|location| hyper::header::HeaderValue::from_str(&location).ok())
-    {
-        response
-            .headers_mut()
-            .insert(hyper::header::LOCATION, location);
+    let (head, allowed) = crate::http::preview_head(response.status().as_u16(), browse);
+    let mut headers = head
+        .body(())
+        .map_err(|error| ApiError::Status(502, error.to_string()))?
+        .into_parts()
+        .0
+        .headers;
+    for (name, value) in response.headers() {
+        if name == hyper::header::LOCATION {
+            if let Some(location) = allowed
+                .contains(&"location")
+                .then(|| value.to_str().ok())
+                .flatten()
+                .and_then(|location| host_path(&host_id, location))
+                .and_then(|location| hyper::header::HeaderValue::from_str(&location).ok())
+            {
+                headers.insert(hyper::header::LOCATION, location);
+            }
+        } else if name == hyper::header::CONTENT_LENGTH || allowed.contains(&name.as_str()) {
+            headers.insert(name.clone(), value.clone());
+        }
     }
+    *response.headers_mut() = headers;
     Ok(upstream::splice(response, client))
 }
 

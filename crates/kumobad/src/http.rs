@@ -1427,6 +1427,28 @@ where
     Ok(tunnel)
 }
 
+pub(crate) fn preview_head(
+    status: u16,
+    browse: bool,
+) -> (hyper::http::response::Builder, &'static [&'static str]) {
+    let allowed: &[&str] = match (status, browse) {
+        (101, _) => UPGRADE_RESPONSE_HEADERS,
+        (_, true) => BROWSER_RESPONSE_HEADERS,
+        (_, false) => PLAIN_RESPONSE_HEADERS,
+    };
+    let mut builder = Response::builder()
+        .status(status)
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff");
+    if status != 101 && !browse {
+        builder = builder
+            .header("content-type", "application/octet-stream")
+            .header("content-security-policy", "sandbox")
+            .header("content-disposition", "attachment");
+    }
+    (builder, allowed)
+}
+
 async fn relay_response<B, G>(
     mut tunnel: tokio::net::UnixStream,
     request: &mut Request<B>,
@@ -1454,21 +1476,7 @@ where
             "the live view was started without watch links; ask for the desktop link again".into(),
         ));
     }
-    let allowed: &[&str] = match (status, browse) {
-        (101, _) => UPGRADE_RESPONSE_HEADERS,
-        (_, true) => BROWSER_RESPONSE_HEADERS,
-        (_, false) => PLAIN_RESPONSE_HEADERS,
-    };
-    let mut builder = Response::builder()
-        .status(status)
-        .header("cache-control", "no-store")
-        .header("x-content-type-options", "nosniff");
-    if status != 101 && !browse {
-        builder = builder
-            .header("content-type", "application/octet-stream")
-            .header("content-security-policy", "sandbox")
-            .header("content-disposition", "attachment");
-    }
+    let (mut builder, allowed) = preview_head(status, browse);
     for line in lines.filter(|line| !line.is_empty()) {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim().to_ascii_lowercase();
