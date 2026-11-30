@@ -293,6 +293,7 @@ impl Sandbox {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(log)
+            .process_group(0)
             .kill_on_drop(true);
         let fd = self.lock.as_raw_fd();
         #[cfg(target_os = "macos")]

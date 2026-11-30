@@ -49,6 +49,8 @@ The commands the daemon serves:
 | `images`, `access-log` | Bootable images, and every proxied network connection |
 | `capacity` | Running slots in use and the `KUMOBAD_MAX_RUNNING` limit |
 | `events` | Sandboxes being created, started, stopped and deleted, with exact times |
+| `info` | This host's id, versions, image digests, platform, limits and labels |
+| `drain`, `undrain` | Stop creating sandboxes on this host, `--strict` to also refuse starts, and resume |
 | `commands` | Every command the daemon serves, with its JSON Schema |
 
 ## Arguments

@@ -170,10 +170,29 @@ describe("kumoba CLI", () => {
     expect(fake.createBodies.at(-1)).toMatchObject({ start: true, waitMs: 2000 });
     out = [];
     expect(await main(["capacity"], io())).toBe(0);
-    expect(JSON.parse(text())).toEqual({ running: 1, maxRunning: 1 });
+    expect(JSON.parse(text())).toEqual({
+      running: 1,
+      maxRunning: 1,
+      draining: false,
+      drainStrict: false,
+    });
     expect(await main(["create", "--image", "test", "--start", "-q"], io())).not.toBe(0);
     expect(err.join("")).toContain("capacity");
     expect(fake.sandboxes.size).toBe(1);
+  });
+
+  it("drains with --strict and undrains", async () => {
+    expect(await main(["drain", "--strict"], io())).toBe(0);
+    expect(JSON.parse(text())).toEqual({ draining: true, strict: true });
+    expect(fake.draining).toEqual({ strict: true });
+    out = [];
+    expect(await main(["undrain"], io())).toBe(0);
+    expect(fake.draining).toBeUndefined();
+  });
+
+  it("prints the host's info", async () => {
+    expect(await main(["info"], io())).toBe(0);
+    expect(JSON.parse(text())).toMatchObject({ hostId: "3f9a0c2e7b1d4e65", labels: { zone: "a" } });
   });
 
   it("runs a one-shot command through /v1/run", async () => {

@@ -65,11 +65,12 @@ pub struct CreateRequest {
 
 pub const MAX_WAIT_MS: u64 = 600_000;
 
-fn default_cpu() -> u8 {
-    2
-}
-
+pub const DEFAULT_CPU: u8 = 2;
 pub const DEFAULT_MEMORY_MIB: u32 = 4096;
+
+fn default_cpu() -> u8 {
+    DEFAULT_CPU
+}
 
 fn default_memory() -> u32 {
     DEFAULT_MEMORY_MIB

@@ -24,6 +24,12 @@ pub const UPLOAD_SLOTS: usize = 8;
 pub enum ApiError {
     #[error("{1}")]
     Status(u16, String),
+    #[error("{message}")]
+    Coded {
+        status: u16,
+        code: &'static str,
+        message: String,
+    },
     #[error(transparent)]
     Sandbox(#[from] kumoba::Error),
     #[error(transparent)]
@@ -33,7 +39,7 @@ pub enum ApiError {
 impl ApiError {
     pub fn status(&self) -> u16 {
         match self {
-            ApiError::Status(status, _) => *status,
+            ApiError::Status(status, _) | ApiError::Coded { status, .. } => *status,
             ApiError::Sandbox(kumoba::Error::InvalidInput(_)) => 400,
             ApiError::Sandbox(kumoba::Error::NotRunning) => 409,
             ApiError::Sandbox(kumoba::Error::Deleted) => 404,
@@ -45,6 +51,9 @@ impl ApiError {
     }
 
     pub fn code(&self) -> &'static str {
+        if let ApiError::Coded { code, .. } = self {
+            return code;
+        }
         match self.status() {
             400 => "invalid_request",
             403 => "forbidden",
@@ -69,9 +78,49 @@ impl ApiError {
     pub fn bad_request(message: impl Into<String>) -> Self {
         ApiError::Status(400, message.into())
     }
+
+    pub fn draining(message: &str) -> Self {
+        ApiError::Coded {
+            status: 409,
+            code: "draining",
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Drain {
+    #[default]
+    Off,
+    On {
+        strict: bool,
+    },
+}
+
+impl Drain {
+    pub fn is_on(self) -> bool {
+        matches!(self, Drain::On { .. })
+    }
+
+    pub fn is_strict(self) -> bool {
+        self == Drain::On { strict: true }
+    }
+
+    fn log(self, source: &str) {
+        let line = serde_json::json!({
+            "type": "kumobad",
+            "event": "drain",
+            "draining": self.is_on(),
+            "strict": self.is_strict(),
+            "source": source,
+        });
+        eprintln!("{line}");
+    }
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+const DRAINING: &str = "kumobad is draining and creates no sandboxes";
 
 const RESTART_DELETE_GRACE_MS: u64 = 60 * 60 * 1000;
 const SHUTDOWN_PARALLEL: usize = 16;
@@ -233,6 +282,8 @@ pub struct ServiceConfig {
     pub images: BTreeMap<String, PathBuf>,
     pub view: PathBuf,
     pub max_running_source: crate::max_running::Source,
+    pub labels: BTreeMap<String, String>,
+    pub drain: Drain,
 }
 
 const LIVE_SOCKET: &str = "live.sock";
@@ -279,6 +330,9 @@ pub struct Service {
     public_url: std::sync::RwLock<Option<String>>,
     entries: RwLock<HashMap<String, Arc<Entry>>>,
     shutting_down: AtomicBool,
+    host_id: String,
+    digests: crate::host::ImageDigests,
+    drain: tokio::sync::watch::Sender<Drain>,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
 }
@@ -330,6 +384,16 @@ impl Service {
         let events = Arc::new(crate::events::EventLog::open(
             config.state_dir.join("events"),
         )?);
+        let host_id = crate::host::load_or_create_host_id(&config.state_dir)
+            .map_err(|error| ApiError::Status(500, error))?;
+        let digests = crate::host::ImageDigests::open(&config.state_dir);
+        for path in config.images.values() {
+            digests.digest(path);
+        }
+        if config.drain.is_on() {
+            config.drain.log("startup");
+        }
+        let drain = tokio::sync::watch::Sender::new(config.drain);
         let service = Arc::new(Self {
             runtime,
             preview_key,
@@ -341,6 +405,9 @@ impl Service {
             public_url: std::sync::RwLock::new(None),
             entries: RwLock::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
+            host_id,
+            digests,
+            drain,
             #[cfg(test)]
             copy_gate: RwLock::new(()),
         });
@@ -653,6 +720,42 @@ impl Service {
         self.config.images.keys().cloned().collect()
     }
 
+    pub fn info(&self) -> crate::host::Info {
+        use crate::host::{ImageInfo, Limits, Shape};
+        let capacity = self.runtime.capacity();
+        crate::host::Info {
+            host_id: self.host_id.clone(),
+            hostname: crate::host::hostname(),
+            version: env!("CARGO_PKG_VERSION"),
+            guest_protocol_version: kumoba_protocol::VERSION,
+            images: self
+                .config
+                .images
+                .iter()
+                .map(|(name, path)| ImageInfo {
+                    name: name.clone(),
+                    digest: self.digests.digest(path),
+                })
+                .collect(),
+            platform: crate::host::platform(),
+            limits: Limits {
+                max_running: capacity.max_running,
+                macos_max_running: cfg!(target_os = "macos").then_some(capacity.macos_max_running),
+                defaults: Shape {
+                    cpu: crate::model::DEFAULT_CPU,
+                    memory_mib: crate::model::DEFAULT_MEMORY_MIB,
+                },
+                max: Shape {
+                    cpu: *kumoba::SANDBOX_VCPUS.end(),
+                    memory_mib: *kumoba::SANDBOX_MEMORY_MIB.end(),
+                },
+            },
+            labels: self.config.labels.clone(),
+            draining: self.drain().is_on(),
+            drain_strict: self.drain().is_strict(),
+        }
+    }
+
     pub fn image_path(&self, name: &str) -> ApiResult<PathBuf> {
         self.config
             .images
@@ -698,17 +801,38 @@ impl Service {
         Ok(config)
     }
 
+    pub fn drain(&self) -> Drain {
+        *self.drain.borrow()
+    }
+
+    pub fn set_drain(&self, drain: Drain) {
+        self.drain.send_replace(drain);
+        drain.log("api");
+    }
+
+    fn admit_new(&self) -> ApiResult<()> {
+        if self.drain().is_on() {
+            return Err(ApiError::draining(DRAINING));
+        }
+        Ok(())
+    }
+
     pub async fn reserve(&self, request: &CreateRequest) -> ApiResult<Reservation> {
         if request.wait_ms > MAX_WAIT_MS {
             return Err(ApiError::bad_request(format!(
                 "waitMs is at most {MAX_WAIT_MS}"
             )));
         }
+        self.admit_lifecycle()?;
+        self.admit_new()?;
         let config = self.sandbox_config(request)?;
-        Ok(self
-            .runtime
-            .reserve(&config, Duration::from_millis(request.wait_ms))
-            .await?)
+        let mut drain = self.drain.subscribe();
+        tokio::select! {
+            reserved = self
+                .runtime
+                .reserve(&config, Duration::from_millis(request.wait_ms)) => Ok(reserved?),
+            _ = drain.wait_for(|drain| drain.is_on()) => Err(ApiError::draining(DRAINING)),
+        }
     }
 
     fn admit_lifecycle(&self) -> ApiResult<()> {
@@ -720,6 +844,7 @@ impl Service {
 
     pub async fn create(&self, request: CreateRequest, ephemeral: bool) -> ApiResult<Summary> {
         self.admit_lifecycle()?;
+        self.admit_new()?;
         let config = self.sandbox_config(&request)?;
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
@@ -825,6 +950,11 @@ impl Service {
                 self.admit_lifecycle()?;
                 match reservation {
                     Some(reservation) => sandbox.start_reserved(reservation).await?,
+                    None if self.drain().is_strict() => {
+                        return Err(ApiError::draining(
+                            "kumobad is draining strictly and starts no stopped sandboxes",
+                        ));
+                    }
                     None => sandbox.start().await?,
                 }
             }
@@ -1013,6 +1143,7 @@ impl Service {
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
+                .process_group(0)
                 .spawn()
                 .map_err(|error| unavailable(error.to_string()))?;
             let owner = child.stdin.take();
@@ -1155,7 +1286,7 @@ pub(crate) fn log(event: &str, id: &str, error: Option<ApiError>) {
         "sandboxId": id,
         "error": error.map(|error| error.to_string()),
     });
-    eprintln!("{line}");
+    crate::stderr::line(line);
 }
 
 fn newest_first(mut matched: Vec<Summary>, limit: usize) -> (Vec<Summary>, bool) {
@@ -1332,6 +1463,8 @@ mod tests {
                 images: BTreeMap::from([("test".to_string(), root.join("image.raw"))]),
                 view: root.join("kumoba-view"),
                 max_running_source: crate::max_running::Source::Fixed,
+                labels: BTreeMap::new(),
+                drain: Drain::Off,
             },
             receiver,
             tokio::sync::mpsc::unbounded_channel().1,

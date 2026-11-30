@@ -19,8 +19,10 @@ import type {
   CallOptions,
   Capacity,
   CreateOptions,
+  DrainOptions,
   EventsOptions,
   EventsPage,
+  HostInfo,
   ListOptions,
   RunOptions,
   RunResult,
@@ -209,6 +211,27 @@ export class Kumoba {
     const capacity = await withDeadline(options, (signal) => this.api.capacity(signal));
     this.twoCallCreateUntil = 0;
     return capacity;
+  }
+
+  /**
+   * What this kumobad host is: its stable id, versions, images with content digests, platform,
+   * limits and labels. An image's `digest` is `null` while kumobad is still hashing it.
+   */
+  async info(options: CallOptions = {}): Promise<HostInfo> {
+    return withDeadline(options, (signal) => this.api.info(signal));
+  }
+
+  /**
+   * Take this host out of service: creates and one-shot runs fail with code `draining` while
+   * running sandboxes carry on. `strict: true` also refuses to start stopped sandboxes.
+   */
+  async drain(options: DrainOptions = {}): Promise<void> {
+    await withDeadline(options, (signal) => this.api.drain(options.strict ?? false, signal));
+  }
+
+  /** Put a draining host back in service. */
+  async undrain(options: CallOptions = {}): Promise<void> {
+    await withDeadline(options, (signal) => this.api.undrain(signal));
   }
 
   /** Create a sandbox and, unless `start: false`, boot it. */

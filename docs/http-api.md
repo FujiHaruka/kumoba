@@ -20,6 +20,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 404 | `not_found` | No such sandbox or route. The preview listener answers this for anything but a preview |
 | 408 | `request_timeout` | The request body did not arrive in time: 30 s for a JSON or preview body, and an upload that sends nothing for 60 s |
 | 409 | `conflict` | The sandbox is in the wrong state for the call: not started, busy with another operation, or started when its network is changed |
+| 409 | `draining` | The host is [draining](#drain): it creates no sandboxes, and with `strict` starts no stopped ones |
 | 413 | `request_too_large` | The request body is over its limit: 1 MiB for a JSON body, 10 MiB for a preview |
 | 422 | `guest_error` | The command or file operation failed inside the VM, or the image lacks what the call needs, such as a desktop or shell support |
 | 426 | `upgrade_required` | A `shell` request without the `kumoba-shell.v1` upgrade |
@@ -36,7 +37,7 @@ Earlier releases answered these three preview failures with `internal`. Later re
 
 ## Capacity
 
-`GET /v1/capacity` → `{"running": 3, "maxRunning": 4, "maxRunningSource": {"mode": "fixed"}}`
+`GET /v1/capacity` → `{"running": 3, "maxRunning": 4, "maxRunningSource": {"mode": "fixed"}, "draining": false, "drainStrict": false}`
 
 `running` counts the running slots in use: sandboxes that run, boot, or have a slot held for a create with `start` that is still copying its disk. `maxRunning` is the limit `KUMOBAD_MAX_RUNNING` sets, and `maxRunningSource` says how kumobad got it: `{"mode": "fixed"}` for a number or the default, or for `auto`
 
@@ -44,7 +45,48 @@ Earlier releases answered these three preview failures with `internal`. Later re
 {"mode": "auto", "hostMemoryMib": 65536, "memoryFrom": "host", "reservedMib": 2048, "sandboxMib": 8192}
 ```
 
-where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` (a lower cgroup memory limit on Linux), and `reservedMib` and `sandboxMib` are `KUMOBAD_RESERVED_MEMORY_MIB` and `KUMOBAD_SANDBOX_MEMORY_MIB`. kumobad 0.9 leaves `maxRunningSource` out. On a Mac the reply also has `macosRunning` and `macosMaxRunning` for macOS sandboxes, which take a slot of each kind. Use it to wait or queue instead of creating blindly; the numbers can change before your next call, so a create can still answer 429.
+where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` (a lower cgroup memory limit on Linux), and `reservedMib` and `sandboxMib` are `KUMOBAD_RESERVED_MEMORY_MIB` and `KUMOBAD_SANDBOX_MEMORY_MIB`. kumobad 0.9 leaves `maxRunningSource` out. `draining` says whether the host is [draining](#drain), and `drainStrict` whether that drain also refuses starts. On a Mac the reply also has `macosRunning` and `macosMaxRunning` for macOS sandboxes, which take a slot of each kind. Use it to wait or queue instead of creating blindly; the numbers can change before your next call, so a create can still answer 429.
+
+## Host info
+
+`GET /v1/info` describes this kumobad host, for a client that manages several:
+
+```json
+{
+  "hostId": "d371e8385e751d26",
+  "hostname": "kumoba-1",
+  "version": "0.9.0",
+  "guestProtocolVersion": 3,
+  "images": [{"name": "default", "digest": "sha256:50eb0be2..."}],
+  "platform": {"os": "linux", "arch": "x86_64", "hypervisor": "kvm", "hypervisorAvailable": true, "cpus": 16, "memoryMib": 64000},
+  "limits": {
+    "maxRunning": 4,
+    "defaults": {"cpu": 2, "memoryMib": 4096},
+    "max": {"cpu": 8, "memoryMib": 16384}
+  },
+  "labels": {"zone": "a", "proxy": "corp"},
+  "draining": false,
+  "drainStrict": false
+}
+```
+
+- `hostId` is made once and kept in `KUMOBAD_STATE_DIR/host-id`, beside the sandboxes it names, so it survives restarts and upgrades and changes only with the state directory. It is lowercase letters, digits and `-`, never `.`. An admin may write their own id into that file; kumobad refuses to start if the file holds anything else. A copy of the state directory carries the id with it, so two hosts made from one VM or machine image that already ran kumobad, or from an rsync of the directory, report the same `hostId`. Leave `KUMOBAD_STATE_DIR` out of images you clone, or delete `host-id` before imaging, and each host makes its own on first start.
+- `version` is the kumoba version and `guestProtocolVersion` the guest agent protocol it speaks, so a client can refuse a host it does not support.
+- Each image's `digest` is `sha256:` of its disk file, or for a macOS image directory of the lines `<file> <sha256>` for `root.raw`, `aux.img` and `machine.json` in that order. kumobad hashes images one at a time in the background: every image when it starts, and an image whose files changed (size, modification or change time) on the next `/v1/info` after the change. It keeps the results in `KUMOBAD_STATE_DIR/image-digests.json`, so a restart does not hash again. `digest` is `null` while the image is being hashed or waits behind other images, and while its files are missing.
+- `platform.hypervisor` is `kvm` on Linux and `hvf` (Hypervisor.framework) on a Mac; `hypervisorAvailable` says whether kumobad can use it right now (`/dev/kvm` opens for reading and writing, or `kern.hv_support` is 1). `cpus` counts the CPUs kumobad may run on and `memoryMib` the memory it may use: the host's, or on Linux a lower cgroup limit, as `KUMOBAD_MAX_RUNNING=auto` counts it.
+- `limits.maxRunning` is `KUMOBAD_MAX_RUNNING`; on a Mac `limits.macosMaxRunning` is the two-VM limit for macOS sandboxes. `defaults` is what a create without `cpu` or `memoryMib` gets, and `max` the most a create accepts. A macOS image ignores both: its sandboxes get the CPUs and memory its `machine.json` sets.
+- `labels` come from `KUMOBAD_HOST_LABELS`.
+- `draining` says whether the host is [draining](#drain), and `drainStrict` whether that drain also refuses starts.
+
+A kumobad from 0.9 or earlier answers 404 `not_found`.
+
+## Drain
+
+`POST /v1/drain` → `{"draining": true, "strict": false}` takes the host out of service, for an upgrade or to retire it, whichever client asks. While it drains, `POST /v1/sandboxes` (with or without `start`) and `POST /v1/run` answer 409 `draining` at once and create nothing; a create with `start` or a run already waiting for a slot gets that answer as soon as the drain begins. Running sandboxes, their commands, shells, file transfers, previews and live views carry on, and so does a create that had already passed that point. Starting a stopped sandbox still works, unless the drain was asked with `?strict=true`; it then answers 409 `draining` too. Each call sets the drain's strictness from its own `strict`, so a `POST /v1/drain` without it turns a strict drain into a plain one; read `drainStrict` first to keep it. kumobad logs each change as `{"event": "drain", "draining": ..., "strict": ..., "source": "api"}`, and `"source": "startup"` when it starts draining.
+
+`DELETE /v1/drain` → `{"draining": false}` puts the host back in service.
+
+A drain lasts until `DELETE /v1/drain` or until kumobad stops; it is not written to disk. To have kumobad come back draining after maintenance, start it with `KUMOBAD_DRAIN_ON_START=1`, or `KUMOBAD_DRAIN_ON_START=strict` for a strict drain. `/v1/capacity` and `/v1/info` report `draining` and `drainStrict`. A kumobad from 0.9 or earlier answers 404 `not_found`.
 
 ## Sandboxes
 

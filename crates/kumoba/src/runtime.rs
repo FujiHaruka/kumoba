@@ -121,7 +121,7 @@ impl Snapshot {
 
 pub const MAX_RUNNING_LIMIT: usize = 1024;
 pub(crate) const MACOS_VM_LIMIT: usize = 2;
-pub(crate) const MACHINE_FILES: [&str; 3] = ["root.raw", "aux.img", "machine.json"];
+pub const MACHINE_FILES: [&str; 3] = ["root.raw", "aux.img", "machine.json"];
 
 #[derive(Deserialize)]
 struct MachineShape {

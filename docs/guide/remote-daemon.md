@@ -32,7 +32,7 @@ KUMOBAD_PREVIEW_URL=https://sandboxes.example.com:7789 \
 kumobad
 ```
 
-Both TCP listeners now speak TLS with that certificate. The ready line says `"tls":"server"`. The bearer token is still required on every API call: copy `~/.kumoba/token` from B to A, or set `KUMOBAD_TOKEN_FILE`. A certificate is read once at startup, so restart kumobad after you replace it. [Run kumobad as a service](/service) shows the same settings in a systemd unit.
+Both TCP listeners now speak TLS with that certificate. The ready line says `"tls":"server"`. The bearer token is still required on every API call: copy `~/.kumoba/token` from B to A, or set `KUMOBAD_TOKEN_FILE`. After you replace the certificate, send kumobad `SIGHUP` instead of restarting it; [Rotate certificates and tokens](#rotate-certificates-and-tokens) has the steps. [Run kumobad as a service](/service) shows the same settings in a systemd unit.
 
 ## Connect from machine A
 
@@ -73,7 +73,19 @@ kumoba list
 
 The SDK takes `cert` and `key` the same way it takes `ca`. A client without a certificate, or with one another CA signed, is refused during the TLS handshake, before kumobad reads the request, and kumobad logs `tls_refused` (at most once every 10 seconds, with a count of the refusals it left out). The token is still required.
 
-kumobad does not check certificate revocation lists. To revoke a client certificate, issue the clients you keep certificates from a new CA, point `KUMOBAD_TLS_CLIENT_CA` at that CA and restart kumobad. A revoked client still needs the token as well; if the token may have leaked along with the certificate, replace the token file and restart too.
+kumobad does not check certificate revocation lists. To revoke a client certificate, issue the clients you keep certificates from a new CA, write that CA into the `KUMOBAD_TLS_CLIENT_CA` file and send kumobad `SIGHUP`. The revoked client's new handshakes fail from then on, but connections it already has open stay open until they close, so restart kumobad to cut those as well. A revoked client still needs the token too; if the token may have leaked along with the certificate, rotate the token as below. Every request checks the token again, but a shell or live view opened with the old token keeps running until it closes or kumobad restarts, and preview and desktop links issued before the rotation keep working until they expire, at most an hour later.
+
+## Rotate certificates and tokens
+
+kumobad re-reads its certificate, key, client CA and token files when it gets `SIGHUP` (`kill -HUP <pid>`, or `systemctl reload kumobad` with `ExecReload` as in [Run kumobad as a service](/service)). New TLS handshakes and new requests use the new files; open connections, shells and live views carry on, and so do the sandboxes. A file that fails to load, such as a key that does not match the certificate or a token shorter than 32 bytes, changes nothing: kumobad keeps the old certificates or the old tokens and logs why. Each reload logs a `token_reloaded` line, and with TLS a `tls_reloaded` line, with `"ok": true` or `"ok": false` and an `error`, never the values. kumobad reads the files at the paths it started with, so changing a variable still needs a restart.
+
+To replace the certificate, write the new certificate and key over the old files, then send `SIGHUP`. Clients that trust the CA that signed it connect as before.
+
+To replace the token without a moment when clients are refused, start kumobad with `KUMOBAD_TOKEN_FILE_NEXT` pointing at a second file, which may not exist yet. Write each token file whole before kumobad can read it: write to a temporary file in the same directory, `chmod 600` it, then `mv` it into place, so a reload never reads half a token. kumobad logs `token_file_readable` with the path and mode, at startup and after each reload, when a token file is readable by its group or others.
+
+1. Write the new token to that file and send `SIGHUP`. kumobad now accepts the old and the new token.
+2. Move every client to the new token.
+3. Write the new token to the token file, delete the next-token file and send `SIGHUP`. The old token is refused from then on.
 
 ## Open previews and the live view
 

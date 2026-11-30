@@ -23,9 +23,10 @@ pub use snapshot_image::{SnapshotImage, SnapshotImageInfo};
 
 pub use config::{
     AccessSink, Command, ExecOutput, ExecSummary, ExitSink, GuestPath, Network, RuntimeConfig,
-    SANDBOX_MEMORY_MIB, SandboxConfig, SandboxId, State, StopOutcome, Termination, VmExit,
+    SANDBOX_MEMORY_MIB, SANDBOX_VCPUS, SandboxConfig, SandboxId, State, StopOutcome, Termination,
+    VmExit,
 };
-pub use runtime::{Capacity, MAX_RUNNING_LIMIT, Reservation, Runtime, Snapshot};
+pub use runtime::{Capacity, MACHINE_FILES, MAX_RUNNING_LIMIT, Reservation, Runtime, Snapshot};
 pub use session::{Sandbox, Tunnel};
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -6,11 +6,19 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- `GET /v1/info` (`kumoba info`, `kumoba.info()` in the TypeScript SDK) describes the host for a client that manages several: a stable `hostId` kept in `KUMOBAD_STATE_DIR`, the hostname, the kumoba version and guest protocol version, every image with a `sha256:` digest of its content, the platform (OS, architecture, whether KVM or Hypervisor.framework is usable, CPUs, memory), the running limits, the create defaults and maximums, and the host's labels. kumobad hashes images in the background and keeps the digests across restarts, so a digest reads `null` only until its image is first hashed.
+- `KUMOBAD_HOST_LABELS=zone=a,proxy=corp` sets the labels `/v1/info` reports. A key follows the sandbox label rules; a malformed value stops kumobad at startup.
+- Drain: `POST /v1/drain` (`kumoba drain`, `kumoba.drain()`) takes a host out of service for every client. Creates, with or without `start`, and `/v1/run` answer 409 with the new error code `draining` and create nothing, including those already waiting for a slot; running sandboxes and everything in them carry on. Starting a stopped sandbox still works unless the drain was `?strict=true` (`--strict`, `{ strict: true }`). `DELETE /v1/drain` (`kumoba undrain`, `kumoba.undrain()`) ends it, and `/v1/capacity` and `/v1/info` report `draining` and `drainStrict`. Each change is logged as a `drain` event. A drain is not kept across a restart; `KUMOBAD_DRAIN_ON_START=1` (or `strict`) starts kumobad draining.
+- Rust crates: `kumoba::MACHINE_FILES` names the files a macOS image boots from, and `kumoba_protocol::VCPU_RANGE` and `MEMORY_MIB_RANGE` the vCPU and memory a sandbox may have.
+- Rust crates: `kumoba::MACHINE_FILES` names the files a macOS image boots from, and `kumoba::SANDBOX_VCPUS` the vCPUs a sandbox may have, beside `SANDBOX_MEMORY_MIB`.
 - `KUMOBAD_MAX_RUNNING=auto` sizes the running limit from memory: the host's memory, less `KUMOBAD_RESERVED_MEMORY_MIB` (default 2048), divided by `KUMOBAD_SANDBOX_MEMORY_MIB` (default 4096), at least 1. On Linux a lower cgroup memory limit on kumobad, such as systemd `MemoryMax=`, counts instead. `GET /v1/capacity` and `kumoba.capacity()` in the TypeScript SDK report how the limit was derived in `maxRunningSource`, and the `ready` log line carries both.
 - Rust crate: `MAX_RUNNING_LIMIT` (1024) and `SANDBOX_MEMORY_MIB` (256..=16384) export the bounds `RuntimeConfig::max_running` and `SandboxConfig::memory_mib` are checked against.
 - `GET /v1/events` (`kumoba events`, `kumoba.events()` in the TypeScript SDK) is a feed of every sandbox being created, started, stopped and deleted, oldest first, each with its exact time, sandbox id and labels. A stop says why: `api`, `auto_stop`, `guest_exit`, `crash` or `shutdown`. Pass `nextCursor` back as `cursor` to read on; it stays valid across restarts, a page with nothing new returns the cursor you sent, and a cursor from another host's log says `reset` while one past the retention says `gap`. Events come in the order kumobad recorded them, which is not always `atMs` order. kumobad keeps 72 hours of events, those of deleted sandboxes included, so a sandbox removed by `autoDeleteMinutes: 0` keeps its times. On SIGTERM every running sandbox gets a `stopped` event with reason `shutdown`, and one that was running when kumobad died gets `crash` when it starts again.
 - The sandbox summary has `startedAtMs` and, while it is stopped, `stoppedAtMs`. kumobad saves both with the sandbox, so a restart keeps the real stop time. In the TypeScript SDK they are `info.startedAt` and `info.stoppedAt`.
 - Rust crate: `RuntimeConfig::exit_sink` is called the moment a sandbox's VM process exits, and `Sandbox::take_exit` returns that exit's time and status (`VmExit`); a new start clears it.
+- kumobad re-reads its TLS certificate, key and client CA and its token file on `SIGHUP` (`systemctl reload` with `ExecReload=/bin/kill -HUP $MAINPID`), so certificates and tokens can be replaced without stopping sandboxes. New handshakes and requests use the new files while open connections, shells and live views carry on. A file that fails to load keeps the old value, and each reload logs `tls_reloaded` and `token_reloaded` with `ok` and, on failure, the reason, never the values.
+- `KUMOBAD_TOKEN_FILE_NEXT` names a second token kumobad accepts beside the current one, so clients can move to a new token with no moment when they are refused. A missing file means no second token.
+- kumobad logs `token_file_readable` with the path and mode, at startup and after each reload, when a token file is readable by its group or others.
 
 ### Changed
 
@@ -19,6 +27,13 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 - A stop or delete call keeps going when the client disconnects or gives up, so the guest still shuts down cleanly instead of being killed halfway.
 - While shutting down, kumobad answers create and start with 503 `unavailable`, and stops running sandboxes up to 16 at a time.
 - Rust crate: `RuntimeConfig` has a new public field, `exit_sink`, so code that builds it with a struct literal must set it (or start from `RuntimeConfig::new`). `Sandbox::worker_log_modified` reads when the VM process last wrote its log.
+- `SIGHUP` no longer stops kumobad. It used to end it at once without stopping its sandboxes cleanly.
+- Sandbox VM processes and the macOS live view engine run in a process group of their own, so a signal sent to kumobad's terminal reaches only kumobad. Ctrl-C now stops every sandbox cleanly, as `SIGTERM` does, where it used to kill each VM process at once. Closing the terminal of a kumobad started in the foreground, or logging out of one started with `nohup`, leaves kumobad and its sandboxes running; stop it with Ctrl-C or `SIGTERM` first.
+- A token file shorter than 32 bytes is reported with its path.
+
+### Fixed
+
+- kumobad keeps working when its log output goes away, such as a closed terminal or a pipe whose reader exited. A log line it could not write used to end the task that wrote it, such as the one that answers a later `SIGHUP`.
 
 ## [0.9.0] - 2026-11-30
 
