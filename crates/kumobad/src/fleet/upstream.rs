@@ -310,6 +310,35 @@ pub fn splice(
     )
 }
 
+fn refused_by_tls(error: &(dyn std::error::Error + 'static)) -> bool {
+    use rustls::AlertDescription as Alert;
+    let mut next = Some(error);
+    while let Some(current) = next {
+        let rustls = current.downcast_ref::<rustls::Error>().or_else(|| {
+            current
+                .downcast_ref::<std::io::Error>()
+                .and_then(|io| io.get_ref())
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        });
+        if let Some(rustls::Error::AlertReceived(alert)) = rustls {
+            return matches!(
+                alert,
+                Alert::BadCertificate
+                    | Alert::UnsupportedCertificate
+                    | Alert::CertificateRevoked
+                    | Alert::CertificateExpired
+                    | Alert::CertificateUnknown
+                    | Alert::UnknownCA
+                    | Alert::AccessDenied
+                    | Alert::CertificateRequired
+                    | Alert::HandshakeFailure
+            );
+        }
+        next = current.source();
+    }
+    false
+}
+
 impl Upstream {
     pub fn new(
         host_id: &str,
@@ -369,7 +398,7 @@ impl Upstream {
             .map_err(|mut failed| {
                 let unsent = failed.take_message().is_some();
                 let error = failed.into_error();
-                if unsent {
+                if unsent || refused_by_tls(&error) {
                     return unreached(unavailable(
                         &self.host_id,
                         &format!("the request did not reach the host: {error}"),

@@ -969,7 +969,7 @@ async fn the_access_log_pages_through_every_host_with_one_cursor() {
     let mut first = TestHost::new(1, &[]).await;
     let second = TestHost::new(1, &[]).await;
     let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
-    let now = crate::service::now_ms();
+    let now = crate::service::now_ms() - 1_000;
     for host in [&first, &second] {
         for index in 0..2 {
             host.service
@@ -2118,7 +2118,7 @@ async fn merged_cursors_forget_a_host_removed_from_the_fleet() {
     let first = TestHost::new(1, &[]).await;
     let second = TestHost::new(1, &[]).await;
     let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
-    let now = crate::service::now_ms();
+    let now = crate::service::now_ms() - 1_000;
     for host in [&first, &second] {
         for index in 0..3 {
             host.service
