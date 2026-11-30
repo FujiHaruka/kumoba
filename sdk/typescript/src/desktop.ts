@@ -87,7 +87,6 @@ export class Desktop {
   constructor(
     private readonly sh: Sh,
     private readonly files: Files,
-    private readonly expose: (port: number, options?: ExposeOptions) => Promise<Exposed>,
     private readonly hosted: (options: LiveViewOptions) => Promise<LiveView>
   ) {}
 
@@ -277,9 +276,9 @@ export class Desktop {
    * A time-limited link to the live view, and which viewer it opens. `stream` is kumoba's
    * own viewer and the link is its page. `vnc` is the noVNC bridge, where `vnc.html` under
    * the link is the page; an image without the stream viewer gets it, and so does
-   * `viewer: "vnc"`. On a Linux sandbox the desktop must be started first. A macOS sandbox
-   * has no desktop helper inside it: kumobad reads its screen on the host, and the link is
-   * always the `stream` viewer. `watchOnly: true` asks kumobad for a link that can only watch,
+   * `viewer: "vnc"`. kumobad starts the desktop of a Linux sandbox when it isn't running. A
+   * macOS sandbox has no desktop helper inside it: kumobad reads its screen on the host, and
+   * the link is always the `stream` viewer. `watchOnly: true` asks kumobad for a link that can only watch,
    * and throws `upgrade_required` when the sandbox's image or kumobad has none, rather than
    * returning a link that controls the desktop.
    */
@@ -289,23 +288,13 @@ export class Desktop {
         code: "invalid_request",
       });
     }
-    return withDeadline(options, async (signal) => {
-      const viewer = options.viewer;
-      const ttl = options.ttlSeconds === undefined ? {} : { ttlSeconds: options.ttlSeconds };
-      if (options.watchOnly === true) return this.hosted({ ...ttl, watchOnly: true, signal });
-      const running = await this.running("view", signal).catch((error: unknown) => {
-        if (signal?.aborted) throw error;
-        return null;
-      });
-      if (running === null && !(await this.sh(`test -x ${HELPER}`, signal ? { signal } : {})).ok) {
-        return this.hosted({ ...ttl, ...(viewer ? { viewer } : {}), signal });
-      }
-      const stream = viewer !== "vnc" && running === true;
-      const link = await this.expose(stream ? DESKTOP_STREAM_PORT : DESKTOP_VNC_PORT, {
-        ...ttl,
+    return withDeadline(options, async (signal) =>
+      this.hosted({
+        ...(options.ttlSeconds === undefined ? {} : { ttlSeconds: options.ttlSeconds }),
+        ...(options.viewer === undefined ? {} : { viewer: options.viewer }),
+        ...(options.watchOnly === true ? { watchOnly: true } : {}),
         signal,
-      });
-      return { ...link, viewer: stream ? "stream" : "vnc" };
-    });
+      })
+    );
   }
 }
