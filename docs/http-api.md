@@ -112,6 +112,8 @@ Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In
 
 Without `start` the new sandbox is **stopped**. With `"start": true` kumobad holds a running slot before it copies the image's disk, then boots the sandbox and answers once it has started. When no slot is free it answers 429 `capacity` at once, with nothing created. `waitMs` (only with `start`, at most 600000) waits up to that many milliseconds for a slot first; slots go to waiting requests in the order they asked. If the boot fails, or the client disconnects before the answer, kumobad deletes the sandbox, so a failed create with `start` leaves no disk behind. A client that disconnects while its disk is still copying gives its slot back at once, and the copy is deleted when it finishes. Until the answer has been handed to the client, the sandbox is recorded as `"ephemeral": true`, so if kumobad stops before then it deletes the sandbox when it starts again. A macOS image waits for both kinds of slot without holding one while it waits for the other. On a Mac a macOS sandbox can still fail its boot with 429 when VMs of other apps hold Apple's two-VM limit; that is only known once the VM starts. A kumobad from 0.8 or earlier answers `start` and `waitMs` with 400 `invalid_request` and the message `` unknown field `start` ``.
 
+A create and `POST /v1/run` also take `placement`, a JSON object such as `{"zone": "a"}` that a fleet of kumobad hosts uses to pick a host. A single kumobad accepts and ignores it, so the same request works against either; anything other than an object is 400 `invalid_request`.
+
 Returns a summary, `"state": "started"` with `start` and `"stopped"` without:
 
 ```json
@@ -172,7 +174,7 @@ A bare `argv[0]` such as `python3` is looked up on the guest's `PATH` through `/
 
 ### One-shot
 
-`POST /v1/run` takes the exec fields plus the create fields (`image`, default `"default"`, `cpu`, `memoryMib`, `labels`, `network`, `waitMs`). Like a create with `start`, it holds a running slot before it copies the disk, so at the limit it answers 429 `capacity` at once. It creates a sandbox, starts it, streams the command's events exactly like exec, and deletes the sandbox when the command ends or the client disconnects, including a disconnect while the sandbox is still booting. The stream starts with `{"type":"sandbox","id":"..."}`. The sandbox's summary carries `"ephemeral": true` while it exists, and if kumobad stops during a run it deletes that sandbox when it starts again.
+`POST /v1/run` takes the exec fields plus the create fields (`image`, default `"default"`, `cpu`, `memoryMib`, `labels`, `network`, `waitMs`, `placement`). Like a create with `start`, it holds a running slot before it copies the disk, so at the limit it answers 429 `capacity` at once. It creates a sandbox, starts it, streams the command's events exactly like exec, and deletes the sandbox when the command ends or the client disconnects, including a disconnect while the sandbox is still booting. The stream starts with `{"type":"sandbox","id":"..."}`. The sandbox's summary carries `"ephemeral": true` while it exists, and if kumobad stops during a run it deletes that sandbox when it starts again.
 
 ## Shell
 
@@ -280,6 +282,10 @@ Every sandbox being created, started, stopped or deleted, in the order kumobad r
 - Each cursor names the event log it came from. A cursor from another host, or from before the state directory was recreated, is not read as a position: the page starts at the oldest kept event and says `"reset": true`. A cursor older than the retention reads on from the oldest kept event and says `"gap": true`, since events in between may be gone.
 - kumobad keeps 72 hours of events, those of deleted sandboxes included, as hourly files under `<state>/events`, and syncs each event to disk as it writes it. If an event cannot be written, the call that caused it still succeeds, and a `dropped` marker for that sandbox (`"type": "dropped"`, `"dropped": <count>`) takes its place once writing works again. When kumobad starts, a sandbox's saved start and stop times are checked against its last event, so a run whose saved state was not updated is neither left open nor closed twice.
 - Once kumobad begins shutting down it answers create and start with 503 `unavailable`, so no sandbox starts after the final `stopped` events.
+
+## Pairing
+
+`POST /v1/pair` with `{"pairingToken": "...", "csr": "-----BEGIN CERTIFICATE REQUEST-----...", "name": "fleet-a"}` (`name` optional, default `kumobad-fleet`, 1 to 64 letters, digits, `-`, `_` or `.`) → `{"certificate", "caCertificate", "token", "hostId", "name", "notAfterMs"}`. It needs no bearer token: the one-time token from a pairing code authorizes it, and it is the only request a TLS connection without a client certificate may make. It works only on a host set up with `kumobad host init` (404 `not_found` otherwise). A token that is wrong, used or expired is 403 `forbidden`; a CSR that does not parse or whose signature fails is 400 and leaves the token unused; after 5 refused tokens within a minute from one address (one /64 for IPv6), further wrong tokens from it answer 429 `rate_limited` with `Retry-After`, while a valid token always pairs; while the client CA on disk differs from the one kumobad has loaded (after `kumobad host init --force` and before `SIGHUP`) it answers 503 `unavailable` and leaves the token unused. kumobad closes the connection after every reply. See [Set up a host for a fleet](/guide/remote-daemon#set-up-a-host-for-a-fleet).
 
 ## Health
 

@@ -129,6 +129,10 @@ impl Tokens {
             .collect()
     }
 
+    pub fn current(&self) -> Vec<u8> {
+        self.accepted().current.clone()
+    }
+
     pub fn has_next(&self) -> bool {
         self.accepted().next.is_some()
     }

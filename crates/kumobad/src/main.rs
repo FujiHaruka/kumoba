@@ -2,11 +2,13 @@ mod access_log;
 mod catalog;
 mod events;
 mod host;
+mod host_tls;
 mod hourly;
 mod http;
 mod listen;
 mod max_running;
 mod model;
+mod pairing;
 mod preview;
 mod service;
 mod stderr;
@@ -26,6 +28,7 @@ use std::{
 };
 
 struct Options {
+    home: PathBuf,
     egress: kumoba::EgressConfig,
     state_dir: PathBuf,
     worker: PathBuf,
@@ -131,6 +134,113 @@ fn macos_image(extra: &[String]) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
+const HOST_USAGE: &str = "usage: kumobad host init [--address <name-or-ip>]... [--force]
+       kumobad host pair-code";
+
+struct HostInit {
+    addresses: Vec<String>,
+    force: bool,
+}
+
+fn host_init_args(args: &[String]) -> Result<HostInit, String> {
+    let mut init = HostInit {
+        addresses: Vec::new(),
+        force: false,
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--force" => init.force = true,
+            "--address" => init.addresses.push(
+                args.next()
+                    .ok_or_else(|| format!("--address needs a value\n{HOST_USAGE}"))?
+                    .clone(),
+            ),
+            other => match other.strip_prefix("--address=") {
+                Some(address) => init.addresses.push(address.to_string()),
+                None => return Err(format!("unknown argument {other}\n{HOST_USAGE}")),
+            },
+        }
+    }
+    Ok(init)
+}
+
+fn print_pair_code(
+    home: &Path,
+    files: &host_tls::HostFiles,
+    state_dir: &Path,
+) -> Result<(), String> {
+    let config = files.config()?;
+    let network = listen::network(&listen::KUMOBAD, |name| std::env::var_os(name), home)?;
+    if !network.tls.as_ref().is_some_and(|tls| tls.pairing) {
+        return Err(format!(
+            "KUMOBAD_TLS_CERT, KUMOBAD_TLS_KEY or KUMOBAD_TLS_CLIENT_CA is set, so kumobad serves those files instead of {} and cannot pair; unset them",
+            files.dir.display()
+        ));
+    }
+    let listen = network
+        .listen
+        .unwrap_or_else(|| host_tls::DEFAULT_HOST_LISTEN.to_string());
+    let (token, expires_at_ms) = pairing::issue(state_dir, pairing::now_ms())?;
+    let code = pairing::Code {
+        url: host_tls::https_url(&config.address, &listen),
+        preview_url: network.preview_url,
+        fingerprint: pairing::fingerprint(&files.server_cert())?,
+        pairing_token: token,
+    };
+    eprintln!(
+        "kumobad host: pairing code for {} (one use, expires in {} minutes; the token is kept hashed in {}):",
+        code.url,
+        expires_at_ms.saturating_sub(pairing::now_ms()) / 60_000,
+        state_dir.display()
+    );
+    println!("{}", pairing::encode(&code));
+    Ok(())
+}
+
+fn host_command(args: &[String]) -> Result<(), String> {
+    let home = home()?;
+    let files = host_tls::HostFiles::in_home(&home);
+    let state_dir = env_path_or("KUMOBAD_STATE_DIR", || home.join("state"));
+    match args.first().map(String::as_str) {
+        Some("pair-code") if args.len() == 1 => {
+            if !files.configured() {
+                return Err(format!(
+                    "{} has no host files: run kumobad host init first",
+                    files.dir.display()
+                ));
+            }
+            print_pair_code(&home, &files, &state_dir)
+        }
+        Some("init") => {
+            let init = host_init_args(&args[1..])?;
+            let done = host_tls::init(
+                &files,
+                &init.addresses,
+                &host_tls::known_names(),
+                init.force,
+            )?;
+            if done.created {
+                pairing::revoke_all(&state_dir)?;
+            }
+            let what = if done.created { "wrote" } else { "kept" };
+            eprintln!(
+                "kumobad host: {what} the host certificate and client CA in {}",
+                files.dir.display()
+            );
+            eprintln!(
+                "kumobad host: the certificate covers {}",
+                done.config.names.join(", ")
+            );
+            eprintln!(
+                "kumobad host: restart kumobad to serve the API and previews over TLS on the network, or send it SIGHUP if it already does"
+            );
+            print_pair_code(&home, &files, &state_dir)
+        }
+        _ => Err(HOST_USAGE.to_string()),
+    }
+}
+
 fn options() -> Result<Options, String> {
     let home = home()?;
     let images = match std::env::var("KUMOBAD_IMAGES") {
@@ -176,6 +286,7 @@ fn options() -> Result<Options, String> {
         _ => return Err("KUMOBAD_UPSTREAM_PROXY_CONNECT must be address or host".into()),
     };
     Ok(Options {
+        home: home.clone(),
         egress,
         state_dir: env_path_or("KUMOBAD_STATE_DIR", || home.join("state")),
         worker,
@@ -215,6 +326,14 @@ kumobad.sock. The SDKs find that socket and token by themselves.
                         guest agent, and checks it boots (about 30 minutes). Over a
                         finished image it updates the guest agent and settings and
                         compacts the disk; run it after upgrading kumoba
+  kumobad host init [--address <name-or-ip>]... [--force]
+                        prepares this machine for a fleet: writes a server certificate for
+                        the addresses given and the ones it knows, and a client CA, to
+                        $KUMOBA_HOME/tls/, then prints a pairing code. kumobad then serves
+                        the API and previews over TLS on 0.0.0.0, requires client
+                        certificates, and lets a client without one call only POST /v1/pair.
+                        --force replaces existing keys, so every fleet must pair again
+  kumobad host pair-code  prints a new one-time pairing code (valid for an hour)
 
 Environment, all optional:
   KUMOBA_HOME           base directory for the defaults below (default ~/.kumoba)
@@ -286,6 +405,15 @@ async fn main() {
             }
         }
     }
+    if args.first().map(String::as_str) == Some("host") {
+        match host_command(&args[1..]) {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("kumobad host: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Err(error) = run().await {
         stderr::line(serde_json::json!({"type": "kumobad", "event": "fatal", "error": error}));
         std::process::exit(1);
@@ -344,6 +472,7 @@ async fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let options = options()?;
     let open_files = listen::raise_open_file_limit();
+    let pairs = options.network.tls.as_ref().is_some_and(|tls| tls.pairing);
     let prepared = listen::prepare(options.network)?;
     let tls = prepared.tls();
     std::fs::create_dir_all(&options.state_dir).map_err(|error| error.to_string())?;
@@ -388,6 +517,13 @@ async fn run() -> Result<(), String> {
     )
     .await
     .map_err(|error| error.to_string())?;
+    if pairs && let Some(tls) = tls.clone() {
+        service.set_pairing(pairing::Pairing::new(
+            host_tls::HostFiles::in_home(&options.home),
+            options.state_dir.clone(),
+            tls,
+        ));
+    }
     let tokens = Arc::new(options.tokens);
     warn_readable_tokens(&tokens);
     let reloading = tokens.clone();
@@ -413,6 +549,9 @@ async fn run() -> Result<(), String> {
     });
     if let Some(mode) = listening.tls {
         ready["tls"] = serde_json::json!(mode);
+    }
+    if listening.pairing {
+        ready["pairing"] = true.into();
     }
     stderr::line(ready);
     if max_running::short_of_one_sandbox(&options.max_running.source) {
@@ -560,6 +699,53 @@ mod tests {
             configure(&[("KUMOBAD_LISTEN", "localhost:7788")]),
             Err("invalid KUMOBAD_LISTEN localhost:7788".into())
         );
+    }
+
+    fn host_network(home: &Path, pairs: &[(&str, &str)]) -> Result<Network, String> {
+        let env: HashMap<String, OsString> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), OsString::from(value)))
+            .collect();
+        network(&KUMOBAD, |name| env.get(name).cloned(), home)
+    }
+
+    #[test]
+    fn after_host_init_kumobad_serves_mutual_tls_with_pairing_on_the_network() {
+        let home = tempfile::tempdir().unwrap();
+        let files = crate::host_tls::HostFiles::in_home(home.path());
+        crate::host_tls::init(&files, &["sandboxes.example.com".into()], &[], false).unwrap();
+        assert_eq!(
+            host_network(home.path(), &[]),
+            Ok(Network {
+                socket: Some(home.path().join("kumobad.sock")),
+                listen: Some("0.0.0.0:7788".into()),
+                listen_is_default: false,
+                preview_listen: Some("0.0.0.0:7789".into()),
+                preview_url: Some("https://sandboxes.example.com:7789".into()),
+                tls: Some(files.tls_files()),
+            })
+        );
+        let chosen = host_network(
+            home.path(),
+            &[
+                ("KUMOBAD_LISTEN", "10.0.0.5:9000"),
+                ("KUMOBAD_PREVIEW_LISTEN", "10.0.0.5:9001"),
+                ("KUMOBAD_SOCKET", "/run/k.sock"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(chosen.listen.as_deref(), Some("10.0.0.5:9000"));
+        assert_eq!(
+            chosen.preview_url.as_deref(),
+            Some("https://sandboxes.example.com:9001")
+        );
+        assert_eq!(chosen.socket, Some(PathBuf::from("/run/k.sock")));
+        let explicit = host_network(home.path(), &TLS).unwrap();
+        assert_eq!(explicit.listen.as_deref(), Some("127.0.0.1:7788"));
+        assert!(!explicit.tls.unwrap().pairing);
+        std::fs::write(files.dir.join("host.json"), "{").unwrap();
+        let broken = host_network(home.path(), &[]).unwrap_err();
+        assert!(broken.contains("host init --force"), "{broken}");
     }
 
     #[test]

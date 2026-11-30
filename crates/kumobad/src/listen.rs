@@ -21,6 +21,7 @@ pub struct Settings {
     pub socket: &'static str,
     pub listen: &'static str,
     pub preview_listen: &'static str,
+    pub host_files: bool,
 }
 
 pub const KUMOBAD: Settings = Settings {
@@ -29,6 +30,7 @@ pub const KUMOBAD: Settings = Settings {
     socket: "kumobad.sock",
     listen: "127.0.0.1:7788",
     preview_listen: "127.0.0.1:7789",
+    host_files: true,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -74,39 +76,59 @@ pub fn network(
         path("TLS_KEY"),
         path("TLS_CLIENT_CA"),
     )?;
+    let host_files = crate::host_tls::HostFiles::in_home(home);
+    let host = match tls {
+        None if settings.host_files && host_files.configured() => Some(host_files.config()?),
+        _ => None,
+    };
+    let tls = tls.or_else(|| host.as_ref().map(|_| host_files.tls_files()));
     let listen = text("LISTEN")
+        .or_else(|| {
+            host.as_ref()
+                .map(|_| crate::host_tls::DEFAULT_HOST_LISTEN.to_string())
+        })
         .map(|address| listen_address(settings, &address, &variable("LISTEN"), tls.is_some()))
         .transpose()?;
     let explicit_socket = path("SOCKET");
     let listen_is_default = listen.is_none() && explicit_socket.is_none();
-    let socket = explicit_socket.or_else(|| listen.is_none().then(|| home.join(settings.socket)));
+    let socket = explicit_socket
+        .or_else(|| (listen.is_none() || host.is_some()).then(|| home.join(settings.socket)));
     let listen = if listen_is_default {
         Some(settings.listen.to_string())
     } else {
         listen
     };
-    let preview_url = text("PREVIEW_URL");
-    let preview_listen = match text("PREVIEW_LISTEN") {
-        Some(address) => {
-            let address = listen_address(
+    let preview_listen = text("PREVIEW_LISTEN")
+        .or_else(|| {
+            host.as_ref()
+                .map(|_| crate::host_tls::DEFAULT_HOST_PREVIEW_LISTEN.to_string())
+        })
+        .map(|address| {
+            listen_address(
                 settings,
                 &address,
                 &variable("PREVIEW_LISTEN"),
                 tls.is_some(),
-            )?;
-            if preview_url.is_none()
-                && address
-                    .parse::<std::net::SocketAddr>()
-                    .is_ok_and(|parsed| parsed.ip().is_unspecified())
-            {
-                return Err(format!(
-                    "{prefix}_PREVIEW_LISTEN {address} listens on every address, so {name} can't tell browsers which one to open: set {prefix}_PREVIEW_URL to the URL they reach it at"
-                ));
-            }
-            Some(address)
-        }
-        None => listen_is_default.then(|| settings.preview_listen.to_string()),
-    };
+            )
+        })
+        .transpose()?;
+    let preview_url = text("PREVIEW_URL").or_else(|| {
+        host.as_ref()
+            .zip(preview_listen.as_ref())
+            .map(|(host, listen)| crate::host_tls::https_url(&host.address, listen))
+    });
+    if let Some(address) = &preview_listen
+        && preview_url.is_none()
+        && address
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|parsed| parsed.ip().is_unspecified())
+    {
+        return Err(format!(
+            "{prefix}_PREVIEW_LISTEN {address} listens on every address, so {name} can't tell browsers which one to open: set {prefix}_PREVIEW_URL to the URL they reach it at"
+        ));
+    }
+    let preview_listen =
+        preview_listen.or_else(|| listen_is_default.then(|| settings.preview_listen.to_string()));
     Ok(Network {
         socket,
         listen,
@@ -326,14 +348,22 @@ fn accept<H: Handler>(
         return;
     };
     let acceptors = tls.acceptors();
+    let pairing = acceptors.pairing && listener == http::Listener::Api;
     let acceptor = match listener {
-        http::Listener::Api => acceptors.api,
+        http::Listener::Api | http::Listener::Pairing(_) => acceptors.api,
         http::Listener::Browser => acceptors.preview,
     };
     tokio::spawn(async move {
         let error =
             match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream)).await {
-                Ok(Ok(stream)) => return serve(stream, handler, listener, limits),
+                Ok(Ok(stream)) => {
+                    let listener = if pairing && !presented_certificate(&stream) {
+                        http::Listener::Pairing(peer.map(|peer| peer.ip()))
+                    } else {
+                        listener
+                    };
+                    return serve(stream, handler, listener, limits);
+                }
                 Ok(Err(error)) => error.to_string(),
                 Err(_) => "the TLS handshake timed out".to_string(),
             };
@@ -343,6 +373,14 @@ fn accept<H: Handler>(
             );
         }
     });
+}
+
+fn presented_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> bool {
+    stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .is_some_and(|certificates| !certificates.is_empty())
 }
 
 async fn admit(
@@ -386,6 +424,7 @@ pub struct Listening {
     pub preview_listen: Option<String>,
     pub preview_url: Option<String>,
     pub tls: Option<&'static str>,
+    pub pairing: bool,
 }
 
 pub struct Serving(Vec<tokio::task::JoinHandle<()>>);
@@ -484,6 +523,7 @@ async fn bind(network: Network, tls: Option<Arc<Tls>>) -> Result<Listening, Stri
                 .map(|address| format!("{scheme}://{address}"))
         }),
         preview_listen,
+        pairing: tls.as_ref().is_some_and(|tls| tls.acceptors().pairing),
         tls: tls.map(|tls| {
             if tls.acceptors().mutual {
                 "mutual"
@@ -533,7 +573,7 @@ impl Listening {
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             let name = match tcp.kind {
-                http::Listener::Api => "api",
+                http::Listener::Api | http::Listener::Pairing(_) => "api",
                 http::Listener::Browser => "preview",
             };
             tasks.push(tokio::spawn(async move {

@@ -61,6 +61,11 @@ pub struct CreateRequest {
         range(max = 600_000)
     )]
     pub wait_ms: u64,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[schemars(
+        description = "Where a kumobad fleet should place the sandbox, such as {\"zone\": \"a\"}; a single kumobad accepts and ignores it"
+    )]
+    pub placement: serde_json::Map<String, serde_json::Value>,
 }
 
 pub const MAX_WAIT_MS: u64 = 600_000;
@@ -199,6 +204,11 @@ pub struct RunRequest {
         range(max = 600_000)
     )]
     pub wait_ms: u64,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[schemars(
+        description = "Where a kumobad fleet should place the sandbox, such as {\"zone\": \"a\"}; a single kumobad accepts and ignores it"
+    )]
+    pub placement: serde_json::Map<String, serde_json::Value>,
 }
 
 impl RunRequest {
@@ -214,6 +224,7 @@ impl RunRequest {
                 network: self.network,
                 start: true,
                 wait_ms: self.wait_ms,
+                placement: self.placement,
             },
             ExecRequest {
                 argv: self.argv,
