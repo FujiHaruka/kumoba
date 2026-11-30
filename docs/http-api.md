@@ -26,6 +26,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 426 | `upgrade_required` | A `shell` request without the `kumoba-shell.v1` upgrade |
 | 429 | `capacity` | Every running slot is in use: `KUMOBAD_MAX_RUNNING` sandboxes are running or starting, or two macOS sandboxes already run. The reply carries `Retry-After: 5` |
 | 500 | `internal` | The daemon failed, such as a guest connection that broke |
+| 503 | `host_unavailable` | From a [fleet](#fleet) only: the sandbox's host did not answer, failed its health checks, or is refused, or no host is available |
 | 502 | `bad_gateway` | A preview's port or live view in the sandbox could not be reached, or sent a reply kumobad cannot read |
 | 504 | `gateway_timeout` | A preview's app sent no response headers within 30 s |
 
@@ -57,7 +58,7 @@ where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` 
   "hostname": "kumoba-1",
   "version": "0.9.0",
   "guestProtocolVersion": 3,
-  "images": [{"name": "default", "digest": "sha256:50eb0be2..."}],
+  "images": [{"name": "default", "kind": "linux", "digest": "sha256:50eb0be2..."}],
   "platform": {"os": "linux", "arch": "x86_64", "hypervisor": "kvm", "hypervisorAvailable": true, "cpus": 16, "memoryMib": 64000},
   "limits": {
     "maxRunning": 4,
@@ -72,6 +73,7 @@ where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` 
 
 - `hostId` is made once and kept in `KUMOBAD_STATE_DIR/host-id`, beside the sandboxes it names, so it survives restarts and upgrades and changes only with the state directory. It is lowercase letters, digits and `-`, never `.`. An admin may write their own id into that file; kumobad refuses to start if the file holds anything else. A copy of the state directory carries the id with it, so two hosts made from one VM or machine image that already ran kumobad, or from an rsync of the directory, report the same `hostId`. Leave `KUMOBAD_STATE_DIR` out of images you clone, or delete `host-id` before imaging, and each host makes its own on first start.
 - `version` is the kumoba version and `guestProtocolVersion` the guest agent protocol it speaks, so a client can refuse a host it does not support.
+- Each image's `kind` is `linux` for a disk file and `macos` for a macOS image directory; a sandbox of a `macos` image takes one of the host's macOS slots too.
 - Each image's `digest` is `sha256:` of its disk file, or for a macOS image directory of the lines `<file> <sha256>` for `root.raw`, `aux.img` and `machine.json` in that order. kumobad hashes images one at a time in the background: every image when it starts, and an image whose files changed (size, modification or change time) on the next `/v1/info` after the change. It keeps the results in `KUMOBAD_STATE_DIR/image-digests.json`, so a restart does not hash again. `digest` is `null` while the image is being hashed or waits behind other images, and while its files are missing.
 - `platform.hypervisor` is `kvm` on Linux and `hvf` (Hypervisor.framework) on a Mac; `hypervisorAvailable` says whether kumobad can use it right now (`/dev/kvm` opens for reading and writing, or `kern.hv_support` is 1). `cpus` counts the CPUs kumobad may run on and `memoryMib` the memory it may use: the host's, or on Linux a lower cgroup limit, as `KUMOBAD_MAX_RUNNING=auto` counts it.
 - `limits.maxRunning` is `KUMOBAD_MAX_RUNNING`; on a Mac `limits.macosMaxRunning` is the two-VM limit for macOS sandboxes. `defaults` is what a create without `cpu` or `memoryMib` gets, and `max` the most a create accepts. A macOS image ignores both: its sandboxes get the CPUs and memory its `machine.json` sets.
@@ -295,3 +297,41 @@ Every sandbox being created, started, stopped or deleted, in the order kumobad r
 ## Health
 
 `GET /healthz` → `{"ok": true}`, no authentication, on every listener. kumobad closes the connection after this reply, after a 401, after a preview link it refuses (403) and after the preview listener's 404, so a client without a token or a valid link cannot hold a connection open.
+
+## Fleet
+
+`kumobad fleet` ([Run a fleet of hosts](/guide/fleet)) answers this API for many hosts, with these differences:
+
+- **Ids.** Sandbox ids are `<hostId>.<sandboxId>`, in every reply that carries one: summaries, lists, the `sandbox` event of `/v1/run` and `sandboxId` in the access log. Every call on an id goes to that host. An id without a known host answers 404 `not_found`; a host that does not answer, failed its last health checks or is refused answers 503 `host_unavailable`. A call that is waiting for a host's answer ends with 503 `host_unavailable` as soon as the host fails its health checks, so a host that hangs does not hold calls forever. JSON answers the fleet rewrites (summaries, links) must also arrive within 30 s; once a streamed answer has started, such as an `exec` stream, a shell or a preview, it runs for as long as the host sends it.
+- **Placement.** `POST /v1/sandboxes` and `POST /v1/run` take an optional `"placement": {"key": "value"}`. With `start`, and for `/v1/run`, the fleet picks among hosts that are healthy, not draining, on an accepted version, serve the image and carry every placement label, the one with the most free slots; on a host's 429, `draining` or 503, or when the fleet could not connect to it, it tries the next one. When a host received the request but no complete answer came, the fleet does not try another host, since the sandbox may exist there: it answers 503 `host_unavailable` naming the host with `"mayExist": true`, so look for the sandbox on that host (by its labels) before creating again. A 503 without `mayExist` never reached a host. When all are full it answers 429 `capacity` with `Retry-After: 5`, or keeps trying until `waitMs` has passed. A create without `start` goes to the host with the most free slots. When no host serves the image it answers 400 `invalid_request` (503 `host_unavailable` when only unavailable hosts serve it), when none carries the labels 409 `conflict`, when all that could are draining 409 `draining`, and when no host is available 503 `host_unavailable`.
+- **Previews.** Preview paths are `/v1/preview/<hostId>/<token>/...` on the fleet's own listeners. The fleet forwards them to the host's preview URL, WebSocket upgrades included, without the fleet's token, and rewrites the host's redirects to keep the host in the path. `expose` and `desktop` return `path`, `url`, `watchPath` and `watchUrl` in that shape, with `url` under the fleet's preview URL; for the noVNC viewer the `path` parameter of its link, which names the WebSocket it opens, carries the host too. On the fleet's API listener, as on kumobad's, a preview answer is a download (`application/octet-stream`, `content-security-policy: sandbox`, `content-disposition: attachment`) that never runs in the API's origin; only the preview listener serves it as a page.
+- **`GET /v1/capacity`** sums `running` and `maxRunning` (and the macOS pair) over healthy hosts, sets `draining` when no healthy host is active, and lists every host under `hosts` with its `hostId`, `state` and its own capacity fields.
+- **`GET /v1/sandboxes`** asks every host with the same filters and merges the answers newest first, cut to `limit`. `truncated` is also true when a host did not answer; those hosts are listed in `unavailableHosts`.
+- **`GET /v1/access-log`** merges every host's page. `nextCursor` holds a position per host, so pages never skip or repeat entries, and each host contributes up to `limit` entries per page. Entries come host by host, in each host's recorded order, not sorted by time across hosts. Hosts that did not answer are listed in `unavailableHosts` and keep their position in `nextCursor`: `truncated` says whether the hosts that answered have more, and `nextCursor` stays set while a host is still owed its pages, so calling again with it later picks them up. A host removed from the fleet is dropped from the cursor and named once in `removedHosts`. The CLI prints the cursor to resume with when hosts did not answer.
+- **`GET /v1/events`** merges every host's feed. `nextCursor` holds each host's position, so pages never skip or repeat events and a client keeps polling with it as with one kumobad; a host added later starts from its oldest kept event. Events come host by host, each host's in its recorded order; the fleet does not sort them by `atMs` across hosts. `reset` and `gap` are true when they are for any host, and `resetHosts` and `gapHosts` name those hosts. A host that did not answer is listed in `unavailableHosts` and keeps its position, so its events arrive once it answers again; a host removed from the fleet is dropped from the cursor and named once in `removedHosts`.
+- **`POST /v1/secrets/delete`** goes to every host. When one did not answer it answers 503 `host_unavailable` with `deletedNames`, `deletedOnHosts` and `failedHosts` (each with `hostId` and `message`); repeat the call to delete the rest.
+- **Merged reads** (`/v1/capacity`, `/v1/sandboxes`, `/v1/access-log`, `/v1/events`, `/v1/secrets/delete`) wait at most 30 s for each host, and treat a host that has not answered by then as unavailable.
+- **`GET /v1/images`** lists every image a healthy host serves.
+- **`GET /v1/info`, `POST /v1/drain` and `DELETE /v1/drain`** answer 400 `invalid_request`. Read the hosts with `GET /v1/fleet/hosts` instead, and drain one with `kumobad fleet drain`.
+- **`GET /v1/fleet/hosts`** (fleet only) → `{"hosts": [...]}`, one entry per host:
+
+```json
+{
+  "hostId": "d371e8385e751d26",
+  "url": "https://host-a.example.com:7788",
+  "previewUrl": "https://host-a.example.com:7789",
+  "labels": {"zone": "a", "rack": "r1"},
+  "state": "active",
+  "version": "0.10.0",
+  "guestProtocolVersion": 3,
+  "hypervisorAvailable": true,
+  "images": ["default"],
+  "draining": false,
+  "drainStrict": false,
+  "capacity": {"running": 1, "maxRunning": 4},
+  "lastError": null
+}
+```
+
+`state` is `active`, `draining`, `unhealthy` (its last health checks failed) or `refused` (a version the fleet does not take, a different `hostId` than when it was added, or credentials it cannot read). `labels` are the host's own merged with the fleet's, the fleet's winning.
+

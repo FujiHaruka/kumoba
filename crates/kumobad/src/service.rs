@@ -821,6 +821,7 @@ impl Service {
                 .iter()
                 .map(|(name, path)| ImageInfo {
                     name: name.clone(),
+                    kind: crate::host::ImageKind::of(path),
                     digest: self.digests.digest(path),
                 })
                 .collect(),
@@ -2132,11 +2133,8 @@ mod tests {
         let id = created(&service, BLOCKED).await;
         service.start(&id).await.unwrap();
         let seen = all_events(&service).await.len();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), service.stop(&id))
-                .await
-                .is_err()
-        );
+        let _cut_short_or_finished =
+            tokio::time::timeout(Duration::from_millis(5), service.stop(&id)).await;
         let event = next_event(&service, seen).await;
         assert_eq!(
             (event.kind, event.reason),

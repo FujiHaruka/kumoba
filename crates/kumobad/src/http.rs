@@ -24,13 +24,13 @@ use tokio_util::sync::PollSender;
 pub type Body = BoxBody<Bytes, std::io::Error>;
 const JSON_LIMIT: usize = 1024 * 1024;
 
-fn full(bytes: impl Into<Bytes>) -> Body {
+pub(crate) fn full(bytes: impl Into<Bytes>) -> Body {
     Full::new(bytes.into())
         .map_err(|never| match never {})
         .boxed()
 }
 
-fn json_response(status: u16, value: Value) -> Response<Body> {
+pub(crate) fn json_response(status: u16, value: Value) -> Response<Body> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
@@ -41,7 +41,7 @@ fn json_response(status: u16, value: Value) -> Response<Body> {
 
 const CAPACITY_RETRY_SECONDS: &str = "5";
 
-fn error_response(error: ApiError) -> Response<Body> {
+pub(crate) fn error_response(error: ApiError) -> Response<Body> {
     let mut response = json_response(
         error.status(),
         json!({"error": error.code(), "message": error.to_string()}),
@@ -66,7 +66,7 @@ fn stream_response(content_type: &str, receiver: mpsc::Receiver<Bytes>) -> Respo
         .expect("static response headers")
 }
 
-async fn read_json<T: DeserializeOwned>(body: Incoming) -> ApiResult<T> {
+pub(crate) async fn read_json<T: DeserializeOwned>(body: Incoming) -> ApiResult<T> {
     read_json_within(body, JSON_LIMIT, Duration::from_secs(30)).await
 }
 
@@ -88,7 +88,7 @@ async fn read_json_within<T: DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|error| ApiError::bad_request(error.to_string()))
 }
 
-fn query(request: &Request<Incoming>) -> Vec<(String, String)> {
+pub(crate) fn query(request: &Request<Incoming>) -> Vec<(String, String)> {
     request
         .uri()
         .query()
@@ -108,7 +108,10 @@ fn required_param(params: &[(String, String)], name: &str) -> ApiResult<String> 
         .ok_or_else(|| ApiError::bad_request(format!("missing {name}")))
 }
 
-fn known_params(params: &[(String, String)], allowed: &[crate::catalog::Param]) -> ApiResult<()> {
+pub(crate) fn known_params(
+    params: &[(String, String)],
+    allowed: &[crate::catalog::Param],
+) -> ApiResult<()> {
     let Some((unknown, _)) = params
         .iter()
         .find(|(key, _)| !allowed.iter().any(|param| param.name == key))
@@ -126,7 +129,7 @@ fn known_params(params: &[(String, String)], allowed: &[crate::catalog::Param]) 
     }))
 }
 
-fn optional_param(params: &[(String, String)], name: &str) -> Option<String> {
+pub(crate) fn optional_param(params: &[(String, String)], name: &str) -> Option<String> {
     params
         .iter()
         .find(|(key, _)| key == name)
@@ -255,7 +258,7 @@ async fn pair(
     }
 }
 
-fn closing(mut response: Response<Body>) -> Response<Body> {
+pub(crate) fn closing(mut response: Response<Body>) -> Response<Body> {
     response.headers_mut().insert(
         hyper::header::CONNECTION,
         hyper::header::HeaderValue::from_static("close"),
@@ -1572,6 +1575,28 @@ where
     Ok(tunnel)
 }
 
+pub(crate) fn preview_head(
+    status: u16,
+    browse: bool,
+) -> (hyper::http::response::Builder, &'static [&'static str]) {
+    let allowed: &[&str] = match (status, browse) {
+        (101, _) => UPGRADE_RESPONSE_HEADERS,
+        (_, true) => BROWSER_RESPONSE_HEADERS,
+        (_, false) => PLAIN_RESPONSE_HEADERS,
+    };
+    let mut builder = Response::builder()
+        .status(status)
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff");
+    if status != 101 && !browse {
+        builder = builder
+            .header("content-type", "application/octet-stream")
+            .header("content-security-policy", "sandbox")
+            .header("content-disposition", "attachment");
+    }
+    (builder, allowed)
+}
+
 async fn relay_response<B, G>(
     mut tunnel: tokio::net::UnixStream,
     request: &mut Request<B>,
@@ -1599,21 +1624,7 @@ where
             "the live view was started without watch links; ask for the desktop link again".into(),
         ));
     }
-    let allowed: &[&str] = match (status, browse) {
-        (101, _) => UPGRADE_RESPONSE_HEADERS,
-        (_, true) => BROWSER_RESPONSE_HEADERS,
-        (_, false) => PLAIN_RESPONSE_HEADERS,
-    };
-    let mut builder = Response::builder()
-        .status(status)
-        .header("cache-control", "no-store")
-        .header("x-content-type-options", "nosniff");
-    if status != 101 && !browse {
-        builder = builder
-            .header("content-type", "application/octet-stream")
-            .header("content-security-policy", "sandbox")
-            .header("content-disposition", "attachment");
-    }
+    let (mut builder, allowed) = preview_head(status, browse);
     for line in lines.filter(|line| !line.is_empty()) {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim().to_ascii_lowercase();
@@ -2687,6 +2698,7 @@ mod tests {
             body["images"],
             serde_json::json!([{
                 "name": "default",
+                "kind": "linux",
                 "digest": "sha256:1044dec7206e8d7c9fbb4ae8f766668406d2567fc7fc1a160a9d4700fcf8f8e9"
             }])
         );

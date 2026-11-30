@@ -473,7 +473,29 @@ fn truncated_note(value: &Value) -> Option<String> {
     })
 }
 
+fn owed_note(value: &Value) -> Option<String> {
+    let hosts: Vec<&str> = value
+        .get("unavailableHosts")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if hosts.is_empty() {
+        return None;
+    }
+    Some(match value.get("nextCursor").and_then(Value::as_str) {
+        Some(cursor) => format!(
+            "{} did not answer; pass --cursor {cursor} later to read what they still owe",
+            hosts.join(", ")
+        ),
+        None => format!("{} did not answer, so this is incomplete", hosts.join(", ")),
+    })
+}
+
 fn print_json(value: &Value, parsed: &args::Parsed) {
+    if let Some(note) = owed_note(value) {
+        eprintln!("kumoba: {note}");
+    }
     if parsed.quiet {
         for id in ids(value) {
             say!("{id}");
@@ -549,7 +571,23 @@ async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::truncated_note;
+    use super::{owed_note, truncated_note};
+
+    #[test]
+    fn hosts_that_did_not_answer_get_their_resume_cursor() {
+        let owed = json!({"entries": [], "truncated": false, "nextCursor": "c1", "unavailableHosts": ["h2"]});
+        assert_eq!(
+            owed_note(&owed).unwrap(),
+            "h2 did not answer; pass --cursor c1 later to read what they still owe"
+        );
+        let list = json!({"sandboxes": [], "truncated": true, "unavailableHosts": ["h2", "h3"]});
+        assert!(
+            owed_note(&list)
+                .unwrap()
+                .starts_with("h2, h3 did not answer")
+        );
+        assert_eq!(owed_note(&json!({"entries": [], "nextCursor": "c"})), None);
+    }
     use serde_json::json;
 
     #[test]

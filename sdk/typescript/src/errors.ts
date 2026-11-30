@@ -9,6 +9,7 @@ export type KumobaErrorCode =
   | "conflict"
   | "upgrade_required"
   | "capacity"
+  | "host_unavailable"
   | "draining"
   | "guest_error"
   | "internal"

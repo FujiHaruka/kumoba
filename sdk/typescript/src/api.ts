@@ -56,7 +56,13 @@ const hostInfoSchema = z.object({
   hostname: z.string(),
   version: z.string(),
   guestProtocolVersion: z.number(),
-  images: z.array(z.object({ name: z.string(), digest: z.string().nullable() })),
+  images: z.array(
+    z.object({
+      name: z.string(),
+      kind: z.enum(["linux", "macos"]).optional().catch(undefined),
+      digest: z.string().nullable(),
+    })
+  ),
   platform: z.object({
     os: z.string(),
     arch: z.string(),

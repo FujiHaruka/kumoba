@@ -1,6 +1,8 @@
 mod access_log;
 mod catalog;
+mod dial;
 mod events;
+mod fleet;
 mod host;
 mod host_tls;
 mod hourly;
@@ -334,6 +336,8 @@ kumobad.sock. The SDKs find that socket and token by themselves.
                         certificates, and lets a client without one call only POST /v1/pair.
                         --force replaces existing keys, so every fleet must pair again
   kumobad host pair-code  prints a new one-time pairing code (valid for an hour)
+  kumobad fleet         serves one kumobad API in front of many kumobad hosts, and
+                        adds, lists, checks, drains and removes them (kumobad fleet --help)
 
 Environment, all optional:
   KUMOBA_HOME           base directory for the defaults below (default ~/.kumoba)
@@ -388,6 +392,9 @@ Environment, all optional:
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("fleet") {
+        std::process::exit(fleet::main(&args[1..]).await);
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print!("{USAGE}");
         return;

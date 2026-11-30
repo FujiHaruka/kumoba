@@ -10,7 +10,7 @@ const HOST_ID_FILE: &str = "host-id";
 const DIGEST_CACHE_FILE: &str = "image-digests.json";
 const HOST_ID_LENGTH: usize = 16;
 
-fn valid_host_id(id: &str) -> bool {
+pub fn valid_host_id(id: &str) -> bool {
     (1..=63).contains(&id.len())
         && id
             .bytes()
@@ -334,7 +334,25 @@ pub(crate) fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[serde(rename_all = "camelCase")]
 pub struct ImageInfo {
     pub name: String,
+    pub kind: ImageKind,
     pub digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageKind {
+    Linux,
+    Macos,
+}
+
+impl ImageKind {
+    pub fn of(image: &Path) -> Self {
+        if image.is_dir() {
+            ImageKind::Macos
+        } else {
+            ImageKind::Linux
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -420,6 +438,16 @@ mod tests {
             let error = load_or_create_host_id(dir.path()).unwrap_err();
             assert!(error.contains("is not a host id"), "{bad}: {error}");
         }
+    }
+
+    #[test]
+    fn an_image_directory_is_a_macos_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("default.raw");
+        std::fs::write(&raw, b"disk").unwrap();
+        assert_eq!(ImageKind::of(&raw), ImageKind::Linux);
+        assert_eq!(ImageKind::of(dir.path()), ImageKind::Macos);
+        assert_eq!(serde_json::to_value(ImageKind::Macos).unwrap(), "macos");
     }
 
     #[test]
