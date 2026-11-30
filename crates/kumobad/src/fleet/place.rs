@@ -350,11 +350,18 @@ pub async fn create(
     }
 }
 
+pub fn room_for(host: &Host, assigned: &BTreeMap<String, u64>, needed: u64) -> bool {
+    let sent = assigned.get(&host.record.host_id).copied().unwrap_or(0);
+    host.free_disk_bytes()
+        .is_none_or(|free| i128::from(free) - i128::from(sent) >= i128::from(needed))
+}
+
 pub fn import_targets(
     hosts: &[Arc<Host>],
     unhealthy_after: u32,
     source: Option<&Host>,
     assigned: &BTreeMap<String, u64>,
+    needed: u64,
 ) -> Result<Vec<Arc<Host>>, ApiError> {
     let excluded = source.map(|source| source.record.host_id.as_str());
     let others: Vec<&Arc<Host>> = hosts
@@ -378,15 +385,20 @@ pub fn import_targets(
             Refusal::NoHost.error()
         });
     }
-    let room = |host: &Arc<Host>| {
-        let taken = assigned.get(&host.record.host_id).copied().unwrap_or(0);
-        host.free_disk_bytes()
-            .unwrap_or(0)
-            .saturating_sub(i64::try_from(taken).unwrap_or(i64::MAX))
-    };
+    active.retain(|host| room_for(host, assigned, needed));
+    if active.is_empty() {
+        return Err(ApiError::Coded {
+            status: 507,
+            code: "disk_full",
+            message: "no host in this fleet that could take the sandbox has room for its disk"
+                .into(),
+        });
+    }
+    let sent = |host: &Arc<Host>| assigned.get(&host.record.host_id).copied().unwrap_or(0);
     active.sort_by(|left, right| {
-        room(right)
-            .cmp(&room(left))
+        sent(left)
+            .cmp(&sent(right))
+            .then_with(|| right.free_disk_bytes().cmp(&left.free_disk_bytes()))
             .then_with(|| right.free_slots().cmp(&left.free_slots()))
             .then_with(|| left.record.host_id.cmp(&right.record.host_id))
     });
@@ -395,7 +407,13 @@ pub fn import_targets(
 
 pub async fn import(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Response<Body>> {
     let params = crate::http::query(&request);
-    let host = match import_host(fleet, &params) {
+    let needed = request
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let host = match import_host(fleet, &params, needed) {
         Ok(host) => host,
         Err(error) => return Ok(crate::http::refuse_upload(request.into_body(), error).await),
     };
@@ -409,7 +427,11 @@ pub async fn import(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult
     .await
 }
 
-fn import_host(fleet: &Arc<Fleet>, params: &[(String, String)]) -> ApiResult<Arc<Host>> {
+fn import_host(
+    fleet: &Arc<Fleet>,
+    params: &[(String, String)],
+    needed: u64,
+) -> ApiResult<Arc<Host>> {
     let named = crate::http::optional_param(params, "host");
     Ok(match named {
         Some(host_id) => {
@@ -432,6 +454,7 @@ fn import_host(fleet: &Arc<Fleet>, params: &[(String, String)]) -> ApiResult<Arc
             fleet.unhealthy_after,
             None,
             &BTreeMap::new(),
+            needed,
         )?
         .remove(0),
     })

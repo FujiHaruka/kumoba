@@ -468,6 +468,7 @@ async fn copy_to(
     marker: u64,
     key: &str,
     destination: &Arc<health::Host>,
+    assigned: &BTreeMap<String, u64>,
 ) -> Attempt {
     let from = route::join(&source.record.host_id, sandbox_id);
     let to_host = &destination.record.host_id;
@@ -506,6 +507,11 @@ async fn copy_to(
         .and_then(|value| value.parse::<u64>().ok());
     if exported != Some(marker) {
         return Attempt::Failed(format!("{from} changed while the move began; run it again"));
+    }
+    if !place::room_for(destination, assigned, length) {
+        return Attempt::Next(format!(
+            "host {to_host} has no room for the {length}-byte archive"
+        ));
     }
     let imported = match place::send_import(
         destination,
@@ -583,6 +589,7 @@ async fn relocate(
             MOVE_UNHEALTHY_AFTER,
             Some(source.as_ref()),
             assigned,
+            0,
         )
         .map_err(|error| error.to_string())?,
     };
@@ -593,7 +600,7 @@ async fn relocate(
         if copied.is_some() {
             break;
         }
-        match copy_to(&source, sandbox_id, marker, &key, destination).await {
+        match copy_to(&source, sandbox_id, marker, &key, destination, assigned).await {
             Attempt::Copied(to, length) => {
                 copied = Some(to);
                 sent = length;

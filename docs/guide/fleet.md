@@ -111,7 +111,7 @@ kumobad fleet move HOST_A.SANDBOX_ID HOST_B   # or leave HOST_B out for the acti
 kumobad fleet drain HOST_A --move-stopped     # drain, then move every stopped sandbox off it
 ```
 
-Both export the sandbox from its host, import it on another active host of the same architecture and guest protocol, and only then delete the original, printing a line `{"from": "...", "to": "..."}` per sandbox with its new id. Without a named host the fleet picks the one with the most free disk, and a drain spreads its moves across the hosts; a host that refuses the import (short of disk, draining, or the disk is larger than its images) passes it to the next.
+Both export the sandbox from its host, import it on another active host of the same architecture and guest protocol, and only then delete the original, printing a line `{"from": "...", "to": "..."}` per sandbox with its new id. Without a named host the fleet picks among the hosts with room for the disk, and a drain spreads its moves across the hosts with room, sending each to the one that has taken the fewest bytes so far; a host that refuses the import (short of disk, draining, or the disk is larger than its images) passes it to the next.
 
 - A moved sandbox takes its whole disk on the new host, even where it shared most of it with its image on the old one, so a host taking many moves needs that much free space.
 - The original is deleted only if it is still stopped as it was when it was exported. If it was started in between, it stays, the copy is removed, and the line has an `error`; move it again.

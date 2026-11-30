@@ -3139,7 +3139,7 @@ async fn import_targets_skip_the_source_and_drained_hosts_and_spread_by_room() {
     let source = fleet.fleet.registry.host(&first.id).unwrap();
     let ids = |assigned: &BTreeMap<String, u64>| -> Option<Vec<String>> {
         let hosts = fleet.fleet.registry.hosts();
-        super::place::import_targets(&hosts, 1, Some(source.as_ref()), assigned)
+        super::place::import_targets(&hosts, 1, Some(source.as_ref()), assigned, 0)
             .ok()
             .map(|targets| {
                 targets
@@ -3151,8 +3151,10 @@ async fn import_targets_skip_the_source_and_drained_hosts_and_spread_by_room() {
     let open = ids(&BTreeMap::new()).unwrap();
     assert_eq!(open.len(), 2);
     assert!(!open.contains(&first.id));
-    let assigned = BTreeMap::from([(open[0].clone(), u64::MAX >> 2)]);
+    let assigned = BTreeMap::from([(open[0].clone(), 1)]);
     assert_eq!(ids(&assigned).unwrap(), [open[1].clone(), open[0].clone()]);
+    let full = BTreeMap::from([(open[0].clone(), u64::MAX >> 2)]);
+    assert_eq!(ids(&full).unwrap(), [open[1].clone()]);
     for host in [&second, &third] {
         host.service
             .set_drain(crate::service::Drain::On { strict: false });
