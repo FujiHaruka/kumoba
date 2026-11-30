@@ -375,14 +375,41 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
     match resolved.operation {
         Operation::Commands => Ok(json_response(200, crate::catalog::catalog())),
         Operation::Images => Ok(json_response(200, json!({"images": service.image_names()}))),
-        Operation::Capacity => Ok(json_response(
-            200,
-            capacity(
+        Operation::Capacity => {
+            let mut value = capacity(
                 service.runtime.capacity(),
                 service.max_running_source(),
                 service.drain(),
-            ),
-        )),
+            );
+            if let Some(disk) = service.disk().await {
+                value["disk"] = json!(disk);
+            }
+            Ok(json_response(200, value))
+        }
+        Operation::PruneStopped => {
+            let params = query(&request);
+            let older_than_ms = required_param(&params, "olderThanMs")?
+                .parse::<u64>()
+                .map_err(|_| {
+                    ApiError::bad_request(
+                        "invalid olderThanMs: expected a whole number of milliseconds",
+                    )
+                })?;
+            let dry_run = match optional_param(&params, "dryRun").as_deref() {
+                None | Some("false" | "0") => false,
+                Some("true" | "1") => true,
+                Some(other) => {
+                    return Err(ApiError::bad_request(format!(
+                        "invalid dryRun {other:?}: expected true or false"
+                    )));
+                }
+            };
+            let pruned = service.prune_stopped(older_than_ms, dry_run).await?;
+            Ok(json_response(
+                200,
+                serde_json::to_value(pruned).expect("pruned serializes"),
+            ))
+        }
         Operation::Drain => {
             let strict = match optional_param(&query(&request), "strict").as_deref() {
                 None | Some("false" | "0") => false,
@@ -403,10 +430,14 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             service.set_drain(crate::service::Drain::Off);
             Ok(json_response(200, json!({"draining": false})))
         }
-        Operation::Info => Ok(json_response(
-            200,
-            serde_json::to_value(service.info()).expect("info serializes"),
-        )),
+        Operation::Info => {
+            let mut info = service.info();
+            info.disk = service.disk().await;
+            Ok(json_response(
+                200,
+                serde_json::to_value(info).expect("info serializes"),
+            ))
+        }
         Operation::AccessLog => {
             let params = query(&request);
             let now = crate::service::now_ms();
@@ -2623,6 +2654,182 @@ mod tests {
             runtime.capacity().memory_mib_in_use == 0
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_create_short_of_disk_is_refused_before_any_copy() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_secs(60), |config| {
+                config.min_free_disk_bytes = u64::MAX >> 1;
+            })
+            .await;
+        let service = daemon.service(runtime.clone()).await;
+        let (mut sender, _connection) = connect(service).await;
+        for (path, body) in [
+            ("/v1/sandboxes", r#"{"image":"default"}"#),
+            (
+                "/v1/sandboxes",
+                r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
+            ),
+            (
+                "/v1/run",
+                r#"{"argv":["true"],"network":{"mode":"blocked"}}"#,
+            ),
+        ] {
+            let begun = std::time::Instant::now();
+            let (status, _, body) = reply(&mut sender, json_request("POST", path, body)).await;
+            assert!(begun.elapsed() < Duration::from_secs(1), "{path}");
+            assert_eq!(
+                (status, body["error"].as_str()),
+                (507, Some("disk_full")),
+                "{path}: {body}"
+            );
+            assert!(
+                body["message"].as_str().unwrap().contains("must stay free"),
+                "{body}"
+            );
+            assert!(
+                sandbox_dirs(&daemon).is_empty(),
+                "{path} left a disk behind"
+            );
+        }
+        assert_eq!(runtime.capacity().running, 0);
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        let disk = &capacity["disk"];
+        assert!(disk["totalBytes"].as_u64().unwrap() > 0, "{capacity}");
+        assert!(
+            disk["freeBytes"].as_u64().unwrap() <= disk["totalBytes"].as_u64().unwrap(),
+            "{capacity}"
+        );
+        assert_eq!(disk["minFreeBytes"], u64::MAX >> 1);
+        assert_eq!(disk["stoppedSandboxBytes"], 0);
+    }
+
+    #[tokio::test]
+    async fn disk_reports_count_what_stopped_sandboxes_hold() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let (mut sender, _connection) = connect(service).await;
+        let stopped_bytes =
+            |value: &serde_json::Value| value["disk"]["stoppedSandboxBytes"].as_u64().unwrap();
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(stopped_bytes(&capacity), 0);
+        let (status, _, created) = reply(
+            &mut sender,
+            json_request(
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","network":{"mode":"blocked"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        let held = stopped_bytes(&capacity);
+        assert!(held > 0, "{capacity}");
+        let (_, _, info) = reply(&mut sender, json_request("GET", "/v1/info", "")).await;
+        assert_eq!(stopped_bytes(&info), held);
+        assert!(info["disk"]["freeBytes"].as_u64().is_some(), "{info}");
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("POST", &format!("/v1/sandboxes/{id}/start"), ""),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(stopped_bytes(&capacity), 0);
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("POST", &format!("/v1/sandboxes/{id}/stop"), ""),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert!(stopped_bytes(&capacity) > 0, "{capacity}");
+        let (status, _, _) = reply(
+            &mut sender,
+            json_request("DELETE", &format!("/v1/sandboxes/{id}"), ""),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(stopped_bytes(&capacity), 0);
+    }
+
+    #[tokio::test]
+    async fn prune_stopped_deletes_old_stopped_sandboxes_oldest_first() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime.clone()).await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let mut stopped = Vec::new();
+        for _ in 0..2 {
+            let (_, _, created) = reply(
+                &mut sender,
+                json_request(
+                    "POST",
+                    "/v1/sandboxes",
+                    r#"{"image":"default","network":{"mode":"blocked"}}"#,
+                ),
+            )
+            .await;
+            stopped.push(created["id"].as_str().unwrap().to_string());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (status, _, running) = reply(
+            &mut sender,
+            json_request(
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{running}");
+        let running = running["id"].as_str().unwrap().to_string();
+        let ids = |body: &serde_json::Value| -> Vec<String> {
+            body["sandboxes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|sandbox| sandbox["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let prune =
+            |query: &str| json_request("POST", &format!("/v1/sandboxes/prune-stopped{query}"), "");
+        let (status, _, body) = reply(&mut sender, prune("")).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (400, Some("invalid_request"))
+        );
+        let (status, _, body) = reply(&mut sender, prune("?olderThanMs=soon")).await;
+        assert_eq!(status, 400, "{body}");
+        let (_, _, recent) = reply(&mut sender, prune("?olderThanMs=3600000")).await;
+        assert!(ids(&recent).is_empty(), "{recent}");
+        let (status, _, dry) = reply(&mut sender, prune("?olderThanMs=0&dryRun=true")).await;
+        assert_eq!(status, 200, "{dry}");
+        assert_eq!(dry["dryRun"], true);
+        assert_eq!(ids(&dry), stopped);
+        assert!(dry["freedBytes"].as_u64().unwrap() > 0, "{dry}");
+        assert_eq!(runtime.list().await.unwrap().len(), 3);
+        let (status, _, pruned) = reply(&mut sender, prune("?olderThanMs=0")).await;
+        assert_eq!(status, 200, "{pruned}");
+        assert_eq!(pruned["dryRun"], false);
+        assert_eq!(ids(&pruned), stopped);
+        assert_eq!(pruned["freedBytes"], dry["freedBytes"]);
+        let left: Vec<String> = runtime
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(left, std::slice::from_ref(&running));
+        assert_eq!(sandbox_dirs(&daemon), [running]);
+        let (_, _, again) = reply(&mut sender, prune("?olderThanMs=0")).await;
+        assert!(ids(&again).is_empty(), "{again}");
     }
 
     async fn until(what: &str, done: impl Fn() -> bool) {

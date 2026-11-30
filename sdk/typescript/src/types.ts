@@ -87,6 +87,13 @@ export type MaxRunningSource =
       sandboxMib: number;
     };
 
+export type DiskUsage = {
+  freeBytes: number;
+  totalBytes: number;
+  stoppedSandboxBytes: number;
+  minFreeBytes: number;
+};
+
 export type Capacity = {
   running: number;
   maxRunning: number;
@@ -95,6 +102,7 @@ export type Capacity = {
   macosMaxRunning?: number | undefined;
   memoryMibInUse?: number | undefined;
   memoryMibBudget?: number | undefined;
+  disk?: DiskUsage | undefined;
   draining?: boolean | undefined;
   drainStrict?: boolean | undefined;
 };
@@ -127,6 +135,22 @@ export type HostInfo = {
   labels: Record<string, string>;
   draining?: boolean | undefined;
   drainStrict?: boolean | undefined;
+  disk?: DiskUsage | undefined;
+};
+
+export type PruneOptions = CallOptions & { olderThanMs: number; dryRun?: boolean };
+
+export type PrunedSandbox = {
+  id: string;
+  createdAt: Date;
+  stoppedAt?: Date;
+  bytes: number;
+};
+
+export type PruneResult = {
+  dryRun: boolean;
+  sandboxes: PrunedSandbox[];
+  freedBytes: number;
 };
 
 export type StopOptions = CallOptions & {

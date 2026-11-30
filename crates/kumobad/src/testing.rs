@@ -198,12 +198,23 @@ impl Daemon {
         max_running: usize,
         memory_budget_mib: Option<u64>,
     ) -> Runtime {
+        self.runtime_tuned(boot_timeout, |config| {
+            config.max_running = max_running;
+            config.memory_budget_mib = memory_budget_mib;
+        })
+        .await
+    }
+
+    pub async fn runtime_tuned(
+        &self,
+        boot_timeout: Duration,
+        tune: impl FnOnce(&mut RuntimeConfig),
+    ) -> Runtime {
         let worker = self.root.path().join("worker");
         let mut config =
             RuntimeConfig::new(&worker, &worker, &worker, self.root.path().join("runtime"));
         config.boot_timeout = boot_timeout;
-        config.max_running = max_running;
-        config.memory_budget_mib = memory_budget_mib;
+        tune(&mut config);
         let (exit_tx, exits) = tokio::sync::mpsc::unbounded_channel();
         config.exit_sink = Some(ExitSink::new(move |id| {
             let _ = exit_tx.send(id);

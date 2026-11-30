@@ -90,6 +90,10 @@ The reader of `kumoba exec` or `kumoba run` output closed early, as in `kumoba e
 
 `KUMOBAD_MAX_RUNNING` sandboxes are already running or booting. A create that starts, `kumoba run` and the TypeScript SDK's `create()` refuse at once, before any disk is copied, so retrying costs little; the reply carries `Retry-After: 5`. Stop or delete a sandbox, raise `KUMOBAD_MAX_RUNNING` (with `auto`, lower `KUMOBAD_SANDBOX_MEMORY_MIB` or `KUMOBAD_RESERVED_MEMORY_MIB`), or pass `waitMs` (`--wait-ms` in the CLI) to wait for a free slot. `kumoba capacity` shows how many slots are in use. With `KUMOBAD_ADMIT_BY_MEMORY=1` the same 429 also means the new sandbox's `memoryMib` does not fit in what is left of the memory budget: `memoryMibInUse` and `memoryMibBudget` in `kumoba capacity` show how much is taken. Ask for less memory, stop a large sandbox, or lower `KUMOBAD_RESERVED_MEMORY_MIB`.
 
+## `not enough free disk` (507 `disk_full`)
+
+A create, a create with `start` or `kumoba run` would have left less free disk in `KUMOBAD_STATE_DIR` than `KUMOBAD_MIN_FREE_DISK_MIB`, or its copy of the image would not fit at all. kumobad refused it before copying anything, so nothing was left behind. Unlike 429 it does not clear by itself, and the TypeScript SDK marks it not retryable. `kumoba capacity` shows `disk.freeBytes` and `disk.stoppedSandboxBytes`, what stopped sandboxes hold. Delete sandboxes you no longer need, or run `kumoba prune-stopped --older-than-ms 86400000 --dry-run` to see which stopped sandboxes are older than a day and how much they hold, then again without `--dry-run` to delete them. On Linux, a filesystem with reflinks (Btrfs, or XFS made with `reflink=1`) for the state directory makes each copy nearly free.
+
 ## `running sandbox capacity exhausted` when starting a macOS sandbox
 
 Apple allows two macOS VMs running on a Mac at once, counting VMs from other apps such as UTM or Tart. Stop a macOS sandbox, or quit the other app's VM, and start again. See [Run macOS in a sandbox](/guide/macos#limits).

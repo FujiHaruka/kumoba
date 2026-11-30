@@ -406,3 +406,42 @@ async fn a_runtime_refuses_a_memory_budget_that_holds_no_sandbox() {
     config.memory_budget_mib = Some(256);
     assert!(Runtime::open(config).await.is_ok());
 }
+
+#[tokio::test]
+async fn a_create_or_snapshot_short_of_disk_is_refused_before_any_copy() {
+    let store = Store::new();
+    let exe = std::env::current_exe().unwrap();
+    let id = {
+        let runtime = store.runtime(1).await;
+        let free = runtime.disk_space().unwrap();
+        assert!(free.total_bytes >= free.free_bytes && free.total_bytes > 0);
+        runtime.create(store.config()).await.unwrap().id()
+    };
+    let mut config = RuntimeConfig::new(&exe, &exe, &exe, store.state.path());
+    config.min_free_disk_bytes = u64::MAX >> 1;
+    let runtime = Runtime::open(config).await.unwrap();
+    let begun = Instant::now();
+    assert!(matches!(
+        runtime.create(store.config()).await,
+        Err(Error::DiskFull { min_free_bytes, .. }) if min_free_bytes == u64::MAX >> 1
+    ));
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert_eq!(runtime.list().await.unwrap(), [id]);
+    let sandboxes = std::fs::read_dir(store.state.path().join("sandboxes"))
+        .unwrap()
+        .count();
+    assert_eq!(sandboxes, 1);
+    let mut sandbox = runtime.get(id).await.unwrap();
+    assert!(sandbox.disk_bytes().unwrap() > 0);
+    assert!(matches!(
+        sandbox.snapshot().await,
+        Err(Error::DiskFull { .. })
+    ));
+    assert_eq!(
+        std::fs::read_dir(store.state.path().join("snapshots"))
+            .unwrap()
+            .count(),
+        0
+    );
+    sandbox.delete().await.unwrap();
+}

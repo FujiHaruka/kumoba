@@ -10,6 +10,7 @@ export type KumobaErrorCode =
   | "upgrade_required"
   | "capacity"
   | "exceeds_host_memory"
+  | "disk_full"
   | "host_unavailable"
   | "draining"
   | "not_idle"

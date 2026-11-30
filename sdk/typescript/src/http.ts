@@ -326,7 +326,8 @@ function responseError(status: number, body: Buffer): KumobaError {
     ? (parsed.data.message ?? parsed.data.error ?? text)
     : text || `kumobad responded ${String(status)}`;
   const code = parsed.success ? (parsed.data.error ?? "daemon_error") : "daemon_error";
-  return new KumobaError(message, { status, code, retryable: status === 429 || status >= 500 });
+  const retryable = (status === 429 || status >= 500) && code !== "disk_full";
+  return new KumobaError(message, { status, code, retryable });
 }
 
 function wrapTransportError(

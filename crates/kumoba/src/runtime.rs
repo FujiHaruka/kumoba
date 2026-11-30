@@ -15,6 +15,8 @@ use std::{
 pub(crate) struct Inner {
     pub config: RuntimeConfig,
     pub admission: Arc<Admission>,
+    pub disk: Arc<crate::disk_space::DiskGuard>,
+    pub clones: std::sync::Mutex<Option<bool>>,
     pub _lock: File,
     pub authority: Option<Arc<crate::secret_https::Authority>>,
 }
@@ -34,6 +36,33 @@ impl Inner {
             ));
         };
         store.validate_bindings(&config.secrets, policy)
+    }
+
+    pub(crate) fn clones(&self) -> bool {
+        let mut known = self
+            .clones
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.is_none() {
+            *known = crate::disk_copy::clones_in(&self.config.state_dir.join("sandboxes"));
+        }
+        known.unwrap_or(false)
+    }
+
+    pub(crate) fn copy_into(
+        &self,
+        claim: &crate::DiskClaim,
+        copy: crate::disk_copy::CopyHook,
+        source: &Path,
+        target: &Path,
+        clones: bool,
+    ) -> Result<u64> {
+        let directory = target.parent().unwrap_or(Path::new("/"));
+        let estimated = crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, clones)?;
+        let full = crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, false)?;
+        copy(source, target, &mut || {
+            claim.grow(full.saturating_sub(estimated))
+        })
     }
 
     pub(crate) fn slot(&self, need: Need, reservation: Option<Reservation>) -> Result<Slot> {
@@ -158,6 +187,11 @@ impl Runtime {
         let lock = locked(&config.state_dir.join("owner.lock"))?;
         private_dir(&config.state_dir.join("sandboxes"))?;
         private_dir(&config.state_dir.join("snapshots"))?;
+        let clones = std::sync::Mutex::new(crate::disk_copy::clones_in(
+            &config.state_dir.join("sandboxes"),
+        ));
+        let disk =
+            crate::disk_space::DiskGuard::new(config.state_dir.clone(), config.min_free_disk_bytes);
         let trash = config.state_dir.join("trash");
         private_dir(&trash)?;
         for entry in std::fs::read_dir(&trash)? {
@@ -184,6 +218,8 @@ impl Runtime {
             inner: Arc::new(Inner {
                 config,
                 admission,
+                disk,
+                clones,
                 _lock: lock,
                 authority,
             }),
@@ -213,6 +249,18 @@ impl Runtime {
         Ok(Reservation { slot })
     }
 
+    pub fn disk_space(&self) -> std::io::Result<crate::DiskSpace> {
+        self.inner.disk.space()
+    }
+
+    pub fn min_free_disk_bytes(&self) -> u64 {
+        self.inner.disk.min_free_bytes()
+    }
+
+    pub fn claim_disk(&self, bytes: u64) -> Result<crate::DiskClaim> {
+        self.inner.disk.claim(bytes)
+    }
+
     pub fn capacity(&self) -> Capacity {
         let usage = self.inner.admission.usage();
         Capacity {
@@ -230,17 +278,15 @@ impl Runtime {
         config: SandboxConfig,
         digest: Option<String>,
     ) -> Result<Sandbox> {
-        self.create_verified_with_copy(config, digest, |source, target| {
-            crate::disk_copy::copy_disk(source, target)
-        })
-        .await
+        self.create_verified_with_copy(config, digest, crate::disk_copy::copy_disk)
+            .await
     }
 
     pub(crate) async fn create_verified_with_copy(
         &self,
         mut config: SandboxConfig,
         digest: Option<String>,
-        copy: fn(&Path, &Path) -> std::io::Result<u64>,
+        copy: crate::disk_copy::CopyHook,
     ) -> Result<Sandbox> {
         config.validate()?;
         self.inner.validate_secrets(&config)?;
@@ -267,16 +313,38 @@ impl Runtime {
             inner.admission.check(config.memory_mib.into())?;
             let id = SandboxId(uuid::Uuid::new_v4());
             let parent = inner.config.state_dir.join("sandboxes");
+            let sources: Vec<PathBuf> = if machine {
+                MACHINE_FILES.iter().map(|name| source.join(name)).collect()
+            } else {
+                vec![source.clone()]
+            };
+            let clones = inner.clones();
+            let claim = inner
+                .disk
+                .claim(crate::disk_copy::bytes_needed(&sources, &parent, clones)?)?;
             let staging = tempfile::Builder::new()
                 .prefix(".creating-")
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in(&parent)?;
+            claim.writing_into(staging.path());
             if machine {
                 for name in MACHINE_FILES {
-                    copy(&source.join(name), &staging.path().join(name))?;
+                    inner.copy_into(
+                        &claim,
+                        copy,
+                        &source.join(name),
+                        &staging.path().join(name),
+                        clones,
+                    )?;
                 }
             } else {
-                copy(&source, &staging.path().join("root.raw"))?;
+                inner.copy_into(
+                    &claim,
+                    copy,
+                    &source,
+                    &staging.path().join("root.raw"),
+                    clones,
+                )?;
             }
             if let Some(digest) = digest
                 && hash_file(&staging.path().join("root.raw"))? != digest
@@ -297,6 +365,7 @@ impl Runtime {
             save_manifest(staging.path(), &manifest)?;
             let directory = parent.join(id.to_string());
             std::fs::rename(staging.path(), &directory)?;
+            drop(claim);
             File::open(&parent)?.sync_all()?;
             let lock = locked(&directory.join("disk.lock"))?;
             Ok(Sandbox::new(inner, directory, manifest, lock))
@@ -414,12 +483,19 @@ pub(crate) fn snapshot(
     config: SandboxConfig,
 ) -> Result<Snapshot> {
     let parent = inner.config.state_dir.join("snapshots");
+    let clones = inner.clones();
+    let claim = inner.disk.claim(crate::disk_copy::bytes_needed(
+        &[source.to_path_buf()],
+        &parent,
+        clones,
+    )?)?;
     let temp = tempfile::Builder::new()
         .prefix(".creating-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(&parent)?;
+    claim.writing_into(temp.path());
     let target = temp.path().join("root.raw");
-    crate::disk_copy::copy_disk(source, &target)?;
+    inner.copy_into(&claim, crate::disk_copy::copy_disk, source, &target, clones)?;
     File::open(&target)?.sync_all()?;
     let manifest = SnapshotManifest {
         version: 2,
@@ -439,6 +515,7 @@ pub(crate) fn snapshot(
     File::open(&target)?.sync_all()?;
     File::open(temp.path())?.sync_all()?;
     std::fs::rename(temp.path(), &directory)?;
+    drop(claim);
     File::open(parent)?.sync_all()?;
     Ok(Snapshot { directory })
 }

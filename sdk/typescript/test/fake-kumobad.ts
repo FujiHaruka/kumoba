@@ -95,8 +95,10 @@ export type FakeKumobad = {
   stalledClosed: number;
   maxRunning: number;
   maxRunningSource: unknown;
-  memory: { memoryMibInUse: number; memoryMibBudget?: number } | undefined;
+  capacityExtra: Record<string, unknown>;
   createRefusal: { status: number; body: unknown } | undefined;
+  pruneQueries: string[];
+  pruneReply: unknown;
   olderDaemon: boolean;
   draining: { strict: boolean } | undefined;
   createBodies: Record<string, unknown>[];
@@ -198,8 +200,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     stalledClosed: 0,
     maxRunning: Number.POSITIVE_INFINITY,
     maxRunningSource: undefined,
-    memory: undefined,
+    capacityExtra: {},
     createRefusal: undefined,
+    pruneQueries: [],
+    pruneReply: { dryRun: false, sandboxes: [], freedBytes: 0 },
     olderDaemon: false,
     draining: undefined,
     createBodies: [],
@@ -339,6 +343,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         });
         return;
       }
+      if (method === "POST" && url.pathname === "/v1/sandboxes/prune-stopped") {
+        fake.pruneQueries.push(url.search);
+        send(response, 200, fake.pruneReply);
+        return;
+      }
       if (url.pathname === "/v1/drain" && (method === "POST" || method === "DELETE")) {
         fake.draining =
           method === "POST" ? { strict: url.searchParams.get("strict") === "true" } : undefined;
@@ -353,7 +362,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           running: running(fake),
           maxRunning: fake.maxRunning,
           maxRunningSource: fake.maxRunningSource,
-          ...fake.memory,
+          ...fake.capacityExtra,
           draining: fake.draining !== undefined,
           drainStrict: fake.draining?.strict === true,
         });

@@ -34,10 +34,16 @@ impl TestHost {
         labels: &[(&str, &str)],
         memory_budget_mib: Option<u64>,
     ) -> Self {
+        Self::tuned(labels, |config| {
+            config.max_running = max_running;
+            config.memory_budget_mib = memory_budget_mib;
+        })
+        .await
+    }
+
+    async fn tuned(labels: &[(&str, &str)], tune: impl FnOnce(&mut kumoba::RuntimeConfig)) -> Self {
         let daemon = Daemon::new();
-        let runtime = daemon
-            .runtime_within(Duration::from_millis(300), max_running, memory_budget_mib)
-            .await;
+        let runtime = daemon.runtime_tuned(Duration::from_millis(300), tune).await;
         let labels = labels
             .iter()
             .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
@@ -482,6 +488,57 @@ async fn hosts_rank_by_the_smaller_of_free_slots_and_free_memory() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_host_short_of_disk_passes_the_create_to_the_next_one() {
+    let short = TestHost::tuned(&[], |config| {
+        config.max_running = 8;
+        config.min_free_disk_bytes = u64::MAX >> 1;
+    })
+    .await;
+    let roomy = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[short.new_host(None), roomy.new_host(None)]).await;
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    assert!(created["id"].as_str().unwrap().starts_with(&roomy.id));
+    assert_eq!(short.sandboxes(), 0);
+    let mut fleet = TestFleet::new(&[short.new_host(None)]).await;
+    let begun = std::time::Instant::now();
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "start": true, "waitMs": 60000, "network": {"mode": "blocked"}}),
+        )
+        .await;
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (507, Some("disk_full")),
+        "{body}"
+    );
+    let gone = TestHost::new(8, &[]).await;
+    let mut fleet = TestFleet::new(&[short.new_host(None), gone.new_host(None)]).await;
+    gone.stop();
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable")),
+        "a host that may have room did not answer: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_create_with_start_waits_for_a_slot_on_any_host() {
     let first = TestHost::new(1, &[]).await;
     let second = TestHost::new(1, &[]).await;
@@ -729,6 +786,20 @@ async fn reads_merge_across_hosts() {
         (status, body["error"].as_str()),
         (400, Some("invalid_request"))
     );
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes/prune-stopped?olderThanMs=0",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_request")),
+        "{body}"
+    );
+    let (_, _, list) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
+    assert_eq!(list["sandboxes"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
