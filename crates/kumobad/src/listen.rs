@@ -7,10 +7,13 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream, UnixListener},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
@@ -113,18 +116,76 @@ impl RefusalLog {
 
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 
+pub struct Permitted<S> {
+    stream: S,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl<S> Permitted<S> {
+    pub fn new(stream: S, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            stream,
+            _permit: permit,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Permitted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(context, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Permitted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(context, buffer)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffers: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(context, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(context)
+    }
+}
+
 pub fn serve<S>(
     stream: S,
     service: Arc<Service>,
     token: Arc<Vec<u8>>,
     listener: http::Listener,
     limits: Limits,
-    permit: Option<OwnedSemaphorePermit>,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let _permit = permit;
         let handler = service_fn(move |request| {
             http::handle(request, service.clone(), token.clone(), listener)
         });
@@ -147,19 +208,19 @@ fn accept(
     refusals: Arc<RefusalLog>,
 ) {
     let listener = tcp.kind;
+    let peer = stream.peer_addr().ok();
+    let stream = Permitted::new(stream, permit);
     let Some(acceptor) = tcp.tls.clone() else {
-        serve(stream, service, token, listener, limits, Some(permit));
+        serve(stream, service, token, listener, limits);
         return;
     };
     tokio::spawn(async move {
-        let peer = stream.peer_addr().ok();
-        let error = match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream))
-            .await
-        {
-            Ok(Ok(stream)) => return serve(stream, service, token, listener, limits, Some(permit)),
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => "the TLS handshake timed out".to_string(),
-        };
+        let error =
+            match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream)).await {
+                Ok(Ok(stream)) => return serve(stream, service, token, listener, limits),
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "the TLS handshake timed out".to_string(),
+            };
         if let Some(suppressed) = refusals.admit(Instant::now()) {
             eprintln!(
                 "{}",
@@ -307,12 +368,11 @@ impl Listening {
                     let permit = admit(&permits).await;
                     match listener.accept().await {
                         Ok((stream, _)) => serve(
-                            stream,
+                            Permitted::new(stream, permit),
                             service.clone(),
                             token.clone(),
                             http::Listener::Api,
                             limits,
-                            Some(permit),
                         ),
                         Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
                     }
@@ -349,8 +409,61 @@ impl Listening {
 
 #[cfg(test)]
 mod tests {
-    use super::{RefusalLog, open_files, raise_open_file_limit};
-    use std::time::{Duration, Instant};
+    use super::{Permitted, RefusalLog, open_files, raise_open_file_limit};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::Semaphore,
+    };
+
+    #[tokio::test]
+    async fn an_upgraded_connection_keeps_its_slot_until_it_closes() {
+        use hyper_util::rt::TokioIo;
+        let permits = Arc::new(Semaphore::new(1));
+        let (server, mut client) = tokio::net::UnixStream::pair().unwrap();
+        let stream = Permitted::new(server, permits.clone().acquire_owned().await.unwrap());
+        let (upgraded_tx, upgraded_rx) = tokio::sync::oneshot::channel();
+        let upgraded_tx = Arc::new(std::sync::Mutex::new(Some(upgraded_tx)));
+        let service = hyper::service::service_fn(move |request: hyper::Request<_>| {
+            let upgraded_tx = upgraded_tx.clone();
+            async move {
+                tokio::spawn(async move {
+                    let upgraded = hyper::upgrade::on(request).await.unwrap();
+                    let sender = upgraded_tx.lock().unwrap().take().unwrap();
+                    let _ = sender.send(upgraded);
+                });
+                hyper::Response::builder()
+                    .status(101)
+                    .header("connection", "upgrade")
+                    .header("upgrade", "test")
+                    .body(http_body_util::Empty::<bytes::Bytes>::new())
+            }
+        });
+        let connection = tokio::spawn(
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades(),
+        );
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: k\r\nconnection: upgrade\r\nupgrade: test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 12];
+        client.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 101");
+        let upgraded = upgraded_rx.await.unwrap();
+        connection.await.unwrap().unwrap();
+        assert_eq!(
+            permits.available_permits(),
+            0,
+            "the slot was freed while the upgraded stream was still open"
+        );
+        drop(upgraded);
+        assert_eq!(permits.available_permits(), 1);
+    }
 
     #[test]
     fn raising_the_open_file_limit_never_lowers_it() {
