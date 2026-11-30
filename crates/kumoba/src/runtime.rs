@@ -704,7 +704,7 @@ pub(crate) fn snapshot(
             let layer_bytes = std::os::unix::fs::MetadataExt::blocks(&std::fs::metadata(&layer)?)
                 .saturating_mul(512);
             let claim = inner.disk.claim(
-                crate::disk_copy::bytes_needed(&[base.clone()], &parent, clones)?
+                crate::disk_copy::bytes_needed(std::slice::from_ref(&base), &parent, clones)?
                     .saturating_add(layer_bytes),
             )?;
             claim.writing_into(temp.path());

@@ -4,7 +4,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
-Upgrade notes: on a Linux host whose state directory can't clone files, new sandboxes use disk layers and their records say version 3. kumobad 0.10 refuses such a sandbox with `incompatible sandbox manifest` and keeps sandboxes made with a full copy working. Before rolling back, stop and snapshot every layer sandbox you want to keep: snapshots stay raw images, which 0.10 restores. `KUMOBAD_DISK_MODE=copy` makes new sandboxes full copies again. Sandboxes from before the upgrade need nothing.
+Upgrade notes: on a Linux host whose state directory can't clone files, new sandboxes use disk layers and their records say version 3. kumobad 0.10 refuses such a sandbox with `incompatible sandbox manifest` before it boots, so it never attaches a layer as a raw disk, and keeps sandboxes made with a full copy working; the guest protocol is unchanged, so guest images need no rebuild. Before rolling back, stop and snapshot every layer sandbox you want to keep: snapshots stay raw images, which 0.10 restores. `KUMOBAD_DISK_MODE=copy` makes new sandboxes full copies again. Sandboxes from before the upgrade need nothing.
 
 ### Added
 
