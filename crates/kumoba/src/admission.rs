@@ -150,6 +150,9 @@ impl Admission {
             if self.fits(&ledger, need) {
                 return Ok(self.take(&mut ledger, need));
             }
+            if deadline <= Instant::now() {
+                return Err(Error::Capacity);
+            }
             let id = ledger.next_id;
             ledger.next_id += 1;
             let (grant, receiver) = oneshot::channel();
@@ -427,6 +430,19 @@ mod tests {
         );
         drop((other, granted));
         assert_eq!(admission.usage().memory_mib, 0);
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_wait_never_joins_the_queue() {
+        let admission = Admission::new(8, 2, Some(8192));
+        let _held = admission.try_admit(linux(6144)).unwrap();
+        assert!(matches!(
+            admission.admit(linux(4096), Instant::now()).await,
+            Err(Error::Capacity)
+        ));
+        let ledger = admission.ledger();
+        assert!(ledger.queue.is_empty());
+        assert_eq!(ledger.next_id, 0);
     }
 
     #[tokio::test]

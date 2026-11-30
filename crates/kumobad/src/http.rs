@@ -2535,6 +2535,79 @@ mod tests {
         assert_eq!(capacity["memoryMibInUse"], 0);
     }
 
+    #[tokio::test]
+    async fn a_running_sandbox_holds_its_memory_until_it_stops() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon
+            .runtime_within(Duration::from_secs(60), 4, Some(8192))
+            .await;
+        let service = daemon.service(runtime.clone()).await;
+        let (mut sender, _connection) = connect(service).await;
+        let create = |body: &'static str| json_request("POST", "/v1/sandboxes", body);
+        let (status, _, first) = reply(
+            &mut sender,
+            create(
+                r#"{"image":"default","memoryMib":4096,"start":true,"network":{"mode":"blocked"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{first}");
+        let first = first["id"].as_str().unwrap().to_string();
+        assert_eq!(runtime.capacity().memory_mib_in_use, 4096);
+        let (status, _, body) = reply(
+            &mut sender,
+            create(
+                r#"{"image":"default","memoryMib":6144,"start":true,"network":{"mode":"blocked"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            (status, &body["error"]),
+            (429, &"capacity".into()),
+            "{body}"
+        );
+        let (status, _, large) = reply(
+            &mut sender,
+            create(r#"{"image":"default","memoryMib":6144,"network":{"mode":"blocked"}}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "{large}");
+        let large = large["id"].as_str().unwrap().to_string();
+        let start = |id: &str| json_request("POST", &format!("/v1/sandboxes/{id}/start"), "");
+        let (status, _, body) = reply(&mut sender, start(&large)).await;
+        assert_eq!(status, 429, "{body}");
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("POST", &format!("/v1/sandboxes/{first}/stop"), ""),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        until("the stopped sandbox kept its memory", || {
+            runtime.capacity().memory_mib_in_use == 0
+        })
+        .await;
+        let (status, _, body) = reply(&mut sender, start(&large)).await;
+        assert_eq!(status, 200, "{body}");
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(
+            (
+                capacity["running"].clone(),
+                capacity["memoryMibInUse"].clone()
+            ),
+            (1.into(), 6144.into())
+        );
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("DELETE", &format!("/v1/sandboxes/{large}"), ""),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        until("the deleted sandbox kept its memory", || {
+            runtime.capacity().memory_mib_in_use == 0
+        })
+        .await;
+    }
+
     async fn until(what: &str, done: impl Fn() -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !done() {
