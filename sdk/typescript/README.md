@@ -74,7 +74,7 @@ See [Show it in your own page](https://parassharmaa.github.io/kumoba/guide/live-
 | `url` | `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock`; `http://127.0.0.1:<port>` also works (loopback only), and `https://<host>:<port>` reaches a daemon on another machine over TLS |
 | `token` | `KUMOBA_TOKEN` or `KUMOBA_TOKEN_FILE` | `$KUMOBA_HOME/token` |
 | `ca` | `KUMOBA_CA_FILE` (a path) | the public CAs; PEM certificates to trust a private CA instead |
-| `cert`, `key` | `KUMOBA_CERT_FILE`, `KUMOBA_KEY_FILE` (paths) | none; a PEM client certificate and key for a daemon that requires mutual TLS. `ca`, `cert` and `key` need an `https://` `url` |
+| `cert`, `key` | `KUMOBA_CERT_FILE`, `KUMOBA_KEY_FILE` (paths) | none; a PEM client certificate and key for a daemon that requires mutual TLS. `ca`, `cert` and `key` need an `https://` `url`; the variables are ignored when you pass a socket or `http://` `url` |
 | `publicUrl` | `KUMOBA_PUBLIC_URL` | the link `kumobad` returns; set it to where browsers reach the preview listener |
 | `defaultUser` | `KUMOBA_USER` | the image's default user |
 | | `KUMOBA_HOME` | `~/.kumoba` |

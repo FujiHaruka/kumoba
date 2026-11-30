@@ -232,6 +232,31 @@ describe("over TLS", () => {
     );
   });
 
+  it("treats a TLS file variable that is set but empty as set, as the CLI does", () => {
+    for (const variable of ["KUMOBA_CA_FILE", "KUMOBA_CERT_FILE", "KUMOBA_KEY_FILE"]) {
+      expect(() =>
+        Kumoba.fromEnv({ KUMOBA_URL: fake.httpUrl, KUMOBA_TOKEN: fake.token, [variable]: "" })
+      ).toThrow(new RegExp(`^${variable} is set, but it applies only to an https://`));
+      expect(() =>
+        Kumoba.fromEnv({ KUMOBA_URL: fake.httpsUrl, KUMOBA_TOKEN: fake.token, [variable]: "" })
+      ).toThrow(new RegExp(`Cannot read ${variable}`));
+    }
+  });
+
+  it("leaves the TLS file variables alone when the caller passes a socket or http url", async () => {
+    const env = {
+      KUMOBA_CA_FILE: fixture("ca.pem"),
+      KUMOBA_CERT_FILE: fixture("client.pem"),
+      KUMOBA_KEY_FILE: fixture("client-key.pem"),
+    };
+    for (const url of [fake.url, fake.httpUrl]) {
+      const client = new Kumoba({ url, token: fake.token, env });
+      expect(await client.images()).toEqual(await kumoba.images());
+    }
+    const remote = new Kumoba({ url: fake.mtlsUrl, token: fake.token, env });
+    expect(await remote.images()).toEqual(await kumoba.images());
+  });
+
   it("refuses TLS files and options for a daemon on a socket or plain http", () => {
     for (const url of [fake.url, fake.httpUrl]) {
       for (const variable of ["KUMOBA_CA_FILE", "KUMOBA_CERT_FILE", "KUMOBA_KEY_FILE"]) {
