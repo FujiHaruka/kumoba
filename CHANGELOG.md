@@ -4,9 +4,22 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `kumobad` can serve the API, previews and the live view to other machines over TLS, so your application can run on a host without `/dev/kvm` and drive sandboxes on one that has it. Set `KUMOBAD_TLS_CERT` and `KUMOBAD_TLS_KEY` (PEM files) and both TCP listeners speak TLS; `KUMOBAD_LISTEN` and `KUMOBAD_PREVIEW_LISTEN` then take any address, such as `0.0.0.0:7788`. Without TLS an address other than loopback still fails at startup, and the error now names the variables to set. `KUMOBAD_TLS_CLIENT_CA` turns on mutual TLS for the API: a client without a certificate one of those CAs signed is refused during the handshake. The bearer token stays required either way, preview links ask for no client certificate, and the default preview URL becomes `https://` with TLS. A preview listener on `0.0.0.0` or `[::]` needs `KUMOBAD_PREVIEW_URL`. The Unix socket and the loopback defaults behave as before. See "Run sandboxes on another machine" in the docs.
+- CLI and TypeScript SDK: `KUMOBA_URL` (or `url`) takes `https://host:port`. `KUMOBA_CA_FILE` (or `ca`) trusts a private CA instead of the public ones, and `KUMOBA_CERT_FILE` with `KUMOBA_KEY_FILE` (or `cert` and `key`) presents a client certificate. `Api` takes these as an optional third argument, and the type is exported as `TlsOptions`.
+
+### Changed
+
+- HTTP API: preview replies carry their own error codes: `forbidden` (403, the preview token is invalid or expired), `bad_gateway` (502, the port or live view in the sandbox could not be reached or sent a reply kumobad cannot read) and `gateway_timeout` (504, no response headers within 30 s). They carried `internal` before, which read as a daemon failure. The TypeScript SDK's `KumobaErrorCode` lists the new codes.
+
 ### Fixed
 
 - Live view: `viewer.typeText()` in `kumoba/view` types text over 200,000 bytes in full. It used to send only the first 200,000 bytes and drop the rest without a word. Long text now goes out in several messages, cut between characters, and the engine types them in order. Up to 262,144 characters can wait to be typed, as before. A single call with more than that now throws an `Error` and sends nothing, instead of closing the view; split the text or write it to a file instead. Text sent while earlier text is still being typed counts toward the same limit, and a view that goes over it still closes with "the viewer sent more text than the desktop can type". An engine older than 0.7.0 still types only part of it.
+- Previews read the request body before connecting to the app in the sandbox. A slow upload used to hold a connection to the app for up to 30 s, and a request over the 10 MiB cap still opened one.
+- Guest agent: file reads, writes and uploads check what the path is before opening it, so a device such as `/dev/watchdog` or a tape drive, a FIFO or a socket is refused without being opened, and a terminal can no longer become the agent's controlling terminal. A socket on a macOS guest is refused with `only regular files are supported` instead of `Operation not supported on socket`.
+- HTTP API: creating, updating or running a sandbox with a label key that is empty or contains `:` is answered with 400 `invalid_request`. Such a label could never be matched by a `label` filter, and the SDK refuses those keys in `list()`. Sandboxes that already have such a label keep it.
+- HTTP API: a query parameter a route does not take, such as `GET /v1/sandboxes?labels=task:x`, is answered with 400 `invalid_request` instead of being ignored, so a misspelled filter no longer lists every sandbox and a misspelled `user` on a file call no longer acts as the default user. A list `limit` that is not a whole number of 0 or more, such as `limit=abc`, is refused instead of becoming 1000. The CLIs and SDKs only send parameters the routes take.
 
 ## [0.7.1] - 2026-11-26
 

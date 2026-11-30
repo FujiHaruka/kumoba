@@ -16,9 +16,12 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_MACOS_AGENT` | `kumoba-guest-macos` next to `kumobad` | The guest agent `kumobad macos-image` installs into a macOS image |
 | `KUMOBAD_VIEW` | `kumoba-view-host` next to `kumobad` | The live view engine `kumobad` starts for a macOS sandbox's desktop link |
 | `KUMOBAD_SOCKET` | `$KUMOBA_HOME/kumobad.sock` unless `KUMOBAD_LISTEN` is set | Unix socket for the API, mode 0600 |
-| `KUMOBAD_LISTEN` | `127.0.0.1:7788` when neither it nor `KUMOBAD_SOCKET` is set | Loopback address for the API |
-| `KUMOBAD_PREVIEW_LISTEN` | `127.0.0.1:7789` when nothing else is set | Loopback address that serves previews and the desktop to browsers |
-| `KUMOBAD_PREVIEW_URL` | `http://<preview listen address>` | Public base URL of that listener, behind a reverse proxy |
+| `KUMOBAD_LISTEN` | `127.0.0.1:7788` when neither it nor `KUMOBAD_SOCKET` is set | `host:port` for the API. An address other than loopback needs TLS |
+| `KUMOBAD_PREVIEW_LISTEN` | `127.0.0.1:7789` when nothing else is set | `host:port` that serves previews and the desktop to browsers. An address other than loopback needs TLS |
+| `KUMOBAD_PREVIEW_URL` | `http://<preview listen address>`, `https://` with TLS | Base URL browsers reach that listener at, behind a reverse proxy or another host name. Required when the preview listener is on `0.0.0.0` or `[::]` |
+| `KUMOBAD_TLS_CERT` | none | PEM certificate chain. With `KUMOBAD_TLS_KEY`, both TCP listeners speak TLS; the Unix socket stays plain. See [Run sandboxes on another machine](/guide/remote-daemon) |
+| `KUMOBAD_TLS_KEY` | none | PEM private key of that certificate |
+| `KUMOBAD_TLS_CLIENT_CA` | none | PEM CA certificates. The API listener then accepts only clients with a certificate one of them signed (mutual TLS). The token is still required, and previews take no client certificate |
 | `KUMOBAD_MAX_RUNNING` | `4` | Sandboxes running at once |
 | `KUMOBAD_ALLOW_PRIVATE_HOSTS` | none | Intranet host names and IPv4 CIDRs sandboxes may reach |
 | `KUMOBAD_UPSTREAM_PROXY` | none | `http://[user:pass@]host[:port]` proxy for outbound traffic |
@@ -30,9 +33,11 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock` | The daemon: `unix:///path` or `http://127.0.0.1:port` |
+| `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock` | The daemon: `unix:///path`, `http://127.0.0.1:port`, or `https://host:port` for one on another machine |
 | `KUMOBA_TOKEN` | contents of `KUMOBA_TOKEN_FILE` | Bearer token |
 | `KUMOBA_TOKEN_FILE` | `$KUMOBA_HOME/token` | File holding the token |
+| `KUMOBA_CA_FILE` | the public CAs | PEM CA certificates to trust for an `https://` daemon instead of the public ones |
+| `KUMOBA_CERT_FILE`, `KUMOBA_KEY_FILE` | none | PEM client certificate and key, for a daemon that requires mutual TLS |
 | `KUMOBA_PUBLIC_URL` | none | SDK only: base URL browsers reach the preview listener at, used for `expose()` and `liveView()` links instead of the daemon's own |
 | `KUMOBA_USER` | the image's default user | SDK only: guest user for commands and files |
 
