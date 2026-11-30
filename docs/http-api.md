@@ -128,15 +128,20 @@ Returns a summary, `"state": "started"` with `start` and `"stopped"` without:
   "network": {"mode": "allowlist", "hosts": ["api.github.com"]},
   "createdAtMs": 1760000000000,
   "lastActivityAtMs": 1760000000000,
+  "activeOperations": 0,
+  "openPreviews": 0,
   "state": "started"
 }
 ```
 
 `startedAtMs` is when the sandbox last finished booting; it appears after the first start. `stoppedAtMs` is when it last stopped, exact also when the guest shut down or crashed on its own; it appears only while the sandbox is stopped after a start. kumobad saves both with the sandbox, so they survive a restart. [Events](#events) has the full history.
 
+`activeOperations` counts what is open in the sandbox right now: commands, shells, file transfers and preview or live view connections; `openPreviews` is how many of those are preview or live view connections. A connection is one operation for as long as it stays open, so a live view someone has watched quietly for an hour counts the whole hour, while `lastActivityAtMs` only moves when an operation starts or ends. kumobad does not auto-stop a sandbox while `activeOperations` is above 0. A kumobad from 0.9 or earlier leaves both out.
+
 ### List, get, update, delete
 
 - `GET /v1/sandboxes?label=key:value&label=k2:v2&limit=100` → `{"sandboxes": [...], "truncated": false}`. Every `label` filter must match. Newest first, by creation time; with more matches than `limit` (default 1000), the newest `limit` come back and `truncated` is true. A `label` that is not `key:value` with a non-empty key, such as `key=value`, is answered with 400 `invalid_request`. So are a `limit` that is not a whole number of 0 or more and any other query parameter, such as `labels`.
+- `GET /v1/sandboxes?idle=true&idleForMs=600000` lists only started sandboxes with no open operation and no activity for at least `idleForMs` milliseconds (default 0), the same test auto-stop applies, so a client freeing a slot can pick one nobody is using. It combines with `label` and `limit`. `idle=false` lists every sandbox, as without it; `idleForMs` without `idle=true` is 400 `invalid_request`, and a kumobad from 0.9 or earlier refuses `idle` the same way.
 - `GET /v1/sandboxes/{id}` → summary.
 - `PATCH /v1/sandboxes/{id}` with `{"labels": {...}, "autoStopMinutes": 30, "network": {...}}` (all optional) → summary. `network` can only change while the sandbox is stopped (409 otherwise) and takes effect on the next start; the disk is kept.
 - `DELETE /v1/sandboxes/{id}` → `{"deleted": true}`. Stops the VM if needed and removes its disk.

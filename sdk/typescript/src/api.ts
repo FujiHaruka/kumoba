@@ -23,6 +23,8 @@ const summarySchema = z.object({
   startedAtMs: z.number().optional(),
   stoppedAtMs: z.number().optional(),
   lastActivityAtMs: z.number(),
+  activeOperations: z.number().optional(),
+  openPreviews: z.number().optional(),
   state: z.enum(["started", "stopped", "destroyed"]),
 });
 
@@ -184,9 +186,19 @@ export type RunRequest = ExecRequest & {
 const MAX_EXEC_LINE = 1024 * 1024;
 
 export function toInfo(summary: Summary): SandboxInfo {
-  const { createdAtMs, startedAtMs, stoppedAtMs, lastActivityAtMs, ...rest } = summary;
+  const {
+    createdAtMs,
+    startedAtMs,
+    stoppedAtMs,
+    lastActivityAtMs,
+    activeOperations,
+    openPreviews,
+    ...rest
+  } = summary;
   return {
     ...rest,
+    ...(activeOperations === undefined ? {} : { activeOperations }),
+    ...(openPreviews === undefined ? {} : { openPreviews }),
     createdAt: new Date(createdAtMs),
     ...(startedAtMs === undefined ? {} : { startedAt: new Date(startedAtMs) }),
     ...(stoppedAtMs === undefined ? {} : { stoppedAt: new Date(stoppedAtMs) }),
@@ -251,9 +263,22 @@ export class Api {
   async list(
     labels: Record<string, string>,
     limit: number | undefined,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    idle?: { idleForMs?: number | undefined }
   ): Promise<{ sandboxes: Summary[]; truncated: boolean }> {
     const query = new URLSearchParams();
+    if (idle) {
+      query.set("idle", "true");
+      if (idle.idleForMs !== undefined) {
+        if (!Number.isSafeInteger(idle.idleForMs) || idle.idleForMs < 0) {
+          throw new KumobaError(
+            `idleForMs must be a whole number of 0 or more, got ${String(idle.idleForMs)}`,
+            { code: "invalid_request" }
+          );
+        }
+        query.set("idleForMs", String(idle.idleForMs));
+      }
+    }
     if (limit !== undefined) {
       if (!Number.isSafeInteger(limit) || limit < 0) {
         throw new KumobaError(`limit must be a whole number of 0 or more, got ${String(limit)}`, {

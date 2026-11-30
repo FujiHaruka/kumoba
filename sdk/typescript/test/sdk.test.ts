@@ -907,6 +907,48 @@ describe("Sandbox.update", () => {
   });
 });
 
+describe("idle sandboxes", () => {
+  it("reports open operations and asks kumobad for idle ones only when told to", async () => {
+    const watched = await kumoba.create({ labels: { role: "idle-test" } });
+    const quiet = await kumoba.create({ labels: { role: "idle-test" } });
+    const old = await kumoba.create({ labels: { role: "idle-test" } });
+    const stored = (sandbox: Sandbox) => {
+      const found = fake.sandboxes.get(sandbox.id);
+      if (!found) throw new Error("missing");
+      return found;
+    };
+    Object.assign(stored(watched), { state: "started", activeOperations: 1, openPreviews: 1 });
+    Object.assign(stored(quiet), {
+      state: "started",
+      activeOperations: 0,
+      openPreviews: 0,
+      lastActivityAtMs: Date.now() - 60_000,
+    });
+    expect(stored(old)).not.toHaveProperty("activeOperations");
+    const info = (await kumoba.get(watched.id)).info;
+    expect([info.activeOperations, info.openPreviews]).toEqual([1, 1]);
+    expect((await kumoba.get(old.id)).info).not.toHaveProperty("activeOperations");
+
+    fake.listIdle = [];
+    const idle = await kumoba.list({
+      labels: { role: "idle-test" },
+      idle: true,
+      idleForMs: 30_000,
+    });
+    expect(idle.map((sandbox) => sandbox.id)).toEqual([quiet.id]);
+    await kumoba.list({ labels: { role: "idle-test" } });
+    await kumoba.listPage({ idle: true });
+    expect(fake.listIdle).toEqual([
+      ["true", "30000"],
+      [null, null],
+      ["true", null],
+    ]);
+    await expect(kumoba.list({ idle: true, idleForMs: -1 })).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+  });
+});
+
 describe("Kumoba.accessLog", () => {
   it("pages through the daemon's access log inside the window", async () => {
     const base = {

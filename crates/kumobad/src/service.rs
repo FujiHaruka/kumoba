@@ -161,6 +161,7 @@ pub struct Entry {
     activity_ms: AtomicU64,
     stopped_at_ms: AtomicU64,
     operations: AtomicUsize,
+    previews: AtomicUsize,
     last_state: std::sync::Mutex<State>,
     secrets: std::sync::Mutex<BTreeMap<String, (SecretId, Vec<String>)>>,
     uploads: Semaphore,
@@ -193,7 +194,7 @@ pub fn reap_action(
     }
     match state {
         State::Running => (meta.auto_stop_minutes > 0
-            && now_ms.saturating_sub(snapshot.activity_ms) >= minutes(meta.auto_stop_minutes))
+            && idle_for(snapshot, now_ms, minutes(meta.auto_stop_minutes)))
         .then_some(ReapAction::Stop),
         State::Stopped => meta
             .auto_delete_minutes
@@ -206,13 +207,23 @@ pub fn reap_action(
     }
 }
 
-pub struct OperationGuard(Arc<Entry>);
+pub struct OperationGuard {
+    entry: Arc<Entry>,
+    preview: bool,
+}
 
 impl Drop for OperationGuard {
     fn drop(&mut self) {
-        self.0.operations.fetch_sub(1, Ordering::SeqCst);
-        self.0.touch();
+        if self.preview {
+            self.entry.previews.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.entry.operations.fetch_sub(1, Ordering::SeqCst);
+        self.entry.touch();
     }
+}
+
+pub fn idle_for(snapshot: EntrySnapshot, now_ms: u64, idle_ms: u64) -> bool {
+    snapshot.operations == 0 && now_ms.saturating_sub(snapshot.activity_ms) >= idle_ms
 }
 
 impl Entry {
@@ -223,6 +234,7 @@ impl Entry {
             activity_ms: AtomicU64::new(now_ms()),
             stopped_at_ms: AtomicU64::new(stopped_at_ms),
             operations: AtomicUsize::new(0),
+            previews: AtomicUsize::new(0),
             last_state: std::sync::Mutex::new(State::Stopped),
             secrets: std::sync::Mutex::new(BTreeMap::new()),
             uploads: Semaphore::new(UPLOAD_SLOTS),
@@ -258,10 +270,24 @@ impl Entry {
         self.activity_ms.store(now_ms(), Ordering::SeqCst);
     }
 
-    pub fn begin(self: &Arc<Self>) -> OperationGuard {
+    fn operation(self: &Arc<Self>, preview: bool) -> OperationGuard {
+        if preview {
+            self.previews.fetch_add(1, Ordering::SeqCst);
+        }
         self.operations.fetch_add(1, Ordering::SeqCst);
         self.touch();
-        OperationGuard(self.clone())
+        OperationGuard {
+            entry: self.clone(),
+            preview,
+        }
+    }
+
+    pub fn begin(self: &Arc<Self>) -> OperationGuard {
+        self.operation(false)
+    }
+
+    pub fn begin_preview(self: &Arc<Self>) -> OperationGuard {
+        self.operation(true)
     }
 
     fn admit(&self, state: State) -> ApiResult<()> {
@@ -803,6 +829,8 @@ impl Service {
             meta: entry.meta(),
             state: state_name(state),
             last_activity_at_ms: entry.activity_ms.load(Ordering::SeqCst),
+            active_operations: entry.operations.load(Ordering::SeqCst),
+            open_previews: entry.previews.load(Ordering::SeqCst),
         })
     }
 
@@ -902,14 +930,23 @@ impl Service {
     pub async fn list(
         &self,
         filter: &[(String, String)],
+        idle_ms: Option<u64>,
         limit: usize,
     ) -> ApiResult<(Vec<Summary>, bool)> {
         let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
         let mut matched = Vec::new();
         for entry in entries {
-            if labels_match(&entry.meta().labels, filter) {
-                matched.push(self.summary(&entry)?);
+            if !labels_match(&entry.meta().labels, filter) {
+                continue;
             }
+            let summary = self.summary(&entry)?;
+            if idle_ms.is_some_and(|idle_ms| {
+                summary.state != state_name(State::Running)
+                    || !idle_for(entry.snapshot(), now_ms(), idle_ms)
+            }) {
+                continue;
+            }
+            matched.push(summary);
         }
         Ok(newest_first(matched, limit))
     }
@@ -1533,7 +1570,7 @@ mod tests {
         let booting = begin_boot(&service, &id).await;
         entry.activity_ms.store(0, Ordering::SeqCst);
 
-        let (listed, _) = tokio::time::timeout(PROMPTLY, service.list(&[], 10))
+        let (listed, _) = tokio::time::timeout(PROMPTLY, service.list(&[], None, 10))
             .await
             .expect("list waited for the boot")
             .unwrap();
@@ -1558,14 +1595,14 @@ mod tests {
         assert!(booting.is_finished());
         assert!(booting.await.unwrap().is_err());
         assert_eq!(stopped.state, "stopped");
-        let listed = service.list(&[], 10).await.unwrap().0;
+        let listed = service.list(&[], None, 10).await.unwrap().0;
         assert_eq!(listed[0].state, "stopped");
 
         let booting = begin_boot(&service, &id).await;
         service.delete(&id).await.unwrap();
         assert!(booting.await.unwrap().is_err());
         assert!(service.entry(&id).await.is_err());
-        assert!(service.list(&[], 10).await.unwrap().0.is_empty());
+        assert!(service.list(&[], None, 10).await.unwrap().0.is_empty());
     }
 
     #[tokio::test]
@@ -1688,6 +1725,8 @@ mod tests {
             },
             state: "running",
             last_activity_at_ms: 0,
+            active_operations: 0,
+            open_previews: 0,
         }
     }
 
