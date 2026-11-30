@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-30
+
 ### Added
 
 - HTTP API: `POST /v1/sandboxes` takes `"start": true` to create and boot in one call. kumobad holds a running slot before it copies the image's disk, so at `KUMOBAD_MAX_RUNNING` it answers 429 `capacity` at once and creates nothing, where a create followed by a start copied the whole disk first (about 110 s for a 9.8 GB image on ext4) only to fail and leave it to delete. If the boot fails or the client disconnects first, kumobad deletes the sandbox; a client that leaves during the copy gives its slot back at once, and a sandbox whose answer was never handed to the client is deleted when kumobad restarts. `waitMs` (at most 600000) waits that long for a free slot first, in the order requests asked; `POST /v1/run` takes it too. In the CLI: `kumoba create --start [--wait-ms N]`.
@@ -255,7 +257,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Parassharmaa/kumoba/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/Parassharmaa/kumoba/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Parassharmaa/kumoba/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Parassharmaa/kumoba/compare/v0.6.6...v0.7.0
