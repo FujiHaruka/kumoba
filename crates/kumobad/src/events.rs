@@ -115,7 +115,7 @@ pub struct EventLog {
     log: HourlyLog,
     dir: PathBuf,
     id: String,
-    pruned: Mutex<Option<Cursor>>,
+    pruned: Mutex<Watermark>,
     dropped: Mutex<BTreeMap<String, Event>>,
 }
 
@@ -129,6 +129,11 @@ struct RunMark {
 }
 
 const PRUNED: &str = "pruned-through";
+
+struct Watermark {
+    through: Option<Cursor>,
+    stale: bool,
+}
 
 fn write_durably(dir: &Path, name: &str, contents: &str) -> std::io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
@@ -169,7 +174,10 @@ impl EventLog {
         Ok(Self {
             log,
             id: log_id(&dir)?,
-            pruned: Mutex::new(pruned_through(&dir)?),
+            pruned: Mutex::new(Watermark {
+                through: pruned_through(&dir)?,
+                stale: false,
+            }),
             dir,
             dropped: Mutex::new(BTreeMap::new()),
         })
@@ -196,7 +204,7 @@ impl EventLog {
         Ok(runs)
     }
 
-    fn watermark(&self) -> std::sync::MutexGuard<'_, Option<Cursor>> {
+    fn watermark(&self) -> std::sync::MutexGuard<'_, Watermark> {
         self.pruned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -240,15 +248,20 @@ impl EventLog {
         let reset = cursor.as_ref().is_some_and(|cursor| cursor.log != self.id);
         let position = cursor.filter(|_| !reset).map(|cursor| cursor.position);
         let watermark = self.watermark();
-        let pruned = *watermark;
-        let gap = match (position, pruned) {
-            (Some(position), Some(pruned)) => position < pruned,
-            (Some(position), None) => self
+        let pruned = watermark.through;
+        let before_oldest = |position: Cursor| -> std::io::Result<bool> {
+            Ok(self
                 .log
                 .hours()?
                 .first()
-                .is_some_and(|oldest| position.hour < *oldest),
-            (None, _) => false,
+                .is_some_and(|oldest| position.hour < *oldest))
+        };
+        let gap = match position {
+            None => false,
+            Some(position) => {
+                pruned.is_some_and(|pruned| position < pruned)
+                    || ((pruned.is_none() || watermark.stale) && before_oldest(position)?)
+            }
         };
         let scan =
             self.log
@@ -280,14 +293,20 @@ impl EventLog {
             }
         }
         let mut pruned = self.watermark();
-        if let Some(last) = last.filter(|last| Some(*last) > *pruned) {
+        if let Some(last) = last.filter(|last| Some(*last) > pruned.through) {
             match write_durably(&self.dir, PRUNED, &last.to_string()) {
-                Ok(()) => *pruned = Some(last),
-                Err(error) => crate::service::log(
-                    "event_watermark_failed",
-                    "",
-                    Some(crate::service::ApiError::Io(error)),
-                ),
+                Ok(()) => {
+                    pruned.through = Some(last);
+                    pruned.stale = false;
+                }
+                Err(error) => {
+                    pruned.stale = true;
+                    crate::service::log(
+                        "event_watermark_failed",
+                        "",
+                        Some(crate::service::ApiError::Io(error)),
+                    );
+                }
             }
         }
         self.log.prune(now_ms, RETENTION)
@@ -497,11 +516,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("events");
         let log = EventLog::open(path.clone()).unwrap();
-        created(&log, "old", HOUR_MS);
+        created(&log, "first", HOUR_MS);
+        created(&log, "read", 2 * HOUR_MS);
+        log.prune(74 * HOUR_MS).unwrap();
+        let cursor = log.page(None, 10).unwrap().next_cursor;
+        created(&log, "missed", 2 * HOUR_MS + 1);
+        created(&log, "kept", 79 * HOUR_MS);
+        std::fs::remove_file(path.join(PRUNED)).unwrap();
         std::fs::create_dir(path.join(PRUNED)).unwrap();
         std::fs::write(path.join(PRUNED).join("keep"), b"").unwrap();
         assert_eq!(log.prune(80 * HOUR_MS).unwrap(), 1);
-        assert!(log.log.hours().unwrap().is_empty());
+        assert_eq!(log.log.hours().unwrap(), [79 * HOUR_MS]);
+        let page = log.page(cursor, 10).unwrap();
+        assert!(page.gap, "a missed event behind a stale watermark");
+        assert_eq!(kinds(&page), [(EventKind::Created, "kept")]);
+        assert!(!log.page(page.next_cursor, 10).unwrap().gap);
     }
 
     #[test]
