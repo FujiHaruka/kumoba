@@ -86,6 +86,10 @@ macOS サンドボックスで `kumoba desktop` を実行すると、`the live v
 
 ページが開いて macOS のログイン画面が表示される場合、それがサンドボックスの画面です。まだ誰もログインしていません。`~/.kumoba/images/macos/password` のパスワードで `kumoba` としてログインしてください。
 
+## `not enough free disk`（507 `disk_full`）になる
+
+作成、起動つきの作成、`kumoba run`、スナップショットのいずれかが、`KUMOBAD_STATE_DIR` の空き容量を `KUMOBAD_MIN_FREE_DISK_MIB` より少なくするか、イメージのコピーがそもそも入りきりません。kumobad は何もコピーする前に断るので、途中まで書かれたものは残りません。429 と違って時間がたっても解消しないため、TypeScript SDK は再試行できないエラーとして扱います。`kumoba capacity` の `disk.freeBytes` で空き容量を、`disk.stoppedSandboxBytes` で停止中のサンドボックスが使っている容量を確認できます。不要なサンドボックスを削除するか、`kumoba prune-stopped --older-than-ms 86400000 --dry-run` で 1 日以上前に止まったサンドボックスとその容量を確認し、`--dry-run` を外して削除してください。Linux では、状態ディレクトリを reflink に対応したファイルシステム（Btrfs、または `reflink=1` で作った XFS）に置くと、コピーにほとんど容量を使いません。
+
 ## `running sandbox capacity exhausted`（429 `capacity`）になる
 
 `KUMOBAD_MAX_RUNNING` 台のサンドボックスがすでに動いているか、起動中です。起動つきの作成、`kumoba run`、TypeScript SDK の `create()` は、ディスクをコピーする前にすぐ失敗するので、再試行のコストは小さくて済みます。応答には `Retry-After: 5` が付きます。サンドボックスを止めるか削除する、`KUMOBAD_MAX_RUNNING` を増やす（`auto` のときは `KUMOBAD_SANDBOX_MEMORY_MIB` か `KUMOBAD_RESERVED_MEMORY_MIB` を減らす）、または `waitMs`（CLI では `--wait-ms`）で空きを待ってください。使用中の枠の数は `kumoba capacity` で確認できます。`KUMOBAD_ADMIT_BY_MEMORY=1` のときは、新しいサンドボックスの `memoryMib` がメモリ予算の残りに収まらない場合にも同じ 429 になります。使用中のメモリと予算は `kumoba capacity` の `memoryMibInUse` と `memoryMibBudget` で確認できます。メモリを減らして作成する、大きなサンドボックスを止める、または `KUMOBAD_RESERVED_MEMORY_MIB` を減らしてください。

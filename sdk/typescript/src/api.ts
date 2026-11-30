@@ -40,6 +40,12 @@ const maxRunningSourceSchema = z.discriminatedUnion("mode", [
     sandboxMib: z.number(),
   }),
 ]);
+const diskSchema = z.object({
+  freeBytes: z.number(),
+  totalBytes: z.number(),
+  stoppedSandboxBytes: z.number(),
+  minFreeBytes: z.number(),
+});
 const capacitySchema = z.object({
   running: z.number(),
   maxRunning: z.number(),
@@ -48,8 +54,21 @@ const capacitySchema = z.object({
   macosMaxRunning: z.number().optional(),
   memoryMibInUse: z.number().optional(),
   memoryMibBudget: z.number().optional(),
+  disk: diskSchema.optional(),
   draining: z.boolean().optional(),
   drainStrict: z.boolean().optional(),
+});
+const prunedSchema = z.object({
+  dryRun: z.boolean(),
+  sandboxes: z.array(
+    z.object({
+      id: z.string(),
+      createdAtMs: z.number(),
+      stoppedAtMs: z.number().nullish(),
+      bytes: z.number(),
+    })
+  ),
+  freedBytes: z.number(),
 });
 const drainSchema = z.object({ draining: z.boolean(), strict: z.boolean().optional() });
 const shapeSchema = z.object({ cpu: z.number(), memoryMib: z.number() });
@@ -82,6 +101,7 @@ const hostInfoSchema = z.object({
   labels: z.record(z.string(), z.string()),
   draining: z.boolean().optional(),
   drainStrict: z.boolean().optional(),
+  disk: diskSchema.optional(),
 });
 
 const execEventSchema = z.discriminatedUnion("type", [
@@ -158,6 +178,7 @@ export type Summary = z.infer<typeof summarySchema>;
 export type CapacitySummary = z.infer<typeof capacitySchema>;
 export type HostInfoSummary = z.infer<typeof hostInfoSchema>;
 export type DrainSummary = z.infer<typeof drainSchema>;
+export type PrunedSummary = z.infer<typeof prunedSchema>;
 export type AccessEntrySummary = z.infer<typeof accessEntrySchema>;
 export type EventSummary = z.infer<typeof eventSchema>;
 export type ExecEvent = z.infer<typeof execEventSchema>;
@@ -249,6 +270,22 @@ export class Api {
   async drain(strict: boolean, signal?: AbortSignal): Promise<DrainSummary> {
     const path = strict ? "/v1/drain?strict=true" : "/v1/drain";
     return this.http.json(drainSchema, { method: "POST", path, signal });
+  }
+
+  async pruneStopped(
+    olderThanMs: number,
+    dryRun: boolean,
+    signal?: AbortSignal
+  ): Promise<PrunedSummary> {
+    const query = new URLSearchParams({ olderThanMs: String(olderThanMs) });
+    if (dryRun) {
+      query.set("dryRun", "true");
+    }
+    return this.http.json(prunedSchema, {
+      method: "POST",
+      path: `/v1/sandboxes/prune-stopped?${query}`,
+      signal,
+    });
   }
 
   async undrain(signal?: AbortSignal): Promise<DrainSummary> {

@@ -47,7 +47,8 @@ The commands the daemon serves:
 | `desktop` | Start the desktop and link to a live view in the browser |
 | `set-secrets`, `delete-secrets` | Secrets that never enter the guest |
 | `images`, `access-log` | Bootable images, and every proxied network connection |
-| `capacity` | Running slots in use and the `KUMOBAD_MAX_RUNNING` limit, and the memory those sandboxes take |
+| `capacity` | Running slots in use and the `KUMOBAD_MAX_RUNNING` limit, the memory those sandboxes take, and free disk |
+| `prune-stopped` | Delete old stopped sandboxes to free disk: `--older-than-ms <ms>`, `--dry-run` to only list them |
 | `events` | Sandboxes being created, started, stopped and deleted, with exact times |
 | `info` | This host's id, versions, image digests, platform, limits and labels |
 | `drain`, `undrain` | Stop creating sandboxes on this host, `--strict` to also refuse starts, and resume |

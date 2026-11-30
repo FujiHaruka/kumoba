@@ -34,10 +34,16 @@ impl TestHost {
         labels: &[(&str, &str)],
         memory_budget_mib: Option<u64>,
     ) -> Self {
+        Self::tuned(labels, |config| {
+            config.max_running = max_running;
+            config.memory_budget_mib = memory_budget_mib;
+        })
+        .await
+    }
+
+    async fn tuned(labels: &[(&str, &str)], tune: impl FnOnce(&mut kumoba::RuntimeConfig)) -> Self {
         let daemon = Daemon::new();
-        let runtime = daemon
-            .runtime_within(Duration::from_millis(300), max_running, memory_budget_mib)
-            .await;
+        let runtime = daemon.runtime_tuned(Duration::from_millis(300), tune).await;
         let labels = labels
             .iter()
             .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
@@ -714,6 +720,20 @@ async fn reads_merge_across_hosts() {
         (status, body["error"].as_str()),
         (400, Some("invalid_request"))
     );
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes/prune-stopped?olderThanMs=0",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_request")),
+        "{body}"
+    );
+    let (_, _, list) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
+    assert_eq!(list["sandboxes"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]

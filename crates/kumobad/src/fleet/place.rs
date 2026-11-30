@@ -156,6 +156,7 @@ enum Tried {
     Placed(Response<Body>),
     Full,
     TooSmall,
+    DiskFull,
     Draining,
     Unavailable(ApiError),
 }
@@ -201,6 +202,10 @@ async fn try_host(
             &host.record.host_id,
             &why,
         )));
+    }
+    if status == 507 {
+        let _ = host.collect(unhealthy_after, response.into_body()).await;
+        return Ok(Tried::DiskFull);
     }
     if status == 429 || status == 409 || status == 422 {
         let (parts, body) = response.into_parts();
@@ -298,17 +303,27 @@ pub async fn create(
         let mut outcome = Refusal::AllDraining.error();
         let mut full = candidates.is_empty();
         let mut too_small = 0;
+        let mut disk_full = false;
         for host in &candidates {
             match try_host(host, fleet.unhealthy_after, path, &body, run, start).await? {
                 Tried::Placed(response) => return Ok(response),
                 Tried::Full => full = true,
                 Tried::TooSmall => too_small += 1,
+                Tried::DiskFull => disk_full = true,
                 Tried::Draining => {}
                 Tried::Unavailable(error) => outcome = error,
             }
         }
         if too_small > 0 && too_small == candidates.len() {
             return Err(exceeds_host_memory(memory_mib));
+        }
+        if disk_full && !full {
+            outcome = ApiError::Coded {
+                status: 507,
+                code: "disk_full",
+                message: "every host in this fleet that could take the sandbox is short of disk"
+                    .into(),
+            };
         }
         if full {
             outcome = ApiError::Status(

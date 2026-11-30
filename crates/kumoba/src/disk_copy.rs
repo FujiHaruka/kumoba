@@ -1,4 +1,56 @@
-use std::{fs::File, io, path::Path};
+use std::{
+    fs::File,
+    io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+pub fn bytes_needed(sources: &[PathBuf], target_dir: &Path, clones: bool) -> io::Result<u64> {
+    let target_device = std::fs::metadata(target_dir)?.dev();
+    let mut total = 0u64;
+    for source in sources {
+        let metadata = std::fs::metadata(source)?;
+        let bytes = if clones && metadata.dev() == target_device {
+            0
+        } else if cfg!(target_os = "linux") {
+            metadata.len().min(metadata.blocks().saturating_mul(512))
+        } else {
+            metadata.len()
+        };
+        total = total.saturating_add(bytes);
+    }
+    Ok(total)
+}
+
+pub fn clones_in(directory: &Path) -> bool {
+    let Ok(probe) = tempfile::Builder::new()
+        .prefix(".clone-probe-")
+        .tempdir_in(directory)
+    else {
+        return false;
+    };
+    let source = probe.path().join("source");
+    let target = probe.path().join("target");
+    std::fs::write(&source, [0u8; 4096]).is_ok() && clone_file(&source, &target)
+}
+
+#[cfg(target_os = "linux")]
+fn clone_file(source: &Path, target: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let (Ok(input), Ok(output)) = (File::open(source), File::create(target)) else {
+        return false;
+    };
+    unsafe { libc::ioctl(output.as_raw_fd(), linux::FICLONE as _, input.as_raw_fd()) == 0 }
+}
+
+#[cfg(target_os = "macos")]
+fn clone_file(source: &Path, target: &Path) -> bool {
+    let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok();
+    let (Some(source), Some(target)) = (path(source), path(target)) else {
+        return false;
+    };
+    unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), 0) == 0 }
+}
 
 pub fn copy_disk(source: &Path, target: &Path) -> io::Result<u64> {
     #[cfg(target_os = "linux")]
@@ -17,7 +69,7 @@ mod linux {
     use super::*;
     use std::os::unix::io::AsRawFd;
 
-    const FICLONE: libc::c_ulong = 0x4004_9409;
+    pub(super) const FICLONE: libc::c_ulong = 0x4004_9409;
 
     pub fn copy_disk(source: &Path, target: &Path) -> io::Result<u64> {
         let input = File::open(source)?;
@@ -92,6 +144,35 @@ mod linux {
 mod tests {
     use super::*;
     use std::io::{Seek, SeekFrom, Write};
+
+    #[test]
+    fn a_copy_needs_what_the_image_holds_unless_it_is_cloned() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.raw");
+        std::fs::write(&image, vec![1u8; 4 << 20]).unwrap();
+        let sparse = dir.path().join("sparse.raw");
+        File::create(&sparse).unwrap().set_len(1 << 30).unwrap();
+        let both = [image.clone(), sparse.clone()];
+        let full = bytes_needed(&both, dir.path(), false).unwrap();
+        if cfg!(target_os = "linux") {
+            assert!((4 << 20..8 << 20).contains(&full), "{full}");
+        } else {
+            assert_eq!(full, (4 << 20) + (1 << 30));
+        }
+        assert_eq!(bytes_needed(&both, dir.path(), true).unwrap(), 0);
+        assert!(bytes_needed(&[dir.path().join("missing")], dir.path(), false).is_err());
+    }
+
+    #[test]
+    fn the_clone_probe_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let clones = clones_in(dir.path());
+        if cfg!(target_os = "macos") {
+            assert!(clones, "APFS clones files");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(!clones_in(&dir.path().join("missing")));
+    }
 
     #[test]
     fn preserves_holes_and_data() {

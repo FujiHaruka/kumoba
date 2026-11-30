@@ -15,6 +15,8 @@ use std::{
 pub(crate) struct Inner {
     pub config: RuntimeConfig,
     pub admission: Arc<Admission>,
+    pub disk: Arc<crate::disk_space::DiskGuard>,
+    pub clones: bool,
     pub _lock: File,
     pub authority: Option<Arc<crate::secret_https::Authority>>,
 }
@@ -158,6 +160,9 @@ impl Runtime {
         let lock = locked(&config.state_dir.join("owner.lock"))?;
         private_dir(&config.state_dir.join("sandboxes"))?;
         private_dir(&config.state_dir.join("snapshots"))?;
+        let clones = crate::disk_copy::clones_in(&config.state_dir.join("sandboxes"));
+        let disk =
+            crate::disk_space::DiskGuard::new(config.state_dir.clone(), config.min_free_disk_bytes);
         let trash = config.state_dir.join("trash");
         private_dir(&trash)?;
         for entry in std::fs::read_dir(&trash)? {
@@ -184,6 +189,8 @@ impl Runtime {
             inner: Arc::new(Inner {
                 config,
                 admission,
+                disk,
+                clones,
                 _lock: lock,
                 authority,
             }),
@@ -211,6 +218,14 @@ impl Runtime {
         };
         let slot = self.inner.admission.admit(need, deadline).await?;
         Ok(Reservation { slot })
+    }
+
+    pub fn disk_space(&self) -> std::io::Result<crate::DiskSpace> {
+        self.inner.disk.space()
+    }
+
+    pub fn min_free_disk_bytes(&self) -> u64 {
+        self.inner.disk.min_free_bytes()
     }
 
     pub fn capacity(&self) -> Capacity {
@@ -267,6 +282,16 @@ impl Runtime {
             inner.admission.check(config.memory_mib.into())?;
             let id = SandboxId(uuid::Uuid::new_v4());
             let parent = inner.config.state_dir.join("sandboxes");
+            let sources: Vec<PathBuf> = if machine {
+                MACHINE_FILES.iter().map(|name| source.join(name)).collect()
+            } else {
+                vec![source.clone()]
+            };
+            let _claim = inner.disk.claim(crate::disk_copy::bytes_needed(
+                &sources,
+                &parent,
+                inner.clones,
+            )?)?;
             let staging = tempfile::Builder::new()
                 .prefix(".creating-")
                 .permissions(std::fs::Permissions::from_mode(0o700))
@@ -414,6 +439,11 @@ pub(crate) fn snapshot(
     config: SandboxConfig,
 ) -> Result<Snapshot> {
     let parent = inner.config.state_dir.join("snapshots");
+    let _claim = inner.disk.claim(crate::disk_copy::bytes_needed(
+        &[source.to_path_buf()],
+        &parent,
+        inner.clones,
+    )?)?;
     let temp = tempfile::Builder::new()
         .prefix(".creating-")
         .permissions(std::fs::Permissions::from_mode(0o700))

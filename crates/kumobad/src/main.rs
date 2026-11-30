@@ -42,6 +42,7 @@ struct Options {
     token_file_next: Option<PathBuf>,
     max_running: max_running::MaxRunning,
     memory_budget: Option<max_running::MemoryBudget>,
+    min_free_disk_bytes: u64,
     labels: BTreeMap<String, String>,
     drain: service::Drain,
 }
@@ -304,6 +305,7 @@ fn options() -> Result<Options, String> {
             |name| std::env::var_os(name),
             max_running::host_memory,
         )?,
+        min_free_disk_bytes: max_running::min_free_disk_bytes(|name| std::env::var_os(name))?,
         labels: host::host_labels(std::env::var_os("KUMOBAD_HOST_LABELS"))?,
         drain: drain_on_start(std::env::var("KUMOBAD_DRAIN_ON_START").ok().as_deref())?,
     })
@@ -499,6 +501,7 @@ async fn run() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     runtime_config.max_running = options.max_running.value;
     runtime_config.memory_budget_mib = options.memory_budget.map(|budget| budget.budget_mib);
+    runtime_config.min_free_disk_bytes = options.min_free_disk_bytes;
     runtime_config.boot_timeout = Duration::from_secs(120);
     let store = kumoba::SecretStore::new();
     runtime_config.secret_store = Some(store.clone());

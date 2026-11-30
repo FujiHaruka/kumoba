@@ -118,6 +118,11 @@ fn reserved_mib(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<u64, Strin
     )
 }
 
+pub fn min_free_disk_bytes(lookup: impl Fn(&str) -> Option<OsString>) -> Result<u64, String> {
+    let mib = mib(&lookup, "KUMOBAD_MIN_FREE_DISK_MIB", 0, 0..=u64::MAX >> 20)?;
+    Ok(mib << 20)
+}
+
 pub fn memory_budget(
     lookup: impl Fn(&str) -> Option<OsString>,
     host_memory: impl FnOnce() -> Result<HostMemory, String>,
@@ -671,6 +676,23 @@ mod tests {
             )),
             Err("no memory".to_string())
         );
+    }
+
+    #[test]
+    fn the_minimum_free_disk_is_a_size_in_mib() {
+        assert_eq!(min_free_disk_bytes(env(&[])), Ok(0));
+        assert_eq!(
+            min_free_disk_bytes(env(&[("KUMOBAD_MIN_FREE_DISK_MIB", "2048")])),
+            Ok(2 << 30)
+        );
+        for value in ["-1", "2G", "lots", "1.5", "17592186044416"] {
+            let error =
+                min_free_disk_bytes(env(&[("KUMOBAD_MIN_FREE_DISK_MIB", value)])).unwrap_err();
+            assert!(
+                error.contains("KUMOBAD_MIN_FREE_DISK_MIB"),
+                "{value}: {error}"
+            );
+        }
     }
 
     #[test]
