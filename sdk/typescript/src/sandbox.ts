@@ -102,7 +102,7 @@ export class Sandbox implements AsyncDisposable {
   async stop(options: StopOptions = {}): Promise<void> {
     this.current = toInfo(
       await withDeadline(options, (signal) =>
-        this.context.api.stop(this.id, signal, options.ifIdleForMs)
+        this.context.api.stop(this.id, { signal, ifIdleForMs: options.ifIdleForMs })
       )
     );
   }

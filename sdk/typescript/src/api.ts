@@ -328,7 +328,13 @@ export class Api {
     });
   }
 
-  async stop(id: string, signal?: AbortSignal, ifIdleForMs?: number): Promise<Summary> {
+  async stop(
+    id: string,
+    {
+      signal,
+      ifIdleForMs,
+    }: { signal?: AbortSignal | undefined; ifIdleForMs?: number | undefined } = {}
+  ): Promise<Summary> {
     const query =
       ifIdleForMs === undefined
         ? undefined

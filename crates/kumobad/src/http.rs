@@ -619,7 +619,7 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
         }
         Operation::ListFiles => {
             let params = query(&request);
-            let (_operation, agent, _) = service.running_agent(&id, None).await?;
+            let (_operation, agent, _) = service.running_agent(&id, None, false).await?;
             let user = optional_param(&params, "user");
             let entries = agent
                 .list(&required_param(&params, "path")?, user.as_deref())
@@ -663,7 +663,7 @@ async fn shell(
                 .into(),
         ));
     }
-    let (operation, agent, command) = service.running_agent(&id, Some(command)).await?;
+    let (operation, agent, command) = service.running_agent(&id, Some(command), false).await?;
     let (mut sender, mut receiver) = agent
         .shell(
             command.expect("prepared command"),
@@ -904,7 +904,7 @@ async fn desktop(
     id: String,
     body: crate::model::DesktopRequest,
 ) -> ApiResult<Response<Body>> {
-    if let Some((_operation, live)) = service.live_view(&id, true).await? {
+    if let Some((_operation, live)) = service.live_view(&id).await? {
         let tokens = service.preview_key.view_tokens(&id);
         let watch = match tokio::net::UnixStream::connect(&live).await {
             Ok(engine) => grants_watching(engine, &tokens.watch).await,
@@ -933,7 +933,7 @@ async fn desktop(
     if let Some(user) = body.user {
         command = command.user(user);
     }
-    let (_operation, agent, command) = service.running_agent(&id, Some(command)).await?;
+    let (_operation, agent, command) = service.running_agent(&id, Some(command), false).await?;
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let no_desktop = |detail: String| {
         ApiError::Status(
@@ -1050,6 +1050,11 @@ where
         };
         let started = tokio::select! {
             started = async {
+                let _running = if ephemeral {
+                    Some(service.operation(&id).await?)
+                } else {
+                    None
+                };
                 let mut summary = service.start_reserved(&id, reservation).await?;
                 summary.meta.ephemeral = ephemeral;
                 then(service.clone(), summary).await
@@ -1172,7 +1177,7 @@ async fn exec(
     if let Some(user) = body.user {
         command = command.user(user);
     }
-    let (operation, agent, command) = service.running_agent(id, Some(command)).await?;
+    let (operation, agent, command) = service.running_agent(id, Some(command), false).await?;
     let command = command.expect("prepared command");
     let (sender, receiver) = mpsc::channel::<Bytes>(32);
     let id = id.to_string();
@@ -1227,7 +1232,7 @@ async fn download(
     path: &str,
     user: Option<String>,
 ) -> ApiResult<Response<Body>> {
-    let (operation, agent, _) = service.running_agent(id, None).await?;
+    let (operation, agent, _) = service.running_agent(id, None, false).await?;
     let mut first = agent.read_at(path, 0, MAX_DATA, user.as_deref()).await?;
     let path = path.to_string();
     let (sender, receiver) = mpsc::channel::<Bytes>(4);
@@ -1280,7 +1285,7 @@ async fn upload(
     user: Option<&str>,
     mut body: Incoming,
 ) -> ApiResult<Response<Body>> {
-    let (operation, agent, _) = service.running_agent(id, None).await?;
+    let (operation, agent, _) = service.running_agent(id, None, false).await?;
     let _slot = operation.entry().upload_slot().await;
     let mut upload = None;
     let mut buffer = BytesMut::with_capacity(MAX_DATA);
@@ -1695,17 +1700,15 @@ async fn preview(
             "a watch link opens only a live view".into(),
         ));
     }
-    let (operation, agent, _) = service.running_agent(&claims.sandbox_id, None).await?;
-    let operation = operation.into_preview();
+    let (operation, agent, _) = service
+        .running_agent(&claims.sandbox_id, None, true)
+        .await?;
     let guest_stream = claims.port == DESKTOP_STREAM_PORT
         && !claims.host_view
-        && service
-            .live_view(&claims.sandbox_id, false)
-            .await?
-            .is_none();
+        && service.live_socket(&claims.sandbox_id).await?.is_none();
     let connect = || async {
         if claims.host_view {
-            let Some((_, live)) = service.live_view(&claims.sandbox_id, false).await? else {
+            let Some(live) = service.live_socket(&claims.sandbox_id).await? else {
                 return Err(ApiError::Status(409, "sandbox is not started".into()));
             };
             tokio::net::UnixStream::connect(&live).await.map_err(|_| {
@@ -3128,6 +3131,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_exec_begun_after_an_idle_listing_survives_a_conditional_stop() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let body = r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#;
+        let (_, _, created) = reply(&mut sender, json_request("POST", "/v1/sandboxes", body)).await;
+        let id = created["id"].as_str().unwrap().to_string();
+        assert!(idle_ids(&mut sender, "idle=true").await.contains(&id));
+
+        let (mut runner, running) = connect(service.clone()).await;
+        let response = runner
+            .send_request(json_request(
+                "POST",
+                &format!("/v1/sandboxes/{id}/exec"),
+                r#"{"argv":["sleep","600"]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let mut output = response.into_body();
+        let first = output.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(
+            String::from_utf8_lossy(&first).contains("stdout"),
+            "{first:?}"
+        );
+
+        let (status, refused) = stop_if_idle(&mut sender, &id, "ifIdleForMs=0").await;
+        assert_eq!(
+            (status, refused["error"].as_str()),
+            (409, Some("not_idle")),
+            "{refused}"
+        );
+        let still = summary_of(&mut sender, &id).await;
+        assert_eq!(
+            (&still["state"], &still["activeOperations"]),
+            (&"started".into(), &1.into())
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), output.frame())
+                .await
+                .is_err(),
+            "the refused stop ended the exec"
+        );
+
+        drop(output);
+        drop(runner);
+        running.abort();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while summary_of(&mut sender, &id).await["activeOperations"] != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the exec never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (status, stopped) = stop_if_idle(&mut sender, &id, "ifIdleForMs=0").await;
+        assert_eq!(
+            (status, &stopped["state"]),
+            (200, &"stopped".into()),
+            "{stopped}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_conditional_stop_counts_an_operation_that_took_its_agent_before_the_stop() {
         let daemon = crate::testing::Daemon::with_guest();
         let service = daemon.service(daemon.runtime().await).await;
@@ -3141,7 +3208,7 @@ mod tests {
             .unwrap();
         let id = created.meta.id;
         service.start(&id).await.unwrap();
-        let (operation, _agent, _) = service.running_agent(&id, None).await.unwrap();
+        let (operation, _agent, _) = service.running_agent(&id, None, false).await.unwrap();
         let refused = service.stop_if_idle(&id, 0).await.unwrap_err();
         assert_eq!((refused.status(), refused.code()), (409, "not_idle"));
         assert_eq!(service.summary(operation.entry()).unwrap().state, "started");
