@@ -311,6 +311,9 @@ export class Kumoba {
    * when `limit` is left out), and whether more matched.
    */
   async listPage(options: ListOptions = {}): Promise<ListPage> {
+    if (options.idleForMs !== undefined && !options.idle) {
+      throw new KumobaError("idleForMs needs idle: true", { code: "invalid_request" });
+    }
     const { sandboxes, truncated } = await withDeadline(options, (signal) =>
       this.api.list(
         options.labels ?? {},

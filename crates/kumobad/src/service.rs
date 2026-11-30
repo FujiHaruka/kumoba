@@ -226,6 +226,15 @@ pub fn idle_for(snapshot: EntrySnapshot, now_ms: u64, idle_ms: u64) -> bool {
     snapshot.operations == 0 && now_ms.saturating_sub(snapshot.activity_ms) >= idle_ms
 }
 
+fn listed_idle(summary: &Summary, now_ms: u64, idle_ms: u64) -> bool {
+    let seen = EntrySnapshot {
+        activity_ms: summary.last_activity_at_ms,
+        stopped_at_ms: 0,
+        operations: summary.active_operations,
+    };
+    summary.state == state_name(State::Running) && idle_for(seen, now_ms, idle_ms)
+}
+
 impl Entry {
     fn new(meta: Meta, sandbox: Sandbox, stopped_at_ms: u64) -> Arc<Self> {
         Arc::new(Self {
@@ -940,10 +949,7 @@ impl Service {
                 continue;
             }
             let summary = self.summary(&entry)?;
-            if idle_ms.is_some_and(|idle_ms| {
-                summary.state != state_name(State::Running)
-                    || !idle_for(entry.snapshot(), now_ms(), idle_ms)
-            }) {
+            if idle_ms.is_some_and(|idle_ms| !listed_idle(&summary, now_ms(), idle_ms)) {
                 continue;
             }
             matched.push(summary);
@@ -1738,6 +1744,24 @@ mod tests {
                 .collect(),
             page.1,
         )
+    }
+
+    #[test]
+    fn the_idle_filter_judges_the_summary_it_returns() {
+        let started = |active_operations, last_activity_at_ms| Summary {
+            state: state_name(State::Running),
+            active_operations,
+            last_activity_at_ms,
+            ..listed("sbx", 0)
+        };
+        assert!(listed_idle(&started(0, 1_000), 2_000, 1_000));
+        assert!(!listed_idle(&started(0, 1_001), 2_000, 1_000));
+        assert!(!listed_idle(&started(1, 0), u64::MAX, 0));
+        let stopped = Summary {
+            state: state_name(State::Stopped),
+            ..started(0, 0)
+        };
+        assert!(!listed_idle(&stopped, u64::MAX, 0));
     }
 
     #[test]

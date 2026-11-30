@@ -136,7 +136,7 @@ Returns a summary, `"state": "started"` with `start` and `"stopped"` without:
 
 `startedAtMs` is when the sandbox last finished booting; it appears after the first start. `stoppedAtMs` is when it last stopped, exact also when the guest shut down or crashed on its own; it appears only while the sandbox is stopped after a start. kumobad saves both with the sandbox, so they survive a restart. [Events](#events) has the full history.
 
-`activeOperations` counts what is open in the sandbox right now: commands, shells, file transfers and preview or live view connections; `openPreviews` is how many of those are preview or live view connections. A connection is one operation for as long as it stays open, so a live view someone has watched quietly for an hour counts the whole hour, while `lastActivityAtMs` only moves when an operation starts or ends. kumobad does not auto-stop a sandbox while `activeOperations` is above 0. A kumobad from 0.9 or earlier leaves both out.
+`activeOperations` counts what is open in the sandbox right now: commands, shells, file transfers and preview or live view connections; `openPreviews` is how many of those are preview or live view connections. A plain preview request counts while it and its response are in flight; a streaming response, such as Server-Sent Events, counts until it ends, and an upgraded connection, such as a WebSocket or a live view, for its whole life. So a live view someone has watched quietly for an hour counts the whole hour, while `lastActivityAtMs` only moves when an operation starts or ends. kumobad does not auto-stop a sandbox while `activeOperations` is above 0. A kumobad from 0.9 or earlier leaves both out.
 
 ### List, get, update, delete
 

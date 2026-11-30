@@ -946,6 +946,14 @@ describe("idle sandboxes", () => {
     await expect(kumoba.list({ idle: true, idleForMs: -1 })).rejects.toMatchObject({
       code: "invalid_request",
     });
+    const asked = fake.listIdle.length;
+    for (const call of [
+      () => kumoba.list({ idleForMs: 1000 }),
+      () => kumoba.listPage({ idle: false, idleForMs: 1000 }),
+    ]) {
+      await expect(call()).rejects.toMatchObject({ code: "invalid_request" });
+    }
+    expect(fake.listIdle.length).toBe(asked);
   });
 });
 
