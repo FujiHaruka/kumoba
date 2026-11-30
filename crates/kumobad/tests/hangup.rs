@@ -15,11 +15,16 @@ fn write(path: &Path, contents: &str, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
-fn next_event(lines: &mpsc::Receiver<serde_json::Value>, event: &str) -> serde_json::Value {
+fn next_event(
+    lines: &mpsc::Receiver<serde_json::Value>,
+    seen: &mut Vec<serde_json::Value>,
+    event: &str,
+) -> serde_json::Value {
     loop {
         let line = lines
             .recv_timeout(Duration::from_secs(30))
             .unwrap_or_else(|_| panic!("no {event} line"));
+        seen.push(line.clone());
         if line["event"] == event {
             return line;
         }
@@ -52,6 +57,8 @@ fn a_hangup_reloads_the_tokens_and_leaves_kumobad_running() {
         .env("KUMOBAD_SOCKET", root.join("kumobad.sock"))
         .env("KUMOBAD_TOKEN_FILE", &token)
         .env("KUMOBAD_TOKEN_FILE_NEXT", &next)
+        .env("KUMOBAD_MAX_RUNNING", "auto")
+        .env("KUMOBAD_RESERVED_MEMORY_MIB", u64::MAX.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -67,16 +74,22 @@ fn a_hangup_reloads_the_tokens_and_leaves_kumobad_running() {
         }
     });
     let pid = libc::pid_t::try_from(daemon.id()).unwrap();
-    let readable = next_event(&lines, "token_file_readable");
+    let mut seen = Vec::new();
+    let readable = next_event(&lines, &mut seen, "token_file_readable");
     assert_eq!(readable["mode"], "0644");
+    assert_eq!(readable["level"], "warn");
     assert!(readable.get("token").is_none());
-    next_event(&lines, "ready");
+    assert_eq!(next_event(&lines, &mut seen, "ready")["level"], "info");
+    let short = next_event(&lines, &mut seen, "max_running_short_of_memory");
+    assert_eq!(short["level"], "warn");
+    assert_eq!(short["maxRunning"], 1);
 
     write(&next, NEW, 0o600);
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
-    let reloaded = next_event(&lines, "token_reloaded");
+    let reloaded = next_event(&lines, &mut seen, "token_reloaded");
     assert_eq!(reloaded["ok"], true);
+    assert_eq!(reloaded["level"], "info");
     assert_eq!(reloaded["next"], true);
     assert!(!reloaded.to_string().contains(NEW));
     std::thread::sleep(Duration::from_millis(200));
@@ -87,10 +100,19 @@ fn a_hangup_reloads_the_tokens_and_leaves_kumobad_running() {
 
     write(&token, "short", 0o600);
     assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
-    let refused = next_event(&lines, "token_reloaded");
+    let refused = next_event(&lines, &mut seen, "token_reloaded");
     assert_eq!(refused["ok"], false);
+    assert_eq!(refused["level"], "error");
     assert!(refused["error"].as_str().unwrap().contains("32 bytes"));
 
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     assert!(daemon.wait().unwrap().success());
+    seen.extend(lines.iter());
+    for line in &seen {
+        assert_eq!(line["type"], "kumobad", "{line}");
+        assert!(
+            ["error", "warn", "info"].contains(&line["level"].as_str().unwrap_or("")),
+            "{line}"
+        );
+    }
 }

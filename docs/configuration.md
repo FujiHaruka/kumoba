@@ -42,6 +42,18 @@ On `SIGHUP`, kumobad re-reads the TLS certificate, key and client CA and both to
 
 Each listener (the Unix socket, the API and the preview listener) serves at most an eighth of kumobad's open-file limit in connections at once, between 8 and 1024, so a flood on one listener leaves the others and the files sandboxes need alone. kumobad raises its soft open-file limit to the hard limit at startup; raise the hard limit (`ulimit -Hn`, or `LimitNOFILE=` in a systemd unit) for more. A shell, live view or WebSocket holds its connection until it closes, and further connections wait until one closes. While a listener is full, kumobad logs `connections_full` with the listener (`socket`, `api` or `preview`) and its limit, at most once every 10 s. TCP connections send keepalive probes after 60 s of silence and are closed when 4 probes 15 s apart get no answer, so a client that vanished without closing its connection gives up its slot. A client has 30 s to send a request's headers, a connection with no request in progress is closed after 30 s, and a TLS handshake must finish within 10 s.
 
+### Log lines
+
+kumobad and `kumobad fleet` log to stderr, one JSON object per line, such as `{"error":null,"event":"auto_stop","level":"info","sandboxId":"...","type":"kumobad"}`. Every line has `"type": "kumobad"`, an `event` and a `level`:
+
+| `level` | Meaning | Events |
+| --- | --- | --- |
+| `error` | Something failed. Every line whose `error` is not null has this level | `fatal` (kumobad could not start), a failed reload, `pair_failed`, `tls_refused`, `listen_skipped`, `preview_listen_skipped`, `fleet_hosts_unreadable`, and any sandbox event with an `error` |
+| `warn` | kumobad carries on, but something needs a look | `token_file_readable`, `fleet_key_readable`, `max_running_short_of_memory`, `connections_full`, `pair_refused`, `shutdown_deadline`, and `fleet_host` for a host that is `unhealthy` or `refused` |
+| `info` | Routine | `ready`, `fleet_ready`, `drain`, `paired`, a successful reload, `fleet_host` for a host that is `active` or `draining`, and sandbox events such as `auto_stop` without an `error` |
+
+A supervisor can filter on `level` instead of reading every line from stderr as an error. When `kumobad` or `kumobad fleet` cannot start, the reason is a `fatal` line too, not plain text. Commands that print for a person, such as `kumobad host init` and `kumobad fleet add`, still write plain text.
+
 ## Clients (CLI and SDK)
 
 | Variable | Default | Meaning |

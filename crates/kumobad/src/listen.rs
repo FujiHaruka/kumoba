@@ -1,4 +1,4 @@
-use crate::{http, tls::Tls};
+use crate::{http, stderr::Level, tls::Tls};
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
@@ -368,8 +368,10 @@ fn accept<H: Handler>(
                 Err(_) => "the TLS handshake timed out".to_string(),
             };
         if let Some(suppressed) = refusals.admit(Instant::now()) {
-            crate::stderr::line(
-                serde_json::json!({"type": "kumobad", "event": "tls_refused", "peer": peer, "error": error, "suppressed": suppressed}),
+            crate::stderr::event(
+                Level::Error,
+                "tls_refused",
+                serde_json::json!({"peer": peer, "error": error, "suppressed": suppressed}),
             );
         }
     });
@@ -403,8 +405,10 @@ async fn admit(
 
 fn log_full(listener: &'static str, limit: usize) -> impl FnOnce(u64) {
     move |suppressed| {
-        crate::stderr::line(
-            serde_json::json!({"type": "kumobad", "event": "connections_full", "listener": listener, "limit": limit, "suppressed": suppressed}),
+        crate::stderr::event(
+            Level::Warn,
+            "connections_full",
+            serde_json::json!({"listener": listener, "limit": limit, "suppressed": suppressed}),
         );
     }
 }
@@ -445,8 +449,10 @@ async fn bind_tcp(
     match TcpListener::bind(address).await {
         Ok(listener) => Ok(Some(listener)),
         Err(error) if skippable => {
-            crate::stderr::line(
-                serde_json::json!({"type": "kumobad", "event": skipped_event, "listen": address, "error": error.to_string()}),
+            crate::stderr::event(
+                Level::Error,
+                skipped_event,
+                serde_json::json!({"listen": address, "error": error.to_string()}),
             );
             Ok(None)
         }
@@ -601,7 +607,35 @@ impl Listening {
 
 #[cfg(test)]
 mod tests {
-    use super::{Permitted, RefusalLog, admit, keep_alive, open_files, raise_open_file_limit};
+    use super::{
+        Permitted, RefusalLog, admit, bind_tcp, keep_alive, log_full, open_files,
+        raise_open_file_limit,
+    };
+
+    #[tokio::test]
+    async fn a_skipped_listener_is_an_error_and_a_full_one_a_warning() {
+        let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = taken.local_addr().unwrap().to_string();
+        assert!(
+            bind_tcp(&address, true, "levels_skipped")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let skipped = crate::stderr::recorded::matching(|line| line["listen"] == address.as_str());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["event"], "levels_skipped");
+        assert_eq!(skipped[0]["level"], "error");
+        assert!(skipped[0]["error"].is_string());
+
+        log_full("levels-listener", 7)(3);
+        let full = crate::stderr::recorded::matching(|line| line["listener"] == "levels-listener");
+        assert_eq!(full.len(), 1);
+        assert_eq!(
+            full[0],
+            serde_json::json!({"type": "kumobad", "level": "warn", "event": "connections_full", "listener": "levels-listener", "limit": 7, "suppressed": 3})
+        );
+    }
     use std::{
         sync::Arc,
         time::{Duration, Instant},

@@ -114,14 +114,18 @@ fn host_init_prints_a_code_the_daemon_accepts_once() {
             }
         }
     });
-    let ready = loop {
-        let line = lines
+    let mut seen = Vec::new();
+    let mut next_event = |event: &str| loop {
+        let line: serde_json::Value = lines
             .recv_timeout(Duration::from_secs(30))
-            .expect("no ready line");
-        if line["event"] == "ready" {
+            .unwrap_or_else(|_| panic!("no {event} line"));
+        seen.push(line.clone());
+        if line["event"] == event {
             break line;
         }
     };
+    let ready = next_event("ready");
+    assert_eq!(ready["level"], "info");
     assert_eq!(ready["pairing"], true);
     assert_eq!(ready["tls"], "mutual");
 
@@ -134,12 +138,24 @@ fn host_init_prints_a_code_the_daemon_accepts_once() {
         std::fs::read_to_string(root.join("token")).unwrap().trim()
     );
     assert_eq!(paired["name"], "kumobad-fleet");
+    let logged = next_event("paired");
+    assert_eq!(logged["level"], "info");
+    assert_eq!(logged["name"], "kumobad-fleet");
     let (status, _) = post(&socket, "/v1/pair", &body);
     assert_eq!(status, 403);
+    assert_eq!(next_event("pair_refused")["level"], "warn");
 
     assert_eq!(
         unsafe { libc::kill(libc::pid_t::try_from(daemon.id()).unwrap(), libc::SIGTERM) },
         0
     );
     assert!(daemon.wait().unwrap().success());
+    seen.extend(lines.iter());
+    for line in &seen {
+        assert_eq!(line["type"], "kumobad", "{line}");
+        assert!(
+            ["error", "warn", "info"].contains(&line["level"].as_str().unwrap_or("")),
+            "{line}"
+        );
+    }
 }

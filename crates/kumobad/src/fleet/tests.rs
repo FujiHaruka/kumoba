@@ -2404,3 +2404,24 @@ async fn an_image_only_an_unhealthy_host_serves_is_host_unavailable() {
         "{body}"
     );
 }
+
+#[test]
+fn a_host_change_is_routine_while_it_serves_and_an_error_when_it_says_why_not() {
+    use super::{health::State, host_level};
+    use crate::stderr::Level;
+    for (state, error, level) in [
+        (State::Active, Value::Null, Level::Info),
+        (State::Draining, Value::Null, Level::Info),
+        (State::Unhealthy, Value::Null, Level::Warn),
+        (State::Refused, Value::Null, Level::Warn),
+        (State::Unhealthy, json!("connection refused"), Level::Error),
+        (
+            State::Refused,
+            json!("version 0.8.0 is too old"),
+            Level::Error,
+        ),
+        (State::Active, json!("stale"), Level::Error),
+    ] {
+        assert_eq!(host_level(state, &error), level, "{state:?} {error}");
+    }
+}
