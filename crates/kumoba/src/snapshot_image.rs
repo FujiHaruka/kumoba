@@ -92,7 +92,7 @@ impl Snapshot {
     async fn export_with_copy(
         &self,
         destination: impl AsRef<Path>,
-        copy: fn(&Path, &Path) -> std::io::Result<u64>,
+        copy: crate::disk_copy::CopyHook,
     ) -> Result<SnapshotImage> {
         let source = self.directory.clone();
         let destination = destination.as_ref().to_path_buf();
@@ -116,7 +116,7 @@ impl Snapshot {
             let source_disk = source.join("root.raw");
             let disk_bytes = regular_file(&source_disk)?.metadata()?.len();
             let target = staging.path().join("root.raw");
-            copy(&source_disk, &target)?;
+            copy(&source_disk, &target, &mut || Ok(()))?;
             if crate::runtime::hash_file(&target)? != manifest.sha256 || std::fs::metadata(&target)?.len() != disk_bytes {
                 return Err(Error::Integrity);
             }
@@ -155,7 +155,7 @@ impl Runtime {
     async fn restore_image_with_copy(
         &self,
         image: &SnapshotImage,
-        copy: fn(&Path, &Path) -> std::io::Result<u64>,
+        copy: crate::disk_copy::CopyHook,
     ) -> Result<Sandbox> {
         if image.info.architecture != std::env::consts::ARCH {
             return Err(Error::InvalidInput(

@@ -105,6 +105,7 @@ pub async fn capacity(fleet: &Fleet) -> Response<Body> {
     let mut total = Map::new();
     let mut listed = Vec::new();
     let mut any_active = false;
+    let mut budget_everywhere = true;
     for (host, answer) in answers {
         let state = host.state(fleet.unhealthy_after);
         let mut entry = json!({"hostId": host.record.host_id, "state": state});
@@ -112,7 +113,15 @@ pub async fn capacity(fleet: &Fleet) -> Response<Body> {
             && matches!(state, State::Active | State::Draining)
         {
             any_active |= state == State::Active;
-            for field in ["running", "maxRunning", "macosRunning", "macosMaxRunning"] {
+            budget_everywhere &= capacity["memoryMibBudget"].is_u64();
+            for field in [
+                "running",
+                "maxRunning",
+                "macosRunning",
+                "macosMaxRunning",
+                "memoryMibInUse",
+                "memoryMibBudget",
+            ] {
                 if let Some(number) = capacity[field].as_u64() {
                     let sum = total.get(field).and_then(Value::as_u64).unwrap_or(0) + number;
                     total.insert(field.into(), sum.into());
@@ -126,6 +135,9 @@ pub async fn capacity(fleet: &Fleet) -> Response<Body> {
     }
     for field in ["running", "maxRunning"] {
         total.entry(field).or_insert(0.into());
+    }
+    if !budget_everywhere {
+        total.remove("memoryMibBudget");
     }
     total.insert("draining".into(), (!any_active).into());
     total.insert("hosts".into(), listed.into());

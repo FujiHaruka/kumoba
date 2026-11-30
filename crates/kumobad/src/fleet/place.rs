@@ -24,6 +24,7 @@ pub enum Refusal {
     NoImage(String),
     NoMatch(BTreeMap<String, String>),
     AllDraining,
+    ExceedsHostMemory(u64),
 }
 
 impl Refusal {
@@ -51,7 +52,18 @@ impl Refusal {
             Refusal::AllDraining => ApiError::draining(
                 "every host in this fleet that could take the sandbox is draining",
             ),
+            Refusal::ExceedsHostMemory(memory_mib) => exceeds_host_memory(memory_mib),
         }
+    }
+}
+
+fn exceeds_host_memory(memory_mib: u64) -> ApiError {
+    ApiError::Coded {
+        status: 422,
+        code: "exceeds_host_memory",
+        message: format!(
+            "the sandbox needs {memory_mib} MiB of memory, more than the memory budget of any host in this fleet that could take it"
+        ),
     }
 }
 
@@ -60,6 +72,7 @@ pub fn candidates(
     unhealthy_after: u32,
     image: &str,
     placement: &BTreeMap<String, String>,
+    memory_mib: u64,
 ) -> Result<Vec<Arc<Host>>, Refusal> {
     let healthy: Vec<&Arc<Host>> = hosts
         .iter()
@@ -97,12 +110,24 @@ pub fn candidates(
         return Err(Refusal::AllDraining);
     }
     let macos = |host: &Arc<Host>| host.image_kind(image).as_deref() == Some("macos");
+    let requested = i64::try_from(memory_mib).unwrap_or(i64::MAX).max(1);
+    active.retain(|host| {
+        macos(host)
+            || host
+                .memory_budget_mib()
+                .is_none_or(|budget| budget >= requested)
+    });
+    if active.is_empty() {
+        return Err(Refusal::ExceedsHostMemory(memory_mib));
+    }
     active.retain(|host| !macos(host) || host.free_macos_slots() > 0);
     let free = |host: &Arc<Host>| {
         if macos(host) {
             host.free_slots().min(host.free_macos_slots())
         } else {
-            host.free_slots()
+            host.free_memory_mib().map_or(host.free_slots(), |memory| {
+                host.free_slots().min(memory.div_euclid(requested))
+            })
         }
     };
     active.sort_by(|left, right| {
@@ -130,6 +155,8 @@ fn placement(body: &mut Value) -> ApiResult<BTreeMap<String, String>> {
 enum Tried {
     Placed(Response<Body>),
     Full,
+    TooSmall,
+    DiskFull,
     Draining,
     Unavailable(ApiError),
 }
@@ -176,7 +203,11 @@ async fn try_host(
             &why,
         )));
     }
-    if status == 429 || status == 409 {
+    if status == 507 {
+        let _ = host.collect(unhealthy_after, response.into_body()).await;
+        return Ok(Tried::DiskFull);
+    }
+    if status == 429 || status == 409 || status == 422 {
         let (parts, body) = response.into_parts();
         let bytes = host
             .collect(unhealthy_after, body)
@@ -187,6 +218,9 @@ async fn try_host(
             .and_then(|value| value["error"].as_str().map(str::to_string));
         if status == 429 {
             return Ok(Tried::Full);
+        }
+        if code.as_deref() == Some("exceeds_host_memory") {
+            return Ok(Tried::TooSmall);
         }
         if code.as_deref() == Some("draining") {
             return Ok(Tried::Draining);
@@ -229,6 +263,9 @@ pub async fn create(
     let mut body: Value = crate::http::read_json(request.into_body()).await?;
     let placement = placement(&mut body)?;
     let image = body["image"].as_str().unwrap_or("default").to_string();
+    let memory_mib = body["memoryMib"]
+        .as_u64()
+        .unwrap_or(u64::from(crate::model::DEFAULT_MEMORY_MIB));
     let start = run || body["start"] == true;
     let wait_ms = match &body["waitMs"] {
         Value::Null => 0,
@@ -246,8 +283,14 @@ pub async fn create(
     let mut retry = FIRST_RETRY;
     loop {
         let hosts = fleet.registry.hosts();
-        let candidates = candidates(&hosts, fleet.unhealthy_after, &image, &placement)
-            .map_err(Refusal::error)?;
+        let candidates = candidates(
+            &hosts,
+            fleet.unhealthy_after,
+            &image,
+            &placement,
+            memory_mib,
+        )
+        .map_err(Refusal::error)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if start && let Some(object) = body.as_object_mut() {
             let wait = if candidates.len() == 1 {
@@ -259,13 +302,32 @@ pub async fn create(
         }
         let mut outcome = Refusal::AllDraining.error();
         let mut full = candidates.is_empty();
+        let mut too_small = 0;
+        let mut disk_full = false;
+        let mut unavailable = false;
         for host in &candidates {
             match try_host(host, fleet.unhealthy_after, path, &body, run, start).await? {
                 Tried::Placed(response) => return Ok(response),
                 Tried::Full => full = true,
+                Tried::TooSmall => too_small += 1,
+                Tried::DiskFull => disk_full = true,
                 Tried::Draining => {}
-                Tried::Unavailable(error) => outcome = error,
+                Tried::Unavailable(error) => {
+                    unavailable = true;
+                    outcome = error;
+                }
             }
+        }
+        if too_small > 0 && too_small == candidates.len() {
+            return Err(exceeds_host_memory(memory_mib));
+        }
+        if disk_full && !full && !unavailable {
+            return Err(ApiError::Coded {
+                status: 507,
+                code: "disk_full",
+                message: "every host in this fleet that could take the sandbox is short of disk"
+                    .into(),
+            });
         }
         if full {
             outcome = ApiError::Status(

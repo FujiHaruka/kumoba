@@ -1,3 +1,4 @@
+use crate::admission::{Admission, Need, Slot};
 use crate::{DiskMode, Error, Result, RuntimeConfig, Sandbox, SandboxConfig, SandboxId};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -10,12 +11,12 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) struct Inner {
     pub config: RuntimeConfig,
-    pub capacity: Arc<Semaphore>,
-    pub macos_capacity: Arc<Semaphore>,
+    pub admission: Arc<Admission>,
+    pub disk: Arc<crate::disk_space::DiskGuard>,
+    pub clones: std::sync::Mutex<Option<bool>>,
     pub _lock: File,
     pub authority: Option<Arc<crate::secret_https::Authority>>,
     pub disk_mode: DiskMode,
@@ -30,21 +31,40 @@ impl Inner {
         source.starts_with(self.config.state_dir.join("snapshots"))
     }
 
+    fn copy_claimed(
+        &self,
+        copy: crate::disk_copy::CopyHook,
+        source: &Path,
+        target: &Path,
+    ) -> Result<u64> {
+        let directory = target.parent().unwrap_or(Path::new("/"));
+        let clones = self.clones();
+        let claim = self.disk.claim(crate::disk_copy::bytes_needed(
+            &[source.to_path_buf()],
+            directory,
+            clones,
+        )?)?;
+        claim.writing_into(directory);
+        self.copy_into(&claim, copy, source, target, clones)
+    }
+
     fn place_disk(
         &self,
         source: &Path,
         directory: &Path,
         digest: Option<&str>,
-        copy: crate::bases::CopyFn,
+        copy: crate::disk_copy::CopyHook,
     ) -> Result<Disk> {
         let raw = directory.join("root.raw");
         let verify = |path: &Path| match digest {
             Some(digest) if hash_file(path)? != digest => Err(Error::Integrity),
             _ => Ok(()),
         };
+        let mut build = |from: &Path, to: &Path| self.copy_claimed(copy, from, to);
         match self.disk_mode {
             DiskMode::Layer => {
                 let place = |base: &Path| -> Result<Disk> {
+                    let _claim = self.disk.claim(0)?;
                     let linked = directory.join(crate::layer::BASE_FILE);
                     std::fs::hard_link(base, &linked)?;
                     crate::layer::create(
@@ -57,7 +77,7 @@ impl Inner {
                     verify(source)?;
                     return place(source);
                 }
-                self.bases.with_base(source, copy, |base| {
+                self.bases.with_base(source, &mut build, |base| {
                     if let Some(digest) = digest {
                         self.bases.verify(base, digest)?;
                     }
@@ -65,16 +85,16 @@ impl Inner {
                 })
             }
             DiskMode::Reflink if !self.pinned(source) => {
-                self.bases.with_base(source, copy, |base| {
+                self.bases.with_base(source, &mut build, |base| {
                     if let Some(digest) = digest {
                         self.bases.verify(base, digest)?;
                     }
-                    crate::disk_copy::copy_disk(base, &raw)?;
+                    self.copy_claimed(crate::disk_copy::copy_disk, base, &raw)?;
                     Ok(Disk::Raw)
                 })
             }
             _ => {
-                copy(source, &raw)?;
+                self.copy_claimed(copy, source, &raw)?;
                 verify(&raw)?;
                 Ok(Disk::Raw)
             }
@@ -98,71 +118,76 @@ impl Inner {
         store.validate_bindings(&config.secrets, policy)
     }
 
-    pub(crate) fn slots(
+    pub(crate) fn clones(&self) -> bool {
+        let mut known = self
+            .clones
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.is_none() {
+            *known = crate::disk_copy::clones_in(&self.config.state_dir.join("sandboxes"));
+        }
+        known.unwrap_or(false)
+    }
+
+    pub(crate) fn copy_into(
         &self,
-        machine: bool,
-        reservation: Option<Reservation>,
-    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
-        let (running, reserved_machine) = match reservation {
-            Some(reservation) if Arc::ptr_eq(reservation.running.semaphore(), &self.capacity) => {
-                (reservation.running, reservation.machine)
-            }
-            Some(_) => {
-                return Err(Error::InvalidInput(
-                    "the reservation belongs to another runtime".into(),
-                ));
-            }
-            None => (free_slot(&self.capacity)?, None),
-        };
-        let machine = match (machine, reserved_machine) {
-            (false, _) => None,
-            (true, Some(permit)) => Some(permit),
-            (true, None) => Some(free_slot(&self.macos_capacity)?),
-        };
-        Ok((running, machine))
+        claim: &crate::DiskClaim,
+        copy: crate::disk_copy::CopyHook,
+        source: &Path,
+        target: &Path,
+        clones: bool,
+    ) -> Result<u64> {
+        let directory = target.parent().unwrap_or(Path::new("/"));
+        let estimated = crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, clones)?;
+        let full = crate::disk_copy::bytes_needed(&[source.to_path_buf()], directory, false)?;
+        copy(source, target, &mut || {
+            claim.grow(full.saturating_sub(estimated))
+        })
     }
-}
 
-fn free_slot(semaphore: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
-    semaphore
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Error::Capacity)
-}
-
-async fn slot_by(
-    semaphore: &Arc<Semaphore>,
-    deadline: tokio::time::Instant,
-) -> Result<OwnedSemaphorePermit> {
-    if let Ok(permit) = free_slot(semaphore) {
-        return Ok(permit);
-    }
-    match tokio::time::timeout_at(deadline, semaphore.clone().acquire_owned()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        _ => Err(Error::Capacity),
+    pub(crate) fn slot(&self, need: Need, reservation: Option<Reservation>) -> Result<Slot> {
+        let Some(Reservation { slot }) = reservation else {
+            return self.admission.try_admit(need);
+        };
+        if !slot.belongs_to(&self.admission) {
+            return Err(Error::InvalidInput(
+                "the reservation belongs to another runtime".into(),
+            ));
+        }
+        let held = slot.need();
+        if held.macos != need.macos || held.memory_mib < need.memory_mib {
+            return Err(Error::InvalidInput(
+                "the reservation does not cover this sandbox's kind and memory".into(),
+            ));
+        }
+        Ok(slot)
     }
 }
 
 #[must_use = "a reservation holds a running slot until it is dropped or a start takes it"]
 pub struct Reservation {
-    running: OwnedSemaphorePermit,
-    machine: Option<OwnedSemaphorePermit>,
+    slot: Slot,
 }
 
 impl std::fmt::Debug for Reservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let need = self.slot.need();
         f.debug_struct("Reservation")
-            .field("macos", &self.machine.is_some())
+            .field("macos", &need.macos)
+            .field("memory_mib", &need.memory_mib)
             .finish()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capacity {
     pub running: usize,
     pub max_running: usize,
     pub macos_running: usize,
     pub macos_max_running: usize,
+    pub memory_mib_in_use: u64,
+    pub memory_mib_budget: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -192,6 +217,12 @@ struct MachineShape {
 
 pub(crate) fn is_machine(directory: &Path) -> bool {
     directory.join("machine.json").is_file()
+}
+
+fn machine_shape(directory: &Path) -> Result<MachineShape> {
+    Ok(serde_json::from_reader(File::open(
+        directory.join("machine.json"),
+    )?)?)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,22 +255,10 @@ impl Disk {
             ),
         }
     }
-
-    fn to_raw(self, directory: &Path, target: &Path) -> std::io::Result<()> {
-        match self {
-            Disk::Raw => crate::disk_copy::copy_disk(&directory.join("root.raw"), target).map(drop),
-            Disk::Layer => crate::layer::flatten(
-                &directory.join(crate::layer::LAYER_FILE),
-                &directory.join(crate::layer::BASE_FILE),
-                target,
-                crate::disk_copy::copy_disk,
-            ),
-        }
-    }
 }
 
 fn disk_mode(requested: Option<DiskMode>, bases: &Path) -> Result<DiskMode> {
-    let reflinks = crate::disk_copy::reflinks(bases)?;
+    let reflinks = crate::disk_copy::clones_in(bases).unwrap_or(false);
     match requested {
         Some(DiskMode::Reflink) if !reflinks => Err(Error::InvalidInput(
             "the state directory's filesystem cannot clone files".into(),
@@ -269,6 +288,14 @@ impl Runtime {
                 "capacity and timeouts must be positive".into(),
             ));
         }
+        if let Some(budget) = config.memory_budget_mib
+            && budget < u64::from(*crate::SANDBOX_MEMORY_MIB.start())
+        {
+            return Err(Error::InvalidInput(format!(
+                "a memory budget of {budget} MiB holds no sandbox; the smallest takes {} MiB",
+                crate::SANDBOX_MEMORY_MIB.start()
+            )));
+        }
         config.worker = std::fs::canonicalize(&config.worker)?;
         config.library = std::fs::canonicalize(&config.library)?;
         config.firmware = std::fs::canonicalize(&config.firmware)?;
@@ -277,6 +304,11 @@ impl Runtime {
         let lock = locked(&config.state_dir.join("owner.lock"))?;
         private_dir(&config.state_dir.join("sandboxes"))?;
         private_dir(&config.state_dir.join("snapshots"))?;
+        let clones = std::sync::Mutex::new(crate::disk_copy::clones_in(
+            &config.state_dir.join("sandboxes"),
+        ));
+        let disk =
+            crate::disk_space::DiskGuard::new(config.state_dir.clone(), config.min_free_disk_bytes);
         let bases = config.state_dir.join("bases");
         private_dir(&bases)?;
         let disk_mode = disk_mode(config.disk_mode, &bases)?;
@@ -296,7 +328,8 @@ impl Runtime {
                 remove_trash(&entry.path())?;
             }
         }
-        let capacity = Arc::new(Semaphore::new(config.max_running));
+        let admission =
+            Admission::new(config.max_running, MACOS_VM_LIMIT, config.memory_budget_mib);
         let authority = config
             .secret_store
             .as_ref()
@@ -306,8 +339,9 @@ impl Runtime {
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
-                capacity,
-                macos_capacity: Arc::new(Semaphore::new(MACOS_VM_LIMIT)),
+                admission,
+                disk,
+                clones,
                 _lock: lock,
                 authority,
                 disk_mode,
@@ -324,30 +358,31 @@ impl Runtime {
         config.validate()?;
         self.inner.validate_secrets(config)?;
         let deadline = tokio::time::Instant::now() + wait;
-        if !is_machine(&config.image) {
-            let running = slot_by(&self.inner.capacity, deadline).await?;
-            return Ok(Reservation {
-                running,
-                machine: None,
-            });
-        }
-        loop {
-            let running = slot_by(&self.inner.capacity, deadline).await?;
-            if let Ok(machine) = free_slot(&self.inner.macos_capacity) {
-                return Ok(Reservation {
-                    running,
-                    machine: Some(machine),
-                });
+        let need = if is_machine(&config.image) {
+            Need {
+                memory_mib: machine_shape(&config.image)?.memory_mib.into(),
+                macos: true,
             }
-            drop(running);
-            let machine = slot_by(&self.inner.macos_capacity, deadline).await?;
-            if let Ok(running) = free_slot(&self.inner.capacity) {
-                return Ok(Reservation {
-                    running,
-                    machine: Some(machine),
-                });
+        } else {
+            Need {
+                memory_mib: config.memory_mib.into(),
+                macos: false,
             }
-        }
+        };
+        let slot = self.inner.admission.admit(need, deadline).await?;
+        Ok(Reservation { slot })
+    }
+
+    pub fn disk_space(&self) -> std::io::Result<crate::DiskSpace> {
+        self.inner.disk.space()
+    }
+
+    pub fn min_free_disk_bytes(&self) -> u64 {
+        self.inner.disk.min_free_bytes()
+    }
+
+    pub fn claim_disk(&self, bytes: u64) -> Result<crate::DiskClaim> {
+        self.inner.disk.claim(bytes)
     }
 
     pub fn disk_mode(&self) -> DiskMode {
@@ -376,7 +411,13 @@ impl Runtime {
                             }
                             inner
                                 .bases
-                                .with_base(&source, crate::disk_copy::copy_disk, |_| Ok(()))
+                                .with_base(
+                                &source,
+                                &mut |from, to| {
+                                    inner.copy_claimed(crate::disk_copy::copy_disk, from, to)
+                                },
+                                |_| Ok(()),
+                            )
                         });
                 let _ = done.send(prepared);
             })?;
@@ -388,11 +429,14 @@ impl Runtime {
     }
 
     pub fn capacity(&self) -> Capacity {
+        let usage = self.inner.admission.usage();
         Capacity {
-            running: self.inner.config.max_running - self.inner.capacity.available_permits(),
+            running: usage.running,
             max_running: self.inner.config.max_running,
-            macos_running: MACOS_VM_LIMIT - self.inner.macos_capacity.available_permits(),
+            macos_running: usage.macos,
             macos_max_running: MACOS_VM_LIMIT,
+            memory_mib_in_use: usage.memory_mib,
+            memory_mib_budget: self.inner.admission.budget_mib(),
         }
     }
 
@@ -401,17 +445,15 @@ impl Runtime {
         config: SandboxConfig,
         digest: Option<String>,
     ) -> Result<Sandbox> {
-        self.create_verified_with_copy(config, digest, |source, target| {
-            crate::disk_copy::copy_disk(source, target)
-        })
-        .await
+        self.create_verified_with_copy(config, digest, crate::disk_copy::copy_disk)
+            .await
     }
 
     pub(crate) async fn create_verified_with_copy(
         &self,
         mut config: SandboxConfig,
         digest: Option<String>,
-        copy: fn(&Path, &Path) -> std::io::Result<u64>,
+        copy: crate::disk_copy::CopyHook,
     ) -> Result<Sandbox> {
         config.validate()?;
         self.inner.validate_secrets(&config)?;
@@ -430,12 +472,12 @@ impl Runtime {
                         "host mounts are not supported in macOS sandboxes yet".into(),
                     ));
                 }
-                let shape: MachineShape =
-                    serde_json::from_reader(File::open(source.join("machine.json"))?)?;
+                let shape = machine_shape(&source)?;
                 config.vcpus = shape.cpus;
                 config.memory_mib = shape.memory_mib;
                 config.validate()?;
             }
+            inner.admission.check(config.memory_mib.into())?;
             let id = SandboxId(uuid::Uuid::new_v4());
             let parent = inner.config.state_dir.join("sandboxes");
             let staging = tempfile::Builder::new()
@@ -443,8 +485,21 @@ impl Runtime {
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in(&parent)?;
             let disk = if machine {
+                let sources: Vec<PathBuf> =
+                    MACHINE_FILES.iter().map(|name| source.join(name)).collect();
+                let clones = inner.clones();
+                let claim = inner
+                    .disk
+                    .claim(crate::disk_copy::bytes_needed(&sources, &parent, clones)?)?;
+                claim.writing_into(staging.path());
                 for name in MACHINE_FILES {
-                    copy(&source.join(name), &staging.path().join(name))?;
+                    inner.copy_into(
+                        &claim,
+                        copy,
+                        &source.join(name),
+                        &staging.path().join(name),
+                        clones,
+                    )?;
                 }
                 Disk::Raw
             } else {
@@ -592,7 +647,26 @@ pub(crate) fn snapshot(
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(&parent)?;
     let target = temp.path().join("root.raw");
-    disk.to_raw(directory, &target)?;
+    let target = temp.path().join("root.raw");
+    match disk {
+        Disk::Raw => {
+            inner.copy_claimed(crate::disk_copy::copy_disk, &directory.join("root.raw"), &target)?;
+        }
+        Disk::Layer => {
+            let layer = directory.join(crate::layer::LAYER_FILE);
+            let base = directory.join(crate::layer::BASE_FILE);
+            let clones = inner.clones();
+            let layer_bytes = std::fs::metadata(&layer)?.blocks().saturating_mul(512);
+            let claim = inner.disk.claim(
+                crate::disk_copy::bytes_needed(&[base.clone()], &parent, clones)?
+                    .saturating_add(layer_bytes),
+            )?;
+            claim.writing_into(temp.path());
+            crate::layer::flatten(&layer, &base, &target, |from, to| {
+                inner.copy_into(&claim, crate::disk_copy::copy_disk, from, to, clones)
+            })?;
+        }
+    }
     File::open(&target)?.sync_all()?;
     let manifest = SnapshotManifest {
         version: 2,

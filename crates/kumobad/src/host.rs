@@ -374,6 +374,15 @@ pub struct Limits {
     pub max: Shape,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Disk {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub stopped_sandbox_bytes: u64,
+    pub min_free_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Info {
@@ -388,6 +397,8 @@ pub struct Info {
     pub labels: BTreeMap<String, String>,
     pub draining: bool,
     pub drain_strict: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<Disk>,
 }
 
 #[cfg(test)]

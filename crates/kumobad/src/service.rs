@@ -8,6 +8,7 @@ use kumoba::{
     EgressEndpoint, HttpConnectPolicy, Network, Reservation, Runtime, Sandbox, SandboxConfig,
     SecretId, SecretStore, SecretValue, State,
 };
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
@@ -45,6 +46,8 @@ impl ApiError {
             ApiError::Sandbox(kumoba::Error::NotRunning) => 409,
             ApiError::Sandbox(kumoba::Error::Deleted) => 404,
             ApiError::Sandbox(kumoba::Error::Capacity) => 429,
+            ApiError::Sandbox(kumoba::Error::ExceedsHostMemory { .. }) => 422,
+            ApiError::Sandbox(kumoba::Error::DiskFull { .. }) => 507,
             ApiError::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => 409,
             ApiError::Sandbox(kumoba::Error::Guest(_)) => 422,
             _ => 500,
@@ -52,8 +55,12 @@ impl ApiError {
     }
 
     pub fn code(&self) -> &'static str {
-        if let ApiError::Coded { code, .. } = self {
-            return code;
+        match self {
+            ApiError::Coded { code, .. } => return code,
+            ApiError::Sandbox(kumoba::Error::ExceedsHostMemory { .. }) => {
+                return "exceeds_host_memory";
+            }
+            _ => {}
         }
         match self.status() {
             400 => "invalid_request",
@@ -68,6 +75,7 @@ impl ApiError {
             502 => "bad_gateway",
             503 => "unavailable",
             504 => "gateway_timeout",
+            507 => "disk_full",
             _ => "internal",
         }
     }
@@ -170,6 +178,7 @@ pub struct Entry {
     uploads: Semaphore,
     deleted: AtomicBool,
     stop_intent: std::sync::Mutex<Option<(StopReason, SystemTime)>>,
+    stopped_disk_bytes: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +249,7 @@ fn listed_idle(summary: &Summary, now_ms: u64, idle_ms: u64) -> bool {
 
 impl Entry {
     fn new(meta: Meta, sandbox: Sandbox, stopped_at_ms: u64) -> Arc<Self> {
+        let stopped_disk_bytes = AtomicU64::new(sandbox.disk_bytes().unwrap_or(0));
         Arc::new(Self {
             meta: std::sync::Mutex::new(meta),
             sandbox: Mutex::new(sandbox),
@@ -252,7 +262,13 @@ impl Entry {
             uploads: Semaphore::new(UPLOAD_SLOTS),
             deleted: AtomicBool::new(false),
             stop_intent: std::sync::Mutex::new(None),
+            stopped_disk_bytes,
         })
+    }
+
+    fn note_stopped_disk(&self, sandbox: &Sandbox) {
+        self.stopped_disk_bytes
+            .store(sandbox.disk_bytes().unwrap_or(0), Ordering::SeqCst);
     }
 
     pub async fn upload_slot(&self) -> SemaphorePermit<'_> {
@@ -371,6 +387,23 @@ impl DroppedRecords {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrunedSandbox {
+    pub id: String,
+    pub created_at_ms: u64,
+    pub stopped_at_ms: Option<u64>,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pruned {
+    pub dry_run: bool,
+    pub sandboxes: Vec<PrunedSandbox>,
+    pub freed_bytes: u64,
+}
+
 pub struct Service {
     pub runtime: Runtime,
     pub preview_key: crate::preview::PreviewKey,
@@ -383,6 +416,7 @@ pub struct Service {
     pairing: std::sync::OnceLock<Arc<crate::pairing::Pairing>>,
     entries: RwLock<HashMap<String, Arc<Entry>>>,
     shutting_down: AtomicBool,
+    disk_unreadable: AtomicBool,
     host_id: String,
     digests: crate::host::ImageDigests,
     warmer: Arc<crate::warm::Warmer>,
@@ -466,6 +500,7 @@ impl Service {
             pairing: std::sync::OnceLock::new(),
             entries: RwLock::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
+            disk_unreadable: AtomicBool::new(false),
             host_id,
             digests,
             warmer,
@@ -536,6 +571,7 @@ impl Service {
             let at = exit.map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
             self.record_stop(entry, at, reason);
             entry.stopped_at_ms.store(at, Ordering::SeqCst);
+            entry.note_stopped_disk(sandbox);
         }
         *entry.last_state.lock().expect("state lock") = state;
         Ok(state)
@@ -571,6 +607,7 @@ impl Service {
             .map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
         self.record_stop(entry, at, reason);
         entry.stopped_at_ms.store(at, Ordering::SeqCst);
+        entry.note_stopped_disk(sandbox);
         self.observe(entry, sandbox)
     }
 
@@ -591,6 +628,7 @@ impl Service {
 
     fn record_start(&self, entry: &Entry) {
         entry.intend(None);
+        entry.stopped_disk_bytes.store(0, Ordering::SeqCst);
         let mut meta = entry.meta.lock().expect("meta lock");
         let at_ms = now_ms();
         meta.started_at_ms = Some(at_ms);
@@ -860,6 +898,7 @@ impl Service {
             labels: self.config.labels.clone(),
             draining: self.drain().is_on(),
             drain_strict: self.drain().is_strict(),
+            disk: None,
         }
     }
 
@@ -1338,24 +1377,129 @@ impl Service {
                 None => continue,
             }
             let stopped_at = entry.stopped_at_ms.load(Ordering::SeqCst);
+            if let Some(result) = self
+                .delete_if_stopped(&id, &entry, |entry| {
+                    entry.stopped_at_ms.load(Ordering::SeqCst) == stopped_at
+                })
+                .await
             {
-                let Ok(mut sandbox) = entry.sandbox.try_lock() else {
-                    continue;
-                };
-                if !matches!(sandbox.state(), Ok(State::Stopped))
-                    || entry.stopped_at_ms.load(Ordering::SeqCst) != stopped_at
-                    || entry.operations.load(Ordering::SeqCst) > 0
-                {
-                    continue;
-                }
-                let result = sandbox.delete().await;
-                drop(sandbox);
-                if result.is_ok() {
-                    self.forget(&id, &entry).await;
-                }
-                log("auto_delete", &id, result.err().map(ApiError::from));
+                log("auto_delete", &id, result.err());
             }
         }
+    }
+
+    async fn delete_if_stopped(
+        &self,
+        id: &str,
+        entry: &Entry,
+        unchanged: impl FnOnce(&Entry) -> bool,
+    ) -> Option<ApiResult<()>> {
+        let Ok(mut sandbox) = entry.sandbox.try_lock() else {
+            return None;
+        };
+        if !matches!(sandbox.state(), Ok(State::Stopped))
+            || !unchanged(entry)
+            || entry.operations.load(Ordering::SeqCst) > 0
+        {
+            return None;
+        }
+        let result = sandbox.delete().await;
+        drop(sandbox);
+        if result.is_ok() {
+            self.forget(id, entry).await;
+        }
+        Some(result.map_err(ApiError::from))
+    }
+
+    pub async fn disk(&self) -> Option<crate::host::Disk> {
+        let space = match self.runtime.disk_space() {
+            Ok(space) => {
+                if self.disk_unreadable.swap(false, Ordering::SeqCst) {
+                    log("disk_space_readable", "", None);
+                }
+                space
+            }
+            Err(error) => {
+                if !self.disk_unreadable.swap(true, Ordering::SeqCst) {
+                    log("disk_space_unreadable", "", Some(error.into()));
+                }
+                return None;
+            }
+        };
+        let stopped_sandbox_bytes = self
+            .entries
+            .read()
+            .await
+            .values()
+            .map(|entry| entry.stopped_disk_bytes.load(Ordering::SeqCst))
+            .sum();
+        Some(crate::host::Disk {
+            free_bytes: space.free_bytes,
+            total_bytes: space.total_bytes,
+            stopped_sandbox_bytes,
+            min_free_bytes: self.runtime.min_free_disk_bytes(),
+        })
+    }
+
+    pub async fn prune_stopped(&self, older_than_ms: u64, dry_run: bool) -> ApiResult<Pruned> {
+        self.admit_lifecycle()?;
+        let entries: Vec<(String, Arc<Entry>)> = self
+            .entries
+            .read()
+            .await
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        let now = now_ms();
+        let mut stale = Vec::new();
+        for (id, entry) in entries {
+            let meta = entry.meta();
+            let since = meta.stopped_at_ms.unwrap_or(meta.created_at_ms);
+            if meta.ephemeral
+                || meta.running()
+                || now.saturating_sub(since) < older_than_ms
+                || !matches!(self.try_observe(&entry), Ok(Some(State::Stopped)))
+            {
+                continue;
+            }
+            stale.push((since, id, entry));
+        }
+        stale.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        let mut pruned = Pruned {
+            dry_run,
+            sandboxes: Vec::new(),
+            freed_bytes: 0,
+        };
+        for (since, id, entry) in stale {
+            let meta = entry.meta();
+            let bytes = entry.stopped_disk_bytes.load(Ordering::SeqCst);
+            if !dry_run {
+                let deleted = self
+                    .delete_if_stopped(&id, &entry, |entry| {
+                        let meta = entry.meta();
+                        !meta.ephemeral
+                            && !meta.running()
+                            && meta.stopped_at_ms.unwrap_or(meta.created_at_ms) == since
+                    })
+                    .await;
+                match deleted {
+                    Some(Ok(())) => log("pruned", &id, None),
+                    Some(Err(error)) => {
+                        log("prune_failed", &id, Some(error));
+                        continue;
+                    }
+                    None => continue,
+                }
+            }
+            pruned.freed_bytes += bytes;
+            pruned.sandboxes.push(PrunedSandbox {
+                id,
+                created_at_ms: meta.created_at_ms,
+                stopped_at_ms: meta.stopped_at_ms,
+                bytes,
+            });
+        }
+        Ok(pruned)
     }
 
     fn give_up(&self, entry: &Entry) {

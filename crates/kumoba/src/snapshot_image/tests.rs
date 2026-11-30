@@ -24,7 +24,11 @@ async fn runtime(path: &Path) -> Result<Runtime> {
     .await
 }
 
-fn partial_copy_then_eio(source: &Path, target: &Path) -> io::Result<u64> {
+fn partial_copy_then_eio(
+    source: &Path,
+    target: &Path,
+    _: &mut dyn FnMut() -> Result<()>,
+) -> Result<u64> {
     let bytes = std::fs::read(source).expect("read the small source fixture");
     let prefix = &bytes[..8];
     assert!(prefix.len() < bytes.len());
@@ -41,7 +45,7 @@ fn partial_copy_then_eio(source: &Path, target: &Path) -> io::Result<u64> {
         8
     );
     eprintln!("verified 8 partial disk bytes before injecting EIO");
-    Err(io::Error::from_raw_os_error(libc::EIO))
+    Err(io::Error::from_raw_os_error(libc::EIO).into())
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+mod admission;
 mod agent;
 pub use agent::{Agent, ShellReceiver, ShellSender, Upload};
 pub use kumoba_protocol::{ShellInput, ShellOutput};
@@ -10,6 +11,8 @@ pub use platform::HostPlatform;
 mod bases;
 mod desktop;
 mod disk_copy;
+mod disk_space;
+pub use disk_space::{DiskClaim, DiskSpace, disk_space};
 mod egress;
 mod layer;
 pub use egress::{AccessDecision, AccessRecord, EgressConfig, PrivateAllow, UpstreamProxy};
@@ -46,6 +49,21 @@ pub enum Error {
     Deleted,
     #[error("running sandbox capacity exhausted")]
     Capacity,
+    #[error(
+        "the sandbox needs {memory_mib} MiB of memory, more than this host's memory budget of {budget_mib} MiB"
+    )]
+    ExceedsHostMemory { memory_mib: u64, budget_mib: u64 },
+    #[error(
+        "not enough free disk: the copy needs {} MiB, {} MiB are free and {} MiB must stay free",
+        needed_bytes >> 20,
+        free_bytes >> 20,
+        min_free_bytes >> 20
+    )]
+    DiskFull {
+        needed_bytes: u64,
+        free_bytes: u64,
+        min_free_bytes: u64,
+    },
     #[error("sandbox has a pending disk operation")]
     Busy,
     #[error("boot failed: {0}")]
