@@ -1,6 +1,11 @@
 use crate::hourly::{Cursor, Durability, HourlyLog};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
 
 pub const RETENTION: Duration = Duration::from_secs(72 * 3600);
 pub const MAX_PAGE: usize = 10_000;
@@ -74,23 +79,86 @@ impl Event {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventCursor {
+    pub log: String,
+    pub position: Cursor,
+}
+
+impl EventCursor {
+    pub fn parse(value: &str) -> Option<Self> {
+        let (log, position) = value.split_once(':')?;
+        (!log.is_empty() && log.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(())?;
+        Some(Self {
+            log: log.to_string(),
+            position: Cursor::parse(position)?,
+        })
+    }
+}
+
+impl std::fmt::Display for EventCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.log, self.position)
+    }
+}
+
 pub struct Page {
     pub events: Vec<Event>,
     pub truncated: bool,
-    pub next_cursor: Option<Cursor>,
+    pub next_cursor: Option<EventCursor>,
+    pub reset: bool,
+    pub gap: bool,
 }
 
 pub struct EventLog {
     log: HourlyLog,
+    id: String,
     dropped: Mutex<BTreeMap<String, Event>>,
+}
+
+fn log_id(dir: &Path) -> std::io::Result<String> {
+    let path = dir.join("log-id");
+    match std::fs::read_to_string(&path) {
+        Ok(id) if EventCursor::parse(&format!("{}:0:0", id.trim())).is_some() => {
+            return Ok(id.trim().to_string());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut bytes = [0u8; 8];
+    crate::preview::getrandom(&mut bytes)?;
+    let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut file, id.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&path).map_err(|error| error.error)?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(id)
 }
 
 impl EventLog {
     pub fn open(dir: PathBuf) -> std::io::Result<Self> {
+        let log = HourlyLog::open(dir.clone(), Durability::Synced)?;
         Ok(Self {
-            log: HourlyLog::open(dir, Durability::Synced)?,
+            log,
+            id: log_id(&dir)?,
             dropped: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub fn last_runs(&self) -> std::io::Result<HashMap<String, (EventKind, u64)>> {
+        let scan = self.log.scan::<Event>(
+            None,
+            usize::MAX,
+            |_| true,
+            |event| matches!(event.kind, EventKind::Started | EventKind::Stopped),
+        )?;
+        Ok(scan
+            .items
+            .into_iter()
+            .map(|event| (event.sandbox_id, (event.kind, event.at_ms)))
+            .collect())
     }
 
     fn pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Event>> {
@@ -127,14 +195,25 @@ impl EventLog {
         }
     }
 
-    pub fn page(&self, cursor: Option<Cursor>, limit: usize) -> std::io::Result<Page> {
-        let scan = self
-            .log
-            .scan::<Event>(cursor, limit.clamp(1, MAX_PAGE), |_| true, |_| true)?;
+    pub fn page(&self, cursor: Option<EventCursor>, limit: usize) -> std::io::Result<Page> {
+        let reset = cursor.as_ref().is_some_and(|cursor| cursor.log != self.id);
+        let position = cursor.filter(|_| !reset).map(|cursor| cursor.position);
+        let gap = match position {
+            Some(position) => !self.log.hours()?.contains(&position.hour),
+            None => false,
+        };
+        let scan =
+            self.log
+                .scan::<Event>(position, limit.clamp(1, MAX_PAGE), |_| true, |_| true)?;
         Ok(Page {
             events: scan.items,
             truncated: scan.truncated,
-            next_cursor: scan.last,
+            next_cursor: scan.last.map(|position| EventCursor {
+                log: self.id.clone(),
+                position,
+            }),
+            reset,
+            gap,
         })
     }
 
@@ -171,10 +250,10 @@ mod tests {
             [(EventKind::Created, "a"), (EventKind::Created, "b")]
         );
         assert!(first.truncated);
-        let rest = log.page(first.next_cursor, 2).unwrap();
+        let rest = log.page(first.next_cursor.clone(), 2).unwrap();
         assert_eq!(kinds(&rest), [(EventKind::Created, "c")]);
         assert!(!rest.truncated);
-        let idle = log.page(rest.next_cursor, 2).unwrap();
+        let idle = log.page(rest.next_cursor.clone(), 2).unwrap();
         assert!(idle.events.is_empty());
         assert_eq!(idle.next_cursor, rest.next_cursor);
         log.record(
@@ -182,7 +261,7 @@ mod tests {
             2 * HOUR_MS,
         );
         let reopened = EventLog::open(dir.path().join("events")).unwrap();
-        let next = reopened.page(idle.next_cursor, 2).unwrap();
+        let next = reopened.page(idle.next_cursor.clone(), 2).unwrap();
         assert_eq!(kinds(&next), [(EventKind::Stopped, "c")]);
         assert_eq!(next.events[0].reason, Some(StopReason::AutoStop));
         assert_eq!(log.page(None, 0).unwrap().events.len(), 1);
@@ -217,6 +296,44 @@ mod tests {
                 .unwrap()
                 .contains("dropped")
         );
+    }
+
+    #[test]
+    fn a_cursor_from_another_log_resets_and_one_past_retention_reports_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path().join("events")).unwrap();
+        let other = EventLog::open(dir.path().join("other")).unwrap();
+        for (log, id) in [(&log, "here"), (&other, "there")] {
+            log.record(
+                Event::new(EventKind::Created, id, BTreeMap::new(), 1),
+                HOUR_MS,
+            );
+        }
+        let foreign = other.page(None, 10).unwrap().next_cursor.unwrap();
+        let page = log.page(Some(foreign.clone()), 10).unwrap();
+        assert!(page.reset && !page.gap);
+        assert_eq!(kinds(&page), [(EventKind::Created, "here")]);
+        let mine = page.next_cursor.unwrap();
+        assert_ne!(mine.log, foreign.log);
+        assert_eq!(EventCursor::parse(&mine.to_string()), Some(mine.clone()));
+        assert_eq!(
+            EventLog::open(dir.path().join("events")).unwrap().id,
+            mine.log
+        );
+
+        log.record(
+            Event::new(EventKind::Deleted, "here", BTreeMap::new(), 2),
+            80 * HOUR_MS,
+        );
+        log.prune(80 * HOUR_MS).unwrap();
+        let page = log.page(Some(mine.clone()), 10).unwrap();
+        assert!(page.gap && !page.reset);
+        assert_eq!(kinds(&page), [(EventKind::Deleted, "here")]);
+        let current = log.page(page.next_cursor.clone(), 10).unwrap();
+        assert!(!current.gap && current.events.is_empty());
+        for junk in ["", "1:2", "zz:1:2", ":1:2", "ab:1"] {
+            assert_eq!(EventCursor::parse(junk), None, "{junk}");
+        }
     }
 
     #[test]

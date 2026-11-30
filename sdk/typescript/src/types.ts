@@ -276,15 +276,26 @@ export type EventsOptions = CallOptions & {
 };
 
 export type EventsPage = {
-  /** Oldest first, in the order kumobad recorded them. */
+  /**
+   * Oldest first, in the order kumobad recorded them. That is not always `at` order: a
+   * stop is stamped when the VM exited and can be recorded after a later event.
+   */
   events: SandboxEvent[];
   /** More events are waiting past this page. */
   truncated: boolean;
   /**
    * Pass it back as `cursor` to read on; on a page with no events it is the cursor that
-   * was passed in. `null` only while kumobad has recorded nothing yet.
+   * was passed in. `null` when the page is empty and there was no cursor to return, such
+   * as before the first event.
    */
   nextCursor: string | null;
+  /**
+   * The cursor came from another event log, another host's or one whose state directory
+   * was recreated, so this page starts from the oldest kept event instead.
+   */
+  reset: boolean;
+  /** The cursor was older than the 72 hours kumobad keeps, so events may have been missed. */
+  gap: boolean;
 };
 
 export type AccessLogOptions = CallOptions & {

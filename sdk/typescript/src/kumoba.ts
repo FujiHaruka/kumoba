@@ -348,6 +348,8 @@ export class Kumoba {
       })),
       truncated: page.truncated,
       nextCursor: page.nextCursor,
+      reset: page.reset ?? false,
+      gap: page.gap ?? false,
     };
   }
 

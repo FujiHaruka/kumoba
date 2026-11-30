@@ -89,7 +89,7 @@ A client that tracks several machines, for example to bill sandbox time, can rea
 kumoba events --limit 100
 ```
 
-It lists every sandbox being created, started, stopped (with the reason) and deleted, with exact times. kumobad keeps 72 hours of them, those of deleted sandboxes included. Next time pass the `nextCursor` it returned as `--cursor` to get only what is new; the cursor stays valid when kumobad restarts. See [Events](/http-api#events).
+It lists every sandbox being created, started, stopped (with the reason) and deleted, with exact times. kumobad keeps 72 hours of them, those of deleted sandboxes included. Next time pass the `nextCursor` it returned as `--cursor` to get only what is new; the cursor stays valid when kumobad restarts. Each machine's feed is in the order that machine recorded it, not `atMs` order, and a cursor only reads on in the feed it came from: given another machine's cursor, kumobad starts from its oldest event and says `"reset": true`. See [Events](/http-api#events).
 
 ## What kumobad refuses
 

@@ -98,6 +98,8 @@ const eventsSchema = z.object({
   events: z.array(eventSchema),
   truncated: z.boolean(),
   nextCursor: z.string().nullable(),
+  reset: z.boolean().optional(),
+  gap: z.boolean().optional(),
 });
 
 const previewSchema = z.object({
@@ -295,7 +297,13 @@ export class Api {
   async events(
     query: { cursor?: string | undefined; limit?: number | undefined },
     signal?: AbortSignal
-  ): Promise<{ events: EventSummary[]; truncated: boolean; nextCursor: string | null }> {
+  ): Promise<{
+    events: EventSummary[];
+    truncated: boolean;
+    nextCursor: string | null;
+    reset?: boolean | undefined;
+    gap?: boolean | undefined;
+  }> {
     const params = new URLSearchParams();
     if (query.cursor) params.set("cursor", query.cursor);
     if (query.limit !== undefined) params.set("limit", String(query.limit));

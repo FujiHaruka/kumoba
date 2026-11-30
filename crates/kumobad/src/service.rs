@@ -56,6 +56,7 @@ impl ApiError {
             426 => "upgrade_required",
             429 => "capacity",
             502 => "bad_gateway",
+            503 => "unavailable",
             504 => "gateway_timeout",
             _ => "internal",
         }
@@ -73,6 +74,8 @@ impl ApiError {
 pub type ApiResult<T> = Result<T, ApiError>;
 
 const RESTART_DELETE_GRACE_MS: u64 = 60 * 60 * 1000;
+const SHUTDOWN_PARALLEL: usize = 16;
+const SHUTDOWN_STOP: Duration = Duration::from_secs(15);
 
 async fn screen_answers(screen: &std::path::Path) -> Result<(), String> {
     use kumoba_protocol::screen::{HELLO, Parser, REFUSED};
@@ -113,6 +116,7 @@ pub struct Entry {
     secrets: std::sync::Mutex<BTreeMap<String, (SecretId, Vec<String>)>>,
     uploads: Semaphore,
     deleted: AtomicBool,
+    stop_intent: std::sync::Mutex<Option<StopReason>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +178,7 @@ impl Entry {
             secrets: std::sync::Mutex::new(BTreeMap::new()),
             uploads: Semaphore::new(UPLOAD_SLOTS),
             deleted: AtomicBool::new(false),
+            stop_intent: std::sync::Mutex::new(None),
         })
     }
 
@@ -190,6 +195,10 @@ impl Entry {
             stopped_at_ms: self.stopped_at_ms.load(Ordering::SeqCst),
             operations: self.operations.load(Ordering::SeqCst),
         }
+    }
+
+    fn intend(&self, reason: Option<StopReason>) -> Option<StopReason> {
+        std::mem::replace(&mut *self.stop_intent.lock().expect("intent lock"), reason)
     }
 
     fn last_state(&self) -> State {
@@ -269,6 +278,7 @@ pub struct Service {
     config: ServiceConfig,
     public_url: std::sync::RwLock<Option<String>>,
     entries: RwLock<HashMap<String, Arc<Entry>>>,
+    shutting_down: AtomicBool,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
 }
@@ -330,6 +340,7 @@ impl Service {
             config,
             public_url: std::sync::RwLock::new(None),
             entries: RwLock::new(HashMap::new()),
+            shutting_down: AtomicBool::new(false),
             #[cfg(test)]
             copy_gate: RwLock::new(()),
         });
@@ -382,11 +393,14 @@ impl Service {
         let state = sandbox.state()?;
         if state != State::Running && entry.meta.lock().expect("meta lock").running() {
             let exit = sandbox.take_exit();
-            let reason = if exit.as_ref().is_some_and(kumoba::VmExit::clean) {
-                StopReason::GuestExit
-            } else {
-                StopReason::Crash
-            };
+            let reason =
+                entry
+                    .intend(None)
+                    .unwrap_or(if exit.as_ref().is_some_and(kumoba::VmExit::clean) {
+                        StopReason::GuestExit
+                    } else {
+                        StopReason::Crash
+                    });
             let at = exit.map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
             self.record_stop(entry, at, reason);
             entry.stopped_at_ms.store(at, Ordering::SeqCst);
@@ -395,12 +409,31 @@ impl Service {
         Ok(state)
     }
 
+    async fn halt(
+        &self,
+        entry: &Entry,
+        sandbox: &mut Sandbox,
+        reason: StopReason,
+    ) -> kumoba::Result<State> {
+        entry.intend(Some(reason));
+        match sandbox.stop().await {
+            Ok(_) => self.stopped(entry, sandbox, reason),
+            Err(error) => {
+                if matches!(self.observe(entry, sandbox), Ok(State::Running)) {
+                    entry.intend(None);
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn stopped(
         &self,
         entry: &Entry,
         sandbox: &mut Sandbox,
         reason: StopReason,
     ) -> kumoba::Result<State> {
+        entry.intend(None);
         let at = sandbox
             .take_exit()
             .map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
@@ -425,6 +458,7 @@ impl Service {
     }
 
     fn record_start(&self, entry: &Entry) {
+        entry.intend(None);
         let mut meta = entry.meta.lock().expect("meta lock");
         let at_ms = now_ms();
         meta.started_at_ms = Some(at_ms);
@@ -454,7 +488,7 @@ impl Service {
 
     pub async fn events_page(
         &self,
-        cursor: Option<crate::hourly::Cursor>,
+        cursor: Option<crate::events::EventCursor>,
         limit: usize,
     ) -> ApiResult<crate::events::Page> {
         let events = self.events.clone();
@@ -518,7 +552,33 @@ impl Service {
         Ok(())
     }
 
+    fn align_with_log(&self, meta: &mut Meta, kind: EventKind, at_ms: u64) {
+        let recorded = match (meta.started_at_ms, meta.stopped_at_ms) {
+            (Some(started), None) => started,
+            (_, Some(stopped)) => stopped,
+            (None, None) => 0,
+        };
+        if at_ms <= recorded {
+            return;
+        }
+        match kind {
+            EventKind::Started => {
+                meta.started_at_ms = Some(at_ms);
+                meta.stopped_at_ms = None;
+            }
+            EventKind::Stopped => meta.stopped_at_ms = Some(at_ms),
+            _ => return,
+        }
+        if let Err(error) = self.persist(meta) {
+            log("meta_persist_failed", &meta.id, Some(error));
+        }
+    }
+
     async fn reconcile(&self) -> ApiResult<()> {
+        let logged = self.events.last_runs().unwrap_or_else(|error| {
+            log("event_log_read_failed", "", Some(ApiError::Io(error)));
+            HashMap::new()
+        });
         let mut entries = self.entries.write().await;
         for id in self.runtime.list().await? {
             let key = id.to_string();
@@ -535,7 +595,20 @@ impl Service {
             };
             let mut meta = meta;
             let mut sandbox = self.runtime.get(id).await?;
-            self.close_run(&mut meta, now_ms(), StopReason::Crash);
+            if let Some(&(kind, at_ms)) = logged.get(&key) {
+                self.align_with_log(&mut meta, kind, at_ms);
+            }
+            if meta.running() {
+                let started = meta.started_at_ms.unwrap_or(0);
+                let died = sandbox
+                    .worker_log_modified()
+                    .map_or_else(now_ms, |modified| {
+                        crate::access_log::epoch_ms(modified)
+                            .max(started)
+                            .min(now_ms())
+                    });
+                self.close_run(&mut meta, died, StopReason::Crash);
+            }
             if meta.ephemeral {
                 sandbox.delete().await?;
                 match std::fs::remove_file(self.meta_path(&key)) {
@@ -638,7 +711,15 @@ impl Service {
             .await?)
     }
 
+    fn admit_lifecycle(&self) -> ApiResult<()> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(ApiError::Status(503, "kumobad is shutting down".into()));
+        }
+        Ok(())
+    }
+
     pub async fn create(&self, request: CreateRequest, ephemeral: bool) -> ApiResult<Summary> {
+        self.admit_lifecycle()?;
         let config = self.sandbox_config(&request)?;
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
@@ -736,15 +817,16 @@ impl Service {
     }
 
     async fn boot(&self, id: &str, reservation: Option<Reservation>) -> ApiResult<Summary> {
+        self.admit_lifecycle()?;
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
             if self.observe(&entry, &mut sandbox)? != State::Running {
+                self.admit_lifecycle()?;
                 match reservation {
                     Some(reservation) => sandbox.start_reserved(reservation).await?,
                     None => sandbox.start().await?,
                 }
-                sandbox.take_exit();
             }
             if !entry.meta.lock().expect("meta lock").running() {
                 self.record_start(&entry);
@@ -752,6 +834,10 @@ impl Service {
             entry.stopped_at_ms.store(0, Ordering::SeqCst);
             entry.touch();
             self.observe(&entry, &mut sandbox)?;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                let _ = self.halt(&entry, &mut sandbox, StopReason::Shutdown).await;
+                self.admit_lifecycle()?;
+            }
         }
         self.summary(&entry)
     }
@@ -761,8 +847,7 @@ impl Service {
         {
             let mut sandbox = entry.sandbox.lock().await;
             self.observe(&entry, &mut sandbox)?;
-            sandbox.stop().await?;
-            self.stopped(&entry, &mut sandbox, StopReason::Api)?;
+            self.halt(&entry, &mut sandbox, StopReason::Api).await?;
         }
         self.summary(&entry)
     }
@@ -782,8 +867,7 @@ impl Service {
         {
             let mut sandbox = entry.sandbox.lock().await;
             if self.observe(&entry, &mut sandbox)? == State::Running {
-                sandbox.stop().await?;
-                self.stopped(&entry, &mut sandbox, StopReason::Api)?;
+                self.halt(&entry, &mut sandbox, StopReason::Api).await?;
             }
             sandbox.delete().await?;
         }
@@ -998,10 +1082,7 @@ impl Service {
                         && reap_action(State::Running, &meta, entry.snapshot(), now_ms())
                             == Some(ReapAction::Stop)
                     {
-                        let result = sandbox.stop().await;
-                        if result.is_ok() {
-                            let _ = self.stopped(&entry, &mut sandbox, StopReason::AutoStop);
-                        }
+                        let result = self.halt(&entry, &mut sandbox, StopReason::AutoStop).await;
                         log("auto_stop", &id, result.err().map(ApiError::from));
                     }
                     continue;
@@ -1030,20 +1111,29 @@ impl Service {
         }
     }
 
-    pub async fn stop_all(&self) {
+    pub async fn stop_all(self: &Arc<Self>) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
+        let slots = Arc::new(Semaphore::new(SHUTDOWN_PARALLEL));
+        let mut stops = tokio::task::JoinSet::new();
         for entry in entries {
-            let _ = tokio::time::timeout(Duration::from_secs(15), async {
-                let mut sandbox = entry.sandbox.lock().await;
-                if matches!(self.observe(&entry, &mut sandbox), Ok(State::Running))
-                    && sandbox.stop().await.is_ok()
-                {
-                    let _ = self.stopped(&entry, &mut sandbox, StopReason::Shutdown);
-                }
-            })
-            .await;
-            self.record_stop(&entry, now_ms(), StopReason::Shutdown);
+            let service = self.clone();
+            let slots = slots.clone();
+            stops.spawn(async move {
+                let _slot = slots.acquire_owned().await;
+                let _ = tokio::time::timeout(SHUTDOWN_STOP, async {
+                    let mut sandbox = entry.sandbox.lock().await;
+                    if matches!(service.observe(&entry, &mut sandbox), Ok(State::Running)) {
+                        let _ = service
+                            .halt(&entry, &mut sandbox, StopReason::Shutdown)
+                            .await;
+                    }
+                })
+                .await;
+                service.record_stop(&entry, now_ms(), StopReason::Shutdown);
+            });
         }
+        while stops.join_next().await.is_some() {}
     }
 }
 
@@ -1622,11 +1712,7 @@ mod tests {
         assert_eq!(service.entry(&id).await.unwrap().meta().stopped_at_ms, None);
     }
 
-    async fn reopen(
-        daemon: &crate::testing::Daemon,
-        runtime: &Runtime,
-        old: Arc<Service>,
-    ) -> Arc<Service> {
+    async fn shut(runtime: &Runtime, old: Arc<Service>) {
         let ids = runtime.list().await.unwrap();
         drop(old);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1636,7 +1722,23 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
+    }
+
+    async fn reopen(
+        daemon: &crate::testing::Daemon,
+        runtime: &Runtime,
+        old: Arc<Service>,
+    ) -> Arc<Service> {
+        shut(runtime, old).await;
         daemon.service(runtime.clone()).await
+    }
+
+    fn forget_on_disk(daemon: &crate::testing::Daemon, id: &str, field: &str) {
+        let path = daemon.meta_dir().join(format!("{id}.json"));
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(meta.as_object_mut().unwrap().remove(field).is_some());
+        std::fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
     }
 
     #[tokio::test]
@@ -1646,6 +1748,7 @@ mod tests {
         let service = daemon.service(runtime.clone()).await;
         let stopped = created(&service, BLOCKED).await;
         let running = created(&service, BLOCKED).await;
+        let unsaved = created(&service, BLOCKED).await;
         let idle = created(&service, BLOCKED).await;
         service.start(&stopped).await.unwrap();
         let stopped_at = service
@@ -1655,9 +1758,32 @@ mod tests {
             .meta
             .stopped_at_ms
             .unwrap();
-        service.start(&running).await.unwrap();
-        let before_restart = now_ms();
-        let service = reopen(&daemon, &runtime, service).await;
+        let started_at = service
+            .start(&running)
+            .await
+            .unwrap()
+            .meta
+            .started_at_ms
+            .unwrap();
+        service.start(&unsaved).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shut(&runtime, service).await;
+        let died = started_at + (now_ms() - started_at) / 2;
+        std::fs::File::options()
+            .write(true)
+            .open(
+                daemon
+                    .state_dir()
+                    .join("sandboxes")
+                    .join(&running)
+                    .join("worker.log"),
+            )
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(died))
+            .unwrap();
+        forget_on_disk(&daemon, &stopped, "stoppedAtMs");
+        forget_on_disk(&daemon, &unsaved, "startedAtMs");
+        let service = daemon.service(runtime.clone()).await;
         let after_restart = now_ms();
 
         let summary = |id: &str| {
@@ -1671,26 +1797,156 @@ mod tests {
         let kept = summary(&stopped).await;
         assert_eq!(kept["state"], "stopped");
         assert_eq!(kept["stoppedAtMs"], stopped_at);
-        let lost = summary(&running).await;
-        let lost_at = lost["stoppedAtMs"].as_u64().unwrap();
-        assert!((before_restart..=after_restart).contains(&lost_at));
+        assert_eq!(summary(&running).await["stoppedAtMs"], died);
+        let unsaved_at = summary(&unsaved).await["stoppedAtMs"].as_u64().unwrap();
+        assert!(unsaved_at <= after_restart);
         assert!(summary(&idle).await.get("stoppedAtMs").is_none());
 
         let events = all_events(&service).await;
-        let stops: Vec<_> = events
+        let mut stops: Vec<_> = events
             .iter()
             .filter(|event| event.kind == EventKind::Stopped)
             .map(|event| (event.sandbox_id.as_str(), event.reason, event.at_ms))
             .collect();
-        assert_eq!(
-            stops,
-            [
-                (stopped.as_str(), Some(StopReason::Api), stopped_at),
-                (running.as_str(), Some(StopReason::Crash), lost_at),
-            ]
-        );
+        let mut expected = vec![
+            (stopped.as_str(), Some(StopReason::Api), stopped_at),
+            (running.as_str(), Some(StopReason::Crash), died),
+            (unsaved.as_str(), Some(StopReason::Crash), unsaved_at),
+        ];
+        stops.sort_by(|left, right| left.0.cmp(right.0));
+        expected.sort_by(|left, right| left.0.cmp(right.0));
+        assert_eq!(stops, expected);
+        let unsaved_start = events
+            .iter()
+            .find(|event| event.sandbox_id == unsaved && event.kind == EventKind::Started)
+            .unwrap();
+        assert_eq!(unsaved_at, unsaved_start.at_ms);
         let service = reopen(&daemon, &runtime, service).await;
         assert_eq!(all_events(&service).await, events);
+    }
+
+    #[tokio::test]
+    async fn a_run_sandbox_left_by_a_restart_is_stopped_and_deleted_in_the_feed() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime.clone()).await;
+        let id = service
+            .create(serde_json::from_str(BLOCKED).unwrap(), true)
+            .await
+            .unwrap()
+            .meta
+            .id;
+        service.start(&id).await.unwrap();
+        let service = reopen(&daemon, &runtime, service).await;
+        assert!(service.entry(&id).await.is_err());
+        assert_eq!(
+            feed(&all_events(&service).await),
+            [
+                (EventKind::Created, id.as_str(), None),
+                (EventKind::Started, id.as_str(), None),
+                (EventKind::Stopped, id.as_str(), Some(StopReason::Crash)),
+                (EventKind::Deleted, id.as_str(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_or_failing_api_stop_is_still_recorded_as_api() {
+        use std::os::unix::fs::PermissionsExt;
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let id = created(&service, BLOCKED).await;
+        service.start(&id).await.unwrap();
+        let seen = all_events(&service).await.len();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), service.stop(&id))
+                .await
+                .is_err()
+        );
+        let event = next_event(&service, seen).await;
+        assert_eq!(
+            (event.kind, event.reason),
+            (EventKind::Stopped, Some(StopReason::Api))
+        );
+
+        service.start(&id).await.unwrap();
+        let directory = daemon.state_dir().join("sandboxes").join(&id);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = service.stop(&id).await;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err());
+        let events = all_events(&service).await;
+        assert_eq!(
+            feed(&events[seen + 1..]),
+            [
+                (EventKind::Started, id.as_str(), None),
+                (EventKind::Stopped, id.as_str(), Some(StopReason::Api)),
+            ]
+        );
+        service.start(&id).await.unwrap();
+        let seen = all_events(&service).await.len();
+        daemon.end_last_boot(0);
+        let event = next_event(&service, seen).await;
+        assert_eq!(event.reason, Some(StopReason::GuestExit));
+    }
+
+    #[tokio::test]
+    async fn an_exit_seen_late_keeps_the_time_the_worker_ended() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        daemon.ignore_exits();
+        let service = daemon.service(runtime.clone()).await;
+        let late = created(&service, BLOCKED).await;
+        let before_shutdown = created(&service, BLOCKED).await;
+        service.start(&late).await.unwrap();
+        daemon.end_last_boot(0);
+        let ended = daemon.until_last_boot_ended().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let entry = service.entry(&late).await.unwrap();
+        assert_eq!(service.summary(&entry).unwrap().state, "stopped");
+        let stop = all_events(&service).await.pop().unwrap();
+        assert_eq!(
+            (stop.kind, stop.reason),
+            (EventKind::Stopped, Some(StopReason::GuestExit))
+        );
+        assert!(stop.at_ms <= ended, "{} after {ended}", stop.at_ms);
+
+        service.start(&before_shutdown).await.unwrap();
+        daemon.end_last_boot(0);
+        daemon.until_last_boot_ended().await;
+        service.stop_all().await;
+        let stop = all_events(&service).await.pop().unwrap();
+        assert_eq!(
+            (stop.sandbox_id.as_str(), stop.reason),
+            (before_shutdown.as_str(), Some(StopReason::GuestExit))
+        );
+        for result in [
+            service.start(&late).await.err(),
+            service
+                .create(serde_json::from_str(BLOCKED).unwrap(), false)
+                .await
+                .err(),
+        ] {
+            assert_eq!(result.map(|error| error.status()), Some(503));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_run_does_not_report_the_previous_runs_exit() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        let mut sandbox = runtime
+            .create(SandboxConfig::new(daemon.image()))
+            .await
+            .unwrap();
+        sandbox.start().await.unwrap();
+        daemon.end_last_boot(0);
+        daemon.until_last_boot_ended().await;
+        assert_eq!(sandbox.state().unwrap(), State::Stopped);
+        sandbox.start().await.unwrap();
+        assert!(sandbox.take_exit().is_none());
+        sandbox.stop().await.unwrap();
+        assert!(sandbox.take_exit().is_some_and(|exit| exit.clean()));
     }
 
     #[tokio::test]

@@ -243,6 +243,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           events: page,
           truncated: start + limit < fake.events.length,
           nextCursor: last >= 0 ? String(last) : cursor,
+          ...(cursor === "gone" ? { gap: true } : {}),
         });
         return;
       }

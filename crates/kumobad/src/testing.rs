@@ -115,6 +115,25 @@ impl Daemon {
         });
     }
 
+    pub async fn until_last_boot_ended(&self) -> u64 {
+        let dir = self.boots().pop().expect("a sandbox booted");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while dir.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never exited"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let ended = crate::service::now_ms();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ended
+    }
+
+    pub fn ignore_exits(&self) {
+        self.exits.lock().unwrap().take();
+    }
+
     pub fn end_last_boot(&self, code: u8) {
         let dir = self.boots().pop().expect("a sandbox booted");
         end(&dir, code);

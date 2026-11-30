@@ -933,12 +933,20 @@ describe("Kumoba.events", () => {
     ]);
     expect(rest.truncated).toBe(false);
     const idle = await kumoba.events({ cursor: rest.nextCursor ?? "" });
-    expect(idle).toEqual({ events: [], truncated: false, nextCursor: rest.nextCursor });
+    expect(idle).toEqual({
+      events: [],
+      truncated: false,
+      nextCursor: rest.nextCursor,
+      reset: false,
+      gap: false,
+    });
     expect(fake.eventQueries).toEqual([
       "?limit=2",
       `?cursor=${first.nextCursor}&limit=10`,
       `?cursor=${rest.nextCursor}`,
     ]);
+    const expired = await kumoba.events({ cursor: "gone", limit: 1 });
+    expect([expired.gap, expired.reset]).toEqual([true, false]);
   });
 
   it("reports when a stopped sandbox stopped", async () => {

@@ -128,7 +128,7 @@ impl PreviewKey {
     }
 }
 
-fn getrandom(buffer: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn getrandom(buffer: &mut [u8]) -> std::io::Result<()> {
     use std::io::Read;
     std::fs::File::open("/dev/urandom")?.read_exact(buffer)
 }

@@ -188,6 +188,11 @@ impl Sandbox {
     pub fn take_exit(&mut self) -> Option<crate::VmExit> {
         self.last_exit.take()
     }
+    pub fn worker_log_modified(&self) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.directory.join("worker.log"))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    }
     fn available(&self) -> Result<()> {
         if matches!(self.phase, Phase::Deleted) {
             return Err(Error::Deleted);
@@ -220,6 +225,7 @@ impl Sandbox {
             ));
         }
         let (permit, machine_permit) = self.inner.slots(machine.is_some(), reservation)?;
+        self.last_exit = None;
         let machine_vm = machine.is_some();
         let boot_timeout = if machine_vm {
             self.inner.config.boot_timeout.max(MACOS_BOOT_TIMEOUT)

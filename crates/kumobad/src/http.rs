@@ -186,6 +186,19 @@ pub async fn handle(
     Ok(route(request, service).await.unwrap_or_else(error_response))
 }
 
+async fn detached<T, F>(
+    service: Arc<Service>,
+    operation: impl FnOnce(Arc<Service>) -> F,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: Future<Output = ApiResult<T>> + Send + 'static,
+{
+    tokio::spawn(operation(service))
+        .await
+        .map_err(|error| ApiError::Io(std::io::Error::other(error)))?
+}
+
 async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResult<Response<Body>> {
     let Some(resolved) = crate::catalog::resolve(request.method(), request.uri().path()) else {
         return Err(ApiError::Status(404, "route not found".into()));
@@ -244,7 +257,7 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                 .unwrap_or(crate::events::DEFAULT_PAGE);
             let cursor = optional_param(&params, "cursor")
                 .map(|value| {
-                    crate::hourly::Cursor::parse(&value)
+                    crate::events::EventCursor::parse(&value)
                         .ok_or_else(|| ApiError::bad_request("invalid cursor"))
                 })
                 .transpose()?;
@@ -255,6 +268,8 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                     "events": page.events,
                     "truncated": page.truncated,
                     "nextCursor": page.next_cursor.map(|cursor| cursor.to_string()),
+                    "reset": page.reset,
+                    "gap": page.gap,
                 }),
             ))
         }
@@ -314,17 +329,25 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             ))
         }
         Operation::Delete => {
-            service.delete(&id).await?;
+            detached(
+                service,
+                move |service| async move { service.delete(&id).await },
+            )
+            .await?;
             Ok(json_response(200, json!({"deleted": true})))
         }
         Operation::Start => Ok(json_response(
             200,
             serde_json::to_value(service.start(&id).await?).unwrap(),
         )),
-        Operation::Stop => Ok(json_response(
-            200,
-            serde_json::to_value(service.stop(&id).await?).unwrap(),
-        )),
+        Operation::Stop => {
+            let summary = detached(
+                service,
+                move |service| async move { service.stop(&id).await },
+            )
+            .await?;
+            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+        }
         Operation::SetSecrets => {
             let body: SecretsRequest = read_json(request.into_body()).await?;
             let mounted = service.put_secrets(&id, body.secrets).await?;
@@ -2403,6 +2426,13 @@ mod tests {
         let (_, _, idle) = reply(&mut sender, page(Some(&caught_up))).await;
         assert_eq!(idle["events"], serde_json::json!([]));
         assert_eq!(idle["nextCursor"], caught_up.as_str());
+        assert_eq!(
+            (&idle["reset"], &idle["gap"]),
+            (&serde_json::json!(false), &serde_json::json!(false))
+        );
+        let (_, _, foreign) = reply(&mut sender, page(Some("00ff:1:0"))).await;
+        assert_eq!(foreign["reset"], true);
+        assert_eq!(foreign["events"][0]["sandboxId"], ids[0].as_str());
 
         let (status, _, _) = reply(
             &mut sender,

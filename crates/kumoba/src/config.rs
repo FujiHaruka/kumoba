@@ -39,6 +39,7 @@ impl std::fmt::Debug for AccessSink {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct VmExit {
     pub at: std::time::SystemTime,
     pub status: std::result::Result<std::process::ExitStatus, String>,
