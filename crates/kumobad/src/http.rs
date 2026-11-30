@@ -94,6 +94,24 @@ fn required_param(params: &[(String, String)], name: &str) -> ApiResult<String> 
         .ok_or_else(|| ApiError::bad_request(format!("missing {name}")))
 }
 
+fn known_params(params: &[(String, String)], allowed: &[crate::catalog::Param]) -> ApiResult<()> {
+    let Some((unknown, _)) = params
+        .iter()
+        .find(|(key, _)| !allowed.iter().any(|param| param.name == key))
+    else {
+        return Ok(());
+    };
+    let names: Vec<&str> = allowed.iter().map(|param| param.name).collect();
+    Err(ApiError::bad_request(if names.is_empty() {
+        format!("unknown query parameter {unknown}: this route takes none")
+    } else {
+        format!(
+            "unknown query parameter {unknown}: this route takes {}",
+            names.join(", ")
+        )
+    }))
+}
+
 fn optional_param(params: &[(String, String)], name: &str) -> Option<String> {
     params
         .iter()
@@ -147,6 +165,7 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
     let Some(resolved) = crate::catalog::resolve(request.method(), request.uri().path()) else {
         return Err(ApiError::Status(404, "route not found".into()));
     };
+    known_params(&query(&request), resolved.query)?;
     let id = resolved.id.unwrap_or_default();
     match resolved.operation {
         Operation::Commands => Ok(json_response(200, crate::catalog::catalog())),
@@ -194,8 +213,15 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
         Operation::List => {
             let params = query(&request);
             let limit = optional_param(&params, "limit")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(1000usize);
+                .map(|value| {
+                    value.parse::<usize>().map_err(|_| {
+                        ApiError::bad_request(format!(
+                            "invalid limit {value:?}: expected a whole number of 0 or more"
+                        ))
+                    })
+                })
+                .transpose()?
+                .unwrap_or(1000);
             let filter = crate::model::label_filter(
                 params
                     .iter()
@@ -1729,6 +1755,61 @@ mod tests {
         let status = response.status().as_u16();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn get(path: &str) -> Request<http_body_util::Empty<Bytes>> {
+        Request::get(path)
+            .header("authorization", "Bearer token")
+            .body(http_body_util::Empty::new())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_refuses_query_parameters_it_does_not_take() {
+        let (status, body) = api_error(get("/v1/sandboxes?labels=task:x")).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "invalid_request");
+        assert_eq!(
+            body["message"],
+            "unknown query parameter labels: this route takes label, limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_refuses_a_limit_that_is_not_a_whole_number() {
+        for limit in ["abc", "-1", "1.5", ""] {
+            let (status, body) = api_error(get(&format!("/v1/sandboxes?limit={limit}"))).await;
+            assert_eq!(status, 400, "limit={limit}");
+            assert_eq!(body["error"], "invalid_request", "limit={limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_takes_the_parameters_it_declares() {
+        let (status, body) = api_error(get("/v1/sandboxes?label=task:x&limit=0")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["sandboxes"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_route_without_query_parameters_refuses_any() {
+        let (status, body) = api_error(get("/v1/images?verbose=1")).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body["message"],
+            "unknown query parameter verbose: this route takes none"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_misspelled_file_parameter_is_refused_before_the_sandbox_is_looked_up() {
+        let (status, body) =
+            api_error(get("/v1/sandboxes/missing/files?path=/etc/hosts&usr=root")).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body["message"],
+            "unknown query parameter usr: this route takes path, user"
+        );
     }
 
     #[tokio::test]
