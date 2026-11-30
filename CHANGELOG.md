@@ -14,6 +14,13 @@ Upgrade notes: an allowlist entry can now name any port, so `0.0.0.0/0:25` lets 
 ### Fixed
 
 - A host name made of hexadecimal labels with nothing after `0x`, such as `0x5d.0x.0x.0x1`, is refused like other numeric addresses instead of being looked up, in allowlists, `KUMOBAD_ALLOW_PRIVATE_HOSTS` and `open` mode.
+### Added
+
+- Every log line kumobad and `kumobad fleet` write to stderr has a `level`: `error` when kumobad failed to do something, `warn` when it carries on but something needs a look (such as `token_file_readable`, `max_running_short_of_memory` and `tls_refused`), and `info` for routine lines such as `ready`, `drain` and `auto_stop`. A line with an `error` is never `info`. A supervisor can now tell a failure from routine output. See "Log lines" in the configuration guide.
+
+### Changed
+
+- When `kumobad fleet` cannot start, it logs the reason as a `fatal` JSON line, as kumobad does, instead of plain text. The `drain` line now goes through the same writer as every other line, so a closed stderr no longer makes a drain panic.
 
 ## [0.10.0] - 2026-11-30
 
