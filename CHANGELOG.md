@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-30
+
 ### Added
 
 - `kumobad fleet add --code-file FILE` and `kumobad fleet repair HOST --code-file FILE` read the pairing code from a file, or from stdin with `-`, so scripts no longer put the code's one-time token where `ps` and shell history show it. The code as an argument still works.
@@ -340,7 +342,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/Parassharmaa/kumoba/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Parassharmaa/kumoba/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Parassharmaa/kumoba/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/Parassharmaa/kumoba/compare/v0.8.0...v0.9.0
