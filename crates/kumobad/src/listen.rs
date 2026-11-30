@@ -220,14 +220,22 @@ fn accept(
         return;
     };
     let acceptors = tls.acceptors();
+    let pairing = acceptors.pairing && listener == http::Listener::Api;
     let acceptor = match listener {
-        http::Listener::Api => acceptors.api,
+        http::Listener::Api | http::Listener::Pairing => acceptors.api,
         http::Listener::Browser => acceptors.preview,
     };
     tokio::spawn(async move {
         let error =
             match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream)).await {
-                Ok(Ok(stream)) => return serve(stream, service, tokens, listener, limits),
+                Ok(Ok(stream)) => {
+                    let listener = if pairing && !presented_certificate(&stream) {
+                        http::Listener::Pairing
+                    } else {
+                        listener
+                    };
+                    return serve(stream, service, tokens, listener, limits);
+                }
                 Ok(Err(error)) => error.to_string(),
                 Err(_) => "the TLS handshake timed out".to_string(),
             };
@@ -237,6 +245,14 @@ fn accept(
             );
         }
     });
+}
+
+fn presented_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> bool {
+    stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .is_some_and(|certificates| !certificates.is_empty())
 }
 
 async fn admit(
@@ -430,7 +446,7 @@ impl Listening {
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             let name = match tcp.kind {
-                http::Listener::Api => "api",
+                http::Listener::Api | http::Listener::Pairing => "api",
                 http::Listener::Browser => "preview",
             };
             tasks.push(tokio::spawn(async move {

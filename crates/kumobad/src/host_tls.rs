@@ -91,7 +91,7 @@ impl HostFiles {
             cert: self.server_cert(),
             key: self.server_key(),
             client_ca: Some(self.client_ca()),
-            pairing: false,
+            pairing: true,
         }
     }
 }
@@ -141,7 +141,7 @@ pub fn known_names() -> Vec<String> {
         kumoba::local_ipv4_addresses()
             .unwrap_or_default()
             .into_iter()
-            .filter(|ip| !ip.is_loopback())
+            .filter(|ip| !ip.is_loopback() && !ip.is_link_local())
             .map(|ip| ip.to_string()),
     );
     names

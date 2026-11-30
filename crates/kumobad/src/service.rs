@@ -291,6 +291,7 @@ pub struct Service {
     store: SecretStore,
     config: ServiceConfig,
     public_url: std::sync::RwLock<Option<String>>,
+    pairing: std::sync::OnceLock<Arc<crate::pairing::Pairing>>,
     entries: RwLock<HashMap<String, Arc<Entry>>>,
     host_id: String,
     digests: crate::host::ImageDigests,
@@ -355,6 +356,7 @@ impl Service {
             store,
             config,
             public_url: std::sync::RwLock::new(None),
+            pairing: std::sync::OnceLock::new(),
             entries: RwLock::new(HashMap::new()),
             host_id,
             digests,
@@ -473,6 +475,18 @@ impl Service {
             );
         }
         Ok(())
+    }
+
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    pub fn set_pairing(&self, pairing: crate::pairing::Pairing) {
+        let _ = self.pairing.set(Arc::new(pairing));
+    }
+
+    pub fn pairing(&self) -> Option<Arc<crate::pairing::Pairing>> {
+        self.pairing.get().cloned()
     }
 
     pub fn set_public_url(&self, url: Option<String>) {

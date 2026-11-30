@@ -6,6 +6,7 @@ mod http;
 mod listen;
 mod max_running;
 mod model;
+mod pairing;
 mod preview;
 mod service;
 mod stderr;
@@ -29,6 +30,7 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:7788";
 const DEFAULT_PREVIEW_LISTEN: &str = "127.0.0.1:7789";
 
 struct Options {
+    home: PathBuf,
     egress: kumoba::EgressConfig,
     state_dir: PathBuf,
     worker: PathBuf,
@@ -174,10 +176,53 @@ fn host_init_args(args: &[String]) -> Result<HostInit, String> {
     Ok(init)
 }
 
+fn print_pair_code(
+    home: &Path,
+    files: &host_tls::HostFiles,
+    state_dir: &Path,
+) -> Result<(), String> {
+    let config = files.config()?;
+    let network = network(|name| std::env::var_os(name), home)?;
+    if !network.tls.as_ref().is_some_and(|tls| tls.pairing) {
+        return Err(format!(
+            "KUMOBAD_TLS_CERT, KUMOBAD_TLS_KEY or KUMOBAD_TLS_CLIENT_CA is set, so kumobad serves those files instead of {} and cannot pair; unset them",
+            files.dir.display()
+        ));
+    }
+    let listen = network
+        .listen
+        .unwrap_or_else(|| host_tls::DEFAULT_HOST_LISTEN.to_string());
+    let (token, expires_at_ms) = pairing::issue(state_dir, pairing::now_ms())?;
+    let code = pairing::Code {
+        url: host_tls::https_url(&config.address, &listen),
+        preview_url: network.preview_url,
+        fingerprint: pairing::fingerprint(&files.server_cert())?,
+        pairing_token: token,
+    };
+    eprintln!(
+        "kumobad host: pairing code for {} (one use, expires in {} minutes; the token is kept hashed in {}):",
+        code.url,
+        expires_at_ms.saturating_sub(pairing::now_ms()) / 60_000,
+        state_dir.display()
+    );
+    println!("{}", pairing::encode(&code));
+    Ok(())
+}
+
 fn host_command(args: &[String]) -> Result<(), String> {
     let home = home()?;
     let files = host_tls::HostFiles::in_home(&home);
+    let state_dir = env_path_or("KUMOBAD_STATE_DIR", || home.join("state"));
     match args.first().map(String::as_str) {
+        Some("pair-code") if args.len() == 1 => {
+            if !files.configured() {
+                return Err(format!(
+                    "{} has no host files: run kumobad host init first",
+                    files.dir.display()
+                ));
+            }
+            print_pair_code(&home, &files, &state_dir)
+        }
         Some("init") => {
             let init = host_init_args(&args[1..])?;
             let done = host_tls::init(
@@ -186,6 +231,9 @@ fn host_command(args: &[String]) -> Result<(), String> {
                 &host_tls::known_names(),
                 init.force,
             )?;
+            if done.created {
+                pairing::revoke_all(&state_dir)?;
+            }
             let what = if done.created { "wrote" } else { "kept" };
             eprintln!(
                 "kumobad host: {what} the host certificate and client CA in {}",
@@ -198,7 +246,7 @@ fn host_command(args: &[String]) -> Result<(), String> {
             eprintln!(
                 "kumobad host: restart kumobad to serve the API and previews over TLS on the network, or send it SIGHUP if it already does"
             );
-            Ok(())
+            print_pair_code(&home, &files, &state_dir)
         }
         _ => Err(HOST_USAGE.to_string()),
     }
@@ -325,6 +373,7 @@ fn options() -> Result<Options, String> {
         _ => return Err("KUMOBAD_UPSTREAM_PROXY_CONNECT must be address or host".into()),
     };
     Ok(Options {
+        home: home.clone(),
         egress,
         state_dir: env_path_or("KUMOBAD_STATE_DIR", || home.join("state")),
         worker,
@@ -487,6 +536,7 @@ async fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let options = options()?;
     let open_files = listen::raise_open_file_limit();
+    let pairs = options.network.tls.as_ref().is_some_and(|tls| tls.pairing);
     let prepared = listen::prepare(options.network)?;
     let tls = prepared.tls();
     std::fs::create_dir_all(&options.state_dir).map_err(|error| error.to_string())?;
@@ -525,6 +575,12 @@ async fn run() -> Result<(), String> {
     )
     .await
     .map_err(|error| error.to_string())?;
+    if pairs {
+        service.set_pairing(pairing::Pairing::new(
+            host_tls::HostFiles::in_home(&options.home),
+            options.state_dir.clone(),
+        ));
+    }
     let tokens = Arc::new(options.tokens);
     warn_readable_tokens(&tokens);
     let reloading = tokens.clone();
