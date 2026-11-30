@@ -3075,7 +3075,11 @@ mod tests {
         let _ = stream.frame().await;
 
         let (status, refused) = stop_if_idle(&mut sender, &busy, "ifIdleForMs=0").await;
-        assert_eq!((status, refused["error"].as_str()), (409, Some("not_idle")), "{refused}");
+        assert_eq!(
+            (status, refused["error"].as_str()),
+            (409, Some("not_idle")),
+            "{refused}"
+        );
         let still = summary_of(&mut sender, &busy).await;
         assert_eq!(
             (&still["state"], &still["activeOperations"]),
@@ -3093,17 +3097,35 @@ mod tests {
         viewing.abort();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while summary_of(&mut sender, &busy).await["activeOperations"] != 0 {
-            assert!(tokio::time::Instant::now() < deadline, "the tunnel never closed");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the tunnel never closed"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let (status, recent) = stop_if_idle(&mut sender, &busy, "ifIdleForMs=60000").await;
-        assert_eq!((status, recent["error"].as_str()), (409, Some("not_idle")), "{recent}");
+        assert_eq!(
+            (status, recent["error"].as_str()),
+            (409, Some("not_idle")),
+            "{recent}"
+        );
         let (status, stopped) = stop_if_idle(&mut sender, &busy, "ifIdleForMs=0").await;
-        assert_eq!((status, &stopped["state"]), (200, &"stopped".into()), "{stopped}");
+        assert_eq!(
+            (status, &stopped["state"]),
+            (200, &"stopped".into()),
+            "{stopped}"
+        );
         let (status, again) = stop_if_idle(&mut sender, &busy, "ifIdleForMs=0").await;
-        assert_eq!((status, &again["state"]), (200, &"stopped".into()), "{again}");
+        assert_eq!(
+            (status, &again["state"]),
+            (200, &"stopped".into()),
+            "{again}"
+        );
         let (status, invalid) = stop_if_idle(&mut sender, &busy, "ifIdleForMs=-1").await;
-        assert_eq!((status, invalid["error"].as_str()), (400, Some("invalid_request")));
+        assert_eq!(
+            (status, invalid["error"].as_str()),
+            (400, Some("invalid_request"))
+        );
     }
 
     #[tokio::test]

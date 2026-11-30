@@ -496,7 +496,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         ) {
           send(response, 409, {
             error: "not_idle",
-            message: "the sandbox has open operations or was active recently, so it was left running",
+            message:
+              "the sandbox has open operations or was active recently, so it was left running",
           });
         } else {
           sandbox.state = "stopped";
