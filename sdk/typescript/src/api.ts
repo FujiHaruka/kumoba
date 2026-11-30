@@ -20,6 +20,8 @@ const summarySchema = z.object({
   autoDeleteMinutes: z.number().nullable(),
   network: networkSchema,
   createdAtMs: z.number(),
+  startedAtMs: z.number().optional(),
+  stoppedAtMs: z.number().optional(),
   lastActivityAtMs: z.number(),
   state: z.enum(["started", "stopped", "destroyed"]),
 });
@@ -42,7 +44,10 @@ const capacitySchema = z.object({
   maxRunningSource: maxRunningSourceSchema.optional().catch(undefined),
   macosRunning: z.number().optional(),
   macosMaxRunning: z.number().optional(),
+  draining: z.boolean().optional(),
+  drainStrict: z.boolean().optional(),
 });
+const drainSchema = z.object({ draining: z.boolean(), strict: z.boolean().optional() });
 const shapeSchema = z.object({ cpu: z.number(), memoryMib: z.number() });
 const hostInfoSchema = z.object({
   hostId: z.string(),
@@ -65,6 +70,8 @@ const hostInfoSchema = z.object({
     max: shapeSchema,
   }),
   labels: z.record(z.string(), z.string()),
+  draining: z.boolean().optional(),
+  drainStrict: z.boolean().optional(),
 });
 
 const execEventSchema = z.discriminatedUnion("type", [
@@ -107,6 +114,22 @@ const accessLogSchema = z.object({
   nextCursor: z.string().nullable().optional(),
 });
 
+const eventSchema = z.object({
+  type: z.string(),
+  sandboxId: z.string(),
+  labels: z.record(z.string(), z.string()),
+  atMs: z.number(),
+  reason: z.string().optional(),
+  dropped: z.number().optional(),
+});
+const eventsSchema = z.object({
+  events: z.array(eventSchema),
+  truncated: z.boolean(),
+  nextCursor: z.string().nullable(),
+  reset: z.boolean().optional(),
+  gap: z.boolean().optional(),
+});
+
 const previewSchema = z.object({
   url: z.string().nullish(),
   path: z.string(),
@@ -124,7 +147,9 @@ const anySchema = z.unknown();
 export type Summary = z.infer<typeof summarySchema>;
 export type CapacitySummary = z.infer<typeof capacitySchema>;
 export type HostInfoSummary = z.infer<typeof hostInfoSchema>;
+export type DrainSummary = z.infer<typeof drainSchema>;
 export type AccessEntrySummary = z.infer<typeof accessEntrySchema>;
+export type EventSummary = z.infer<typeof eventSchema>;
 export type ExecEvent = z.infer<typeof execEventSchema>;
 
 export type CreateRequest = {
@@ -159,8 +184,14 @@ export type RunRequest = ExecRequest & {
 const MAX_EXEC_LINE = 1024 * 1024;
 
 export function toInfo(summary: Summary): SandboxInfo {
-  const { createdAtMs, lastActivityAtMs, ...rest } = summary;
-  return { ...rest, createdAt: new Date(createdAtMs), lastActivityAt: new Date(lastActivityAtMs) };
+  const { createdAtMs, startedAtMs, stoppedAtMs, lastActivityAtMs, ...rest } = summary;
+  return {
+    ...rest,
+    createdAt: new Date(createdAtMs),
+    ...(startedAtMs === undefined ? {} : { startedAt: new Date(startedAtMs) }),
+    ...(stoppedAtMs === undefined ? {} : { stoppedAt: new Date(stoppedAtMs) }),
+    lastActivityAt: new Date(lastActivityAtMs),
+  };
 }
 
 function sandboxPath(id: string, suffix = "", query?: URLSearchParams): string {
@@ -193,6 +224,15 @@ export class Api {
 
   async info(signal?: AbortSignal): Promise<HostInfoSummary> {
     return this.http.json(hostInfoSchema, { method: "GET", path: "/v1/info", signal });
+  }
+
+  async drain(strict: boolean, signal?: AbortSignal): Promise<DrainSummary> {
+    const path = strict ? "/v1/drain?strict=true" : "/v1/drain";
+    return this.http.json(drainSchema, { method: "POST", path, signal });
+  }
+
+  async undrain(signal?: AbortSignal): Promise<DrainSummary> {
+    return this.http.json(drainSchema, { method: "DELETE", path: "/v1/drain", signal });
   }
 
   async create(request: CreateRequest, signal?: AbortSignal): Promise<Summary> {
@@ -297,6 +337,27 @@ export class Api {
     });
   }
 
+  async events(
+    query: { cursor?: string | undefined; limit?: number | undefined },
+    signal?: AbortSignal
+  ): Promise<{
+    events: EventSummary[];
+    truncated: boolean;
+    nextCursor: string | null;
+    reset?: boolean | undefined;
+    gap?: boolean | undefined;
+  }> {
+    const params = new URLSearchParams();
+    if (query.cursor) params.set("cursor", query.cursor);
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const search = params.toString();
+    return this.http.json(eventsSchema, {
+      method: "GET",
+      path: search ? `/v1/events?${search}` : "/v1/events",
+      signal,
+    });
+  }
+
   async preview(
     id: string,
     port: number,
@@ -360,7 +421,7 @@ export class Api {
     onEvent: (event: ExecEvent) => void,
     signal?: AbortSignal
   ): Promise<void> {
-    await this.events(sandboxPath(id, "/exec"), request, onEvent, signal);
+    await this.execEvents(sandboxPath(id, "/exec"), request, onEvent, signal);
   }
 
   async run(
@@ -368,10 +429,10 @@ export class Api {
     onEvent: (event: ExecEvent) => void,
     signal?: AbortSignal
   ): Promise<void> {
-    await this.events("/v1/run", request, onEvent, signal);
+    await this.execEvents("/v1/run", request, onEvent, signal);
   }
 
-  private async events(
+  private async execEvents(
     path: string,
     request: ExecRequest | RunRequest,
     onEvent: (event: ExecEvent) => void,

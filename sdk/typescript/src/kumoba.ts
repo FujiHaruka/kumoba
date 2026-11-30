@@ -19,6 +19,9 @@ import type {
   CallOptions,
   Capacity,
   CreateOptions,
+  DrainOptions,
+  EventsOptions,
+  EventsPage,
   HostInfo,
   ListOptions,
   RunOptions,
@@ -218,6 +221,19 @@ export class Kumoba {
     return withDeadline(options, (signal) => this.api.info(signal));
   }
 
+  /**
+   * Take this host out of service: creates and one-shot runs fail with code `draining` while
+   * running sandboxes carry on. `strict: true` also refuses to start stopped sandboxes.
+   */
+  async drain(options: DrainOptions = {}): Promise<void> {
+    await withDeadline(options, (signal) => this.api.drain(options.strict ?? false, signal));
+  }
+
+  /** Put a draining host back in service. */
+  async undrain(options: CallOptions = {}): Promise<void> {
+    await withDeadline(options, (signal) => this.api.undrain(signal));
+  }
+
   /** Create a sandbox and, unless `start: false`, boot it. */
   async create(options: CreateOptions = {}): Promise<Sandbox> {
     return withDeadline(options, async (signal) => {
@@ -335,6 +351,29 @@ export class Kumoba {
     } finally {
       clear();
     }
+  }
+
+  /**
+   * One page of sandbox lifecycle events across every sandbox, oldest first. kumobad keeps
+   * 72 hours, deleted sandboxes included. Poll with the returned `nextCursor` to follow
+   * new events; cursors stay valid across daemon restarts.
+   */
+  async events(options: EventsOptions = {}): Promise<EventsPage> {
+    const page = await withDeadline(options, (signal) =>
+      this.api.events({ cursor: options.cursor, limit: options.limit }, signal)
+    );
+    return {
+      events: page.events.map(({ atMs, reason, dropped, ...rest }) => ({
+        ...rest,
+        at: new Date(atMs),
+        ...(reason === undefined ? {} : { reason }),
+        ...(dropped === undefined ? {} : { dropped }),
+      })),
+      truncated: page.truncated,
+      nextCursor: page.nextCursor,
+      reset: page.reset ?? false,
+      gap: page.gap ?? false,
+    };
   }
 
   /** Forget secrets by name across every sandbox. Returns the names that existed. */

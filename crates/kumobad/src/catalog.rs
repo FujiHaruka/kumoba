@@ -12,7 +12,10 @@ pub enum Operation {
     Images,
     Capacity,
     Info,
+    Drain,
+    Undrain,
     AccessLog,
+    Events,
     Create,
     List,
     Get,
@@ -36,6 +39,7 @@ pub enum Operation {
 pub enum Kind {
     String,
     Integer,
+    Boolean,
     LabelFilters,
 }
 
@@ -145,6 +149,32 @@ pub static SPECS: &[Spec] = &[
         summary: "Show this host's id, versions, images, platform, limits and labels",
         method: Method::GET,
         path: "/v1/info",
+        query: &[],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+    },
+    Spec {
+        operation: Operation::Drain,
+        name: "drain",
+        summary: "Stop creating sandboxes on this host; running ones are untouched",
+        method: Method::POST,
+        path: "/v1/drain",
+        query: &[param(
+            "strict",
+            Kind::Boolean,
+            "Also refuse to start stopped sandboxes",
+        )],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+    },
+    Spec {
+        operation: Operation::Undrain,
+        name: "undrain",
+        summary: "Create sandboxes on this host again",
+        method: Method::DELETE,
+        path: "/v1/drain",
         query: &[],
         input: Input::None,
         output: Output::Json,
@@ -368,6 +398,28 @@ pub static SPECS: &[Spec] = &[
         output: Output::Json,
         rest: None,
     },
+    Spec {
+        operation: Operation::Events,
+        name: "events",
+        summary: "Show sandboxes being created, started, stopped and deleted, oldest first; pass nextCursor to read on from where the last page ended",
+        method: Method::GET,
+        path: "/v1/events",
+        query: &[
+            param(
+                "cursor",
+                Kind::String,
+                "nextCursor from the previous page; leave it out to start from the oldest kept event",
+            ),
+            param(
+                "limit",
+                Kind::Integer,
+                "Maximum events in this page (default 1000, at most 10000)",
+            ),
+        ],
+        input: Input::None,
+        output: Output::Json,
+        rest: None,
+    },
 ];
 
 pub struct Resolved {
@@ -415,6 +467,7 @@ fn kind_schema(kind: Kind, description: &str) -> Value {
     match kind {
         Kind::String => json!({"type": "string", "description": description}),
         Kind::Integer => json!({"type": "integer", "description": description}),
+        Kind::Boolean => json!({"type": "boolean", "description": description}),
         Kind::LabelFilters => json!({
             "type": "array",
             "minItems": 1,

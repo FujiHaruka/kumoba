@@ -119,7 +119,23 @@ for await (const entry of kumoba.accessLog({ since: new Date(Date.now() - 3_600_
 
 `kumoba.info()` returns what the host is, as `GET /v1/info` describes it: a stable `hostId`, the kumoba `version` and `guestProtocolVersion`, each image with its `sha256:` `digest` (`null` while kumobad is still hashing it), the `platform`, the `limits` and the host's `labels`. Against kumobad 0.9 or earlier it throws `not_found`.
 
+`kumoba.drain()` takes the host out of service: from then on `create()` and `run()`, from any client, throw a `KumobaError` with code `draining`, which is not retryable, while running sandboxes carry on. `drain({ strict: true })` also makes `sandbox.start()` of a stopped sandbox throw `draining`. `kumoba.undrain()` puts the host back. `capacity()` and `info()` report `draining` and `drainStrict`. Each `drain()` call sets strictness anew, so `drain()` after `drain({ strict: true })` makes it a plain drain.
+
 `list()` and `listPage()` throw a `KumobaError` with code `invalid_request`, before asking the daemon, when a `labels` key is empty or contains `:`, since a filter cannot express it, or when `limit` is not a whole number of 0 or more.
+
+## Follow sandbox events
+
+```ts
+let cursor: string | undefined;
+for (;;) {
+  const page = await kumoba.events(cursor ? { cursor } : {});
+  for (const event of page.events) console.log(event.type, event.sandboxId, event.at, event.reason);
+  cursor = page.nextCursor ?? cursor;
+  if (!page.truncated) await new Promise((resolve) => setTimeout(resolve, 5_000));
+}
+```
+
+`events()` returns one page of the [event feed](/http-api#events): every sandbox being created, started, stopped (with `reason`) or deleted, in the order kumobad recorded them, for 72 hours, deleted sandboxes included. Save `nextCursor` to carry on where you left off, also after kumobad or your program restarts. `reset` is true when the cursor came from another kumobad's log and the page starts over from the oldest event; `gap` is true when the cursor was older than 72 hours and events may have been missed. A stopped sandbox's `info.stoppedAt` is when it stopped, and `info.startedAt` when it last finished booting.
 
 ## Cancel a call or give it a time limit
 

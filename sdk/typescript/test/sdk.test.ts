@@ -183,6 +183,32 @@ describe("host info", () => {
   });
 });
 
+describe("drain", () => {
+  it("refuses new sandboxes with code draining until undrained", async () => {
+    fake.maxRunning = 3;
+    const stopped = await kumoba.create({ start: false });
+    await kumoba.drain();
+    expect(await kumoba.capacity()).toMatchObject({ draining: true });
+    expect((await kumoba.info()).draining).toBe(true);
+    for (const attempt of [() => kumoba.create(), () => kumoba.run("true")]) {
+      const refused = await attempt().catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(KumobaError);
+      expect(refused).toMatchObject({ status: 409, code: "draining", retryable: false });
+    }
+    expect(fake.sandboxes.size).toBe(1);
+    await stopped.start();
+    await stopped.stop();
+    await kumoba.drain({ strict: true });
+    expect(await kumoba.capacity()).toMatchObject({ draining: true, drainStrict: true });
+    expect(await kumoba.info()).toMatchObject({ draining: true, drainStrict: true });
+    await expect(stopped.start()).rejects.toMatchObject({ code: "draining" });
+    await kumoba.undrain();
+    expect(await kumoba.capacity()).toMatchObject({ draining: false, drainStrict: false });
+    await kumoba.create();
+    expect(fake.sandboxes.size).toBe(2);
+  });
+});
+
 describe("running capacity", () => {
   it("refuses a create at the running limit without creating a sandbox", async () => {
     fake.maxRunning = 1;
@@ -199,7 +225,12 @@ describe("running capacity", () => {
     fake.maxRunning = 3;
     await kumoba.create();
     await kumoba.create({ start: false });
-    expect(await kumoba.capacity()).toEqual({ running: 1, maxRunning: 3 });
+    expect(await kumoba.capacity()).toEqual({
+      running: 1,
+      maxRunning: 3,
+      draining: false,
+      drainStrict: false,
+    });
   });
 
   it("says how an automatic limit was derived", async () => {
@@ -216,6 +247,8 @@ describe("running capacity", () => {
       running: 0,
       maxRunning: 7,
       maxRunningSource: source,
+      draining: false,
+      drainStrict: false,
     });
     fake.maxRunningSource = { mode: "fixed" };
     expect((await kumoba.capacity()).maxRunningSource).toEqual({ mode: "fixed" });
@@ -224,7 +257,12 @@ describe("running capacity", () => {
   it("reads the limit when the daemon reports a derivation it does not know", async () => {
     fake.maxRunning = 5;
     fake.maxRunningSource = { mode: "fleet", hosts: 3 };
-    expect(await kumoba.capacity()).toEqual({ running: 0, maxRunning: 5 });
+    expect(await kumoba.capacity()).toEqual({
+      running: 0,
+      maxRunning: 5,
+      draining: false,
+      drainStrict: false,
+    });
   });
 
   it("asks only for a stopped sandbox when start is false", async () => {
@@ -923,6 +961,63 @@ describe("Kumoba.accessLog", () => {
   });
 });
 
+describe("Kumoba.events", () => {
+  it("reads pages with the cursor the daemon returns and keeps it when caught up", async () => {
+    fake.events = [
+      { type: "created", sandboxId: "sbx-1", labels: { team: "a" }, atMs: 10 },
+      { type: "started", sandboxId: "sbx-1", labels: { team: "a" }, atMs: 20 },
+      {
+        type: "stopped",
+        sandboxId: "sbx-1",
+        labels: { team: "a" },
+        atMs: 30,
+        reason: "auto_stop",
+      },
+      { type: "resized", sandboxId: "sbx-1", labels: {}, atMs: 35 },
+      { type: "dropped", sandboxId: "sbx-2", labels: {}, atMs: 40, dropped: 3 },
+    ];
+    const first = await kumoba.events({ limit: 2 });
+    expect(first.events.map((event) => [event.type, event.at])).toEqual([
+      ["created", new Date(10)],
+      ["started", new Date(20)],
+    ]);
+    expect(first.events[0]).not.toHaveProperty("reason");
+    expect(first.truncated).toBe(true);
+    const rest = await kumoba.events({ cursor: first.nextCursor ?? "", limit: 10 });
+    expect(rest.events.map((event) => [event.type, event.reason, event.dropped])).toEqual([
+      ["stopped", "auto_stop", undefined],
+      ["resized", undefined, undefined],
+      ["dropped", undefined, 3],
+    ]);
+    expect(rest.truncated).toBe(false);
+    const idle = await kumoba.events({ cursor: rest.nextCursor ?? "" });
+    expect(idle).toEqual({
+      events: [],
+      truncated: false,
+      nextCursor: rest.nextCursor,
+      reset: false,
+      gap: false,
+    });
+    expect(fake.eventQueries).toEqual([
+      "?limit=2",
+      `?cursor=${first.nextCursor}&limit=10`,
+      `?cursor=${rest.nextCursor}`,
+    ]);
+    const expired = await kumoba.events({ cursor: "gone", limit: 1 });
+    expect([expired.gap, expired.reset]).toEqual([true, false]);
+  });
+
+  it("reports when a stopped sandbox stopped", async () => {
+    const sandbox = await kumoba.create();
+    const stored = fake.sandboxes.get(sandbox.id);
+    if (!stored) throw new Error("missing");
+    Object.assign(stored, { startedAtMs: 5, stoppedAtMs: 9 });
+    const info = (await kumoba.get(sandbox.id)).info;
+    expect([info.startedAt, info.stoppedAt]).toEqual([new Date(5), new Date(9)]);
+    expect(sandbox.info).not.toHaveProperty("stoppedAt");
+  });
+});
+
 describe("cancellation and timeouts", () => {
   type Call = { signal?: AbortSignal; timeoutMs?: number };
   type Target = { sandbox: Sandbox; local: string };
@@ -949,6 +1044,7 @@ describe("cancellation and timeouts", () => {
         for await (const _entry of kumoba.accessLog(o));
       },
     ],
+    ["kumoba.events", (_t, o) => kumoba.events(o)],
     ["kumoba.deleteSecrets", (_t, o) => kumoba.deleteSecrets(["TOKEN"], o)],
     ["sandbox.refresh", (t, o) => t.sandbox.refresh(o)],
     ["sandbox.start", (t, o) => t.sandbox.start(o)],

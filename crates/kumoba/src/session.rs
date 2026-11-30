@@ -41,6 +41,7 @@ pub struct Sandbox {
     phase: Phase,
     copying: Arc<AtomicBool>,
     bindings: crate::secrets::LiveBindings,
+    last_exit: Option<crate::VmExit>,
 }
 enum Phase {
     Stopped,
@@ -52,7 +53,7 @@ struct Running {
     socket: PathBuf,
     agent: Option<UnixStream>,
     kill: Option<oneshot::Sender<()>>,
-    exit: watch::Receiver<Option<std::result::Result<ExitStatus, String>>>,
+    exit: watch::Receiver<Option<crate::VmExit>>,
     tainted: bool,
     desktop_available: bool,
     desktop_startup_timeout: bool,
@@ -70,8 +71,8 @@ impl Running {
     }
     async fn wait(&mut self) -> Result<ExitStatus> {
         loop {
-            if let Some(result) = self.exit.borrow().clone() {
-                return result.map_err(Error::OutcomeUnknown);
+            if let Some(exit) = self.exit.borrow().clone() {
+                return exit.status.map_err(Error::OutcomeUnknown);
             }
             self.exit.changed().await.map_err(|_| {
                 Error::OutcomeUnknown("worker supervisor ended without exit status".into())
@@ -155,6 +156,7 @@ impl Sandbox {
             lock,
             phase: Phase::Stopped,
             copying: Arc::new(AtomicBool::new(false)),
+            last_exit: None,
         }
     }
     pub fn id(&self) -> SandboxId {
@@ -164,16 +166,32 @@ impl Sandbox {
         &self.manifest.config
     }
     pub fn state(&mut self) -> Result<State> {
-        if let Phase::Running(vm) = &mut self.phase
-            && matches!(&*vm.exit.borrow(), Some(Ok(_)))
+        if let Phase::Running(vm) = &self.phase
+            && matches!(&*vm.exit.borrow(), Some(exit) if exit.status.is_ok())
         {
-            self.phase = Phase::Stopped;
+            self.end_run();
         }
         Ok(match self.phase {
             Phase::Stopped => State::Stopped,
             Phase::Running(_) => State::Running,
             Phase::Deleted => State::Deleted,
         })
+    }
+    fn end_run(&mut self) {
+        if let Phase::Running(vm) = &self.phase
+            && let Some(exit) = vm.exit.borrow().clone()
+        {
+            self.last_exit = Some(exit);
+        }
+        self.phase = Phase::Stopped;
+    }
+    pub fn take_exit(&mut self) -> Option<crate::VmExit> {
+        self.last_exit.take()
+    }
+    pub fn worker_log_modified(&self) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.directory.join("worker.log"))
+            .and_then(|metadata| metadata.modified())
+            .ok()
     }
     fn available(&self) -> Result<()> {
         if matches!(self.phase, Phase::Deleted) {
@@ -207,6 +225,7 @@ impl Sandbox {
             ));
         }
         let (permit, machine_permit) = self.inner.slots(machine.is_some(), reservation)?;
+        self.last_exit = None;
         let machine_vm = machine.is_some();
         let boot_timeout = if machine_vm {
             self.inner.config.boot_timeout.max(MACOS_BOOT_TIMEOUT)
@@ -300,6 +319,7 @@ impl Sandbox {
         let (kill, mut kill_rx) = oneshot::channel();
         let (exit_tx, exit) = watch::channel(None);
         let inner = self.inner.clone();
+        let id = self.id();
         tokio::spawn(async move {
             let status = tokio::select! {
                 status = child.wait() => status,
@@ -317,13 +337,20 @@ impl Sandbox {
                     child.wait().await
                 }
             };
+            let at = std::time::SystemTime::now();
             if let Some(broker) = &mut broker {
                 let _ = broker.shutdown().await;
             }
             drop(permit);
             drop(machine_permit);
             drop(socket_dir);
-            let _ = exit_tx.send(Some(status.map_err(|e| e.to_string())));
+            let _ = exit_tx.send(Some(crate::VmExit {
+                at,
+                status: status.map_err(|e| e.to_string()),
+            }));
+            if let Some(sink) = &inner.config.exit_sink {
+                sink.notify(id);
+            }
             drop(inner);
         });
         self.phase = Phase::Running(Box::new(Running {
@@ -350,7 +377,7 @@ impl Sandbox {
         guard.vm.owner.as_mut().unwrap().flush().await?;
         let ready = tokio::time::timeout(boot_timeout, async {
             loop {
-                if let Some(status) = guard.vm.exit.borrow().as_ref() {
+                if let Some(crate::VmExit { status, .. }) = guard.vm.exit.borrow().as_ref() {
                     if machine_vm
                         && matches!(status, Ok(status) if status.code() == Some(VM_LIMIT_EXIT))
                     {
@@ -840,7 +867,7 @@ impl Sandbox {
             self.force_stop().await?;
             return Ok(StopOutcome::Forced);
         }
-        self.phase = Phase::Stopped;
+        self.end_run();
         self.manifest.clean = true;
         save_manifest(&self.directory, &self.manifest)?;
         Ok(StopOutcome::Graceful)
@@ -851,7 +878,7 @@ impl Sandbox {
             vm.request_kill();
             vm.wait().await?;
         }
-        self.phase = Phase::Stopped;
+        self.end_run();
         self.manifest.clean = false;
         save_manifest(&self.directory, &self.manifest)?;
         Ok(())
@@ -940,7 +967,7 @@ mod tests {
     struct Fake {
         vm: Running,
         killed: oneshot::Receiver<()>,
-        exit: watch::Sender<Option<std::result::Result<ExitStatus, String>>>,
+        exit: watch::Sender<Option<crate::VmExit>>,
     }
 
     fn running(agent: UnixStream) -> Fake {
@@ -1071,7 +1098,11 @@ mod tests {
         let exit = fake.exit.clone();
         let peer = tokio::spawn(async move {
             let _: Request = receive(&mut guest).await.unwrap();
-            exit.send(Some(Err("worker crashed".into()))).unwrap();
+            exit.send(Some(crate::VmExit {
+                at: std::time::SystemTime::now(),
+                status: Err("worker crashed".into()),
+            }))
+            .unwrap();
             guest
         });
         assert!(matches!(

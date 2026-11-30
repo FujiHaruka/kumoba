@@ -20,6 +20,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 404 | `not_found` | No such sandbox or route. The preview listener answers this for anything but a preview |
 | 408 | `request_timeout` | The request body did not arrive in time: 30 s for a JSON or preview body, and an upload that sends nothing for 60 s |
 | 409 | `conflict` | The sandbox is in the wrong state for the call: not started, busy with another operation, or started when its network is changed |
+| 409 | `draining` | The host is [draining](#drain): it creates no sandboxes, and with `strict` starts no stopped ones |
 | 413 | `request_too_large` | The request body is over its limit: 1 MiB for a JSON body, 10 MiB for a preview |
 | 422 | `guest_error` | The command or file operation failed inside the VM, or the image lacks what the call needs, such as a desktop or shell support |
 | 426 | `upgrade_required` | A `shell` request without the `kumoba-shell.v1` upgrade |
@@ -36,7 +37,7 @@ Earlier releases answered these three preview failures with `internal`. Later re
 
 ## Capacity
 
-`GET /v1/capacity` → `{"running": 3, "maxRunning": 4, "maxRunningSource": {"mode": "fixed"}}`
+`GET /v1/capacity` → `{"running": 3, "maxRunning": 4, "maxRunningSource": {"mode": "fixed"}, "draining": false, "drainStrict": false}`
 
 `running` counts the running slots in use: sandboxes that run, boot, or have a slot held for a create with `start` that is still copying its disk. `maxRunning` is the limit `KUMOBAD_MAX_RUNNING` sets, and `maxRunningSource` says how kumobad got it: `{"mode": "fixed"}` for a number or the default, or for `auto`
 
@@ -44,7 +45,7 @@ Earlier releases answered these three preview failures with `internal`. Later re
 {"mode": "auto", "hostMemoryMib": 65536, "memoryFrom": "host", "reservedMib": 2048, "sandboxMib": 8192}
 ```
 
-where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` (a lower cgroup memory limit on Linux), and `reservedMib` and `sandboxMib` are `KUMOBAD_RESERVED_MEMORY_MIB` and `KUMOBAD_SANDBOX_MEMORY_MIB`. kumobad 0.9 leaves `maxRunningSource` out. On a Mac the reply also has `macosRunning` and `macosMaxRunning` for macOS sandboxes, which take a slot of each kind. Use it to wait or queue instead of creating blindly; the numbers can change before your next call, so a create can still answer 429.
+where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` (a lower cgroup memory limit on Linux), and `reservedMib` and `sandboxMib` are `KUMOBAD_RESERVED_MEMORY_MIB` and `KUMOBAD_SANDBOX_MEMORY_MIB`. kumobad 0.9 leaves `maxRunningSource` out. `draining` says whether the host is [draining](#drain), and `drainStrict` whether that drain also refuses starts. On a Mac the reply also has `macosRunning` and `macosMaxRunning` for macOS sandboxes, which take a slot of each kind. Use it to wait or queue instead of creating blindly; the numbers can change before your next call, so a create can still answer 429.
 
 ## Host info
 
@@ -63,7 +64,9 @@ where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` 
     "defaults": {"cpu": 2, "memoryMib": 4096},
     "max": {"cpu": 8, "memoryMib": 16384}
   },
-  "labels": {"zone": "a", "proxy": "corp"}
+  "labels": {"zone": "a", "proxy": "corp"},
+  "draining": false,
+  "drainStrict": false
 }
 ```
 
@@ -73,8 +76,17 @@ where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` 
 - `platform.hypervisor` is `kvm` on Linux and `hvf` (Hypervisor.framework) on a Mac; `hypervisorAvailable` says whether kumobad can use it right now (`/dev/kvm` opens for reading and writing, or `kern.hv_support` is 1). `cpus` counts the CPUs kumobad may run on and `memoryMib` the memory it may use: the host's, or on Linux a lower cgroup limit, as `KUMOBAD_MAX_RUNNING=auto` counts it.
 - `limits.maxRunning` is `KUMOBAD_MAX_RUNNING`; on a Mac `limits.macosMaxRunning` is the two-VM limit for macOS sandboxes. `defaults` is what a create without `cpu` or `memoryMib` gets, and `max` the most a create accepts. A macOS image ignores both: its sandboxes get the CPUs and memory its `machine.json` sets.
 - `labels` come from `KUMOBAD_HOST_LABELS`.
+- `draining` says whether the host is [draining](#drain), and `drainStrict` whether that drain also refuses starts.
 
 A kumobad from 0.9 or earlier answers 404 `not_found`.
+
+## Drain
+
+`POST /v1/drain` → `{"draining": true, "strict": false}` takes the host out of service, for an upgrade or to retire it, whichever client asks. While it drains, `POST /v1/sandboxes` (with or without `start`) and `POST /v1/run` answer 409 `draining` at once and create nothing; a create with `start` or a run already waiting for a slot gets that answer as soon as the drain begins. Running sandboxes, their commands, shells, file transfers, previews and live views carry on, and so does a create that had already passed that point. Starting a stopped sandbox still works, unless the drain was asked with `?strict=true`; it then answers 409 `draining` too. Each call sets the drain's strictness from its own `strict`, so a `POST /v1/drain` without it turns a strict drain into a plain one; read `drainStrict` first to keep it. kumobad logs each change as `{"event": "drain", "draining": ..., "strict": ..., "source": "api"}`, and `"source": "startup"` when it starts draining.
+
+`DELETE /v1/drain` → `{"draining": false}` puts the host back in service.
+
+A drain lasts until `DELETE /v1/drain` or until kumobad stops; it is not written to disk. To have kumobad come back draining after maintenance, start it with `KUMOBAD_DRAIN_ON_START=1`, or `KUMOBAD_DRAIN_ON_START=strict` for a strict drain. `/v1/capacity` and `/v1/info` report `draining` and `drainStrict`. A kumobad from 0.9 or earlier answers 404 `not_found`.
 
 ## Sandboxes
 
@@ -119,6 +131,8 @@ Returns a summary, `"state": "started"` with `start` and `"stopped"` without:
   "state": "started"
 }
 ```
+
+`startedAtMs` is when the sandbox last finished booting; it appears after the first start. `stoppedAtMs` is when it last stopped, exact also when the guest shut down or crashed on its own; it appears only while the sandbox is stopped after a start. kumobad saves both with the sandbox, so they survive a restart. [Events](#events) has the full history.
 
 ### List, get, update, delete
 
@@ -244,6 +258,30 @@ Every connection the egress proxy handled, in the order it was recorded (close t
 ```
 
 `decision` is `denied` for allowlist misses and for attempts at private, link-local or metadata addresses, and `failed` when the destination was allowed but could not be reached: its DNS lookup failed or got no answer within 5 seconds, the connection failed, or the upstream proxy failed. Both carry zero bytes. A sandbox gets at most 10000 records per hour; beyond that, and whenever the daemon cannot keep up, the gap is reported as a `dropped` marker (`"decision": "dropped"`, empty host, port 0, `"dropped": <count>`) rather than lost silently. `bytesIn` is what reached the guest, `bytesOut` what it sent. Defaults: the last two hours, 10000 entries; `limit` caps at 50000. When `truncated` is true, repeat the call with `cursor=<nextCursor>` and the same window to get the next page; the cursor is a position in the log, so pages never skip or repeat entries. The cap is 10000 records per decision (`allowed`, `denied`, `failed`) per sandbox per hour, so a flood of permitted traffic cannot push denials out of the log. kumobad keeps 72 hours of entries as hourly files under `<state>/access`.
+
+## Events
+
+`GET /v1/events[?cursor=<token>][&limit=<n>]` → `{"events": [...], "truncated": false, "nextCursor": "9f3c2a1b7d4e6f80:1760000000000:12", "reset": false, "gap": false}`
+
+Every sandbox being created, started, stopped or deleted, in the order kumobad recorded it:
+
+```json
+{
+  "type": "stopped",
+  "sandboxId": "6a0b...",
+  "labels": {"project": "demo"},
+  "atMs": 1760000000412,
+  "reason": "auto_stop"
+}
+```
+
+- `started` is when the boot finished. `stopped` carries a `reason`: `api` (a stop call, or a delete of a running sandbox), `auto_stop`, `guest_exit` (the guest shut down cleanly and its VM process exited with status 0), `crash` (the VM process ended any other way, with another exit status or a signal, for example when it was killed on the host) or `shutdown` (kumobad stopped it while shutting down on SIGTERM or Ctrl-C). A stop call keeps its `api` reason, and finishes, when the client disconnects or gives up first. A sandbox that was running when kumobad itself died gets `crash` at kumobad's next start, stamped with the last time its VM process wrote to its `worker.log` (on Linux it writes there as soon as kumobad goes away), or the start time when that file is missing.
+- `atMs` is when it happened. For a stop it is when the VM process exited, taken the moment kumobad sees the exit rather than at its next check. `labels` are the sandbox's labels at that time.
+- The feed is in recorded order, not `atMs` order: a stop is stamped with the moment the VM exited and can be recorded just after a later event, and a clock change on the host moves `atMs` but never the order. Order by the feed, and use `atMs` for durations.
+- Without `cursor` the feed starts at the oldest kept event. Pass `nextCursor` back as `cursor` to read on. It is a position in this host's feed, so pages never skip or repeat events, and it stays valid across kumobad restarts. A page with no new events returns the cursor you sent, so a client can keep polling with it; `nextCursor` is `null` only when a page is empty and there is no cursor to return, as before the first event. `truncated` is true when more events are waiting. `limit` defaults to 1000 and caps at 10000. A `cursor` kumobad cannot read is 400 `invalid_request`.
+- Each cursor names the event log it came from. A cursor from another host, or from before the state directory was recreated, is not read as a position: the page starts at the oldest kept event and says `"reset": true`. A cursor older than the retention reads on from the oldest kept event and says `"gap": true`, since events in between may be gone.
+- kumobad keeps 72 hours of events, those of deleted sandboxes included, as hourly files under `<state>/events`, and syncs each event to disk as it writes it. If an event cannot be written, the call that caused it still succeeds, and a `dropped` marker for that sandbox (`"type": "dropped"`, `"dropped": <count>`) takes its place once writing works again. When kumobad starts, a sandbox's saved start and stop times are checked against its last event, so a run whose saved state was not updated is neither left open nor closed twice.
+- Once kumobad begins shutting down it answers create and start with 503 `unavailable`, so no sandbox starts after the final `stopped` events.
 
 ## Pairing
 

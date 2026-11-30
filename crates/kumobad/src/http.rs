@@ -293,6 +293,19 @@ pub async fn handle(
     Ok(route(request, service).await.unwrap_or_else(error_response))
 }
 
+async fn detached<T, F>(
+    service: Arc<Service>,
+    operation: impl FnOnce(Arc<Service>) -> F,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: Future<Output = ApiResult<T>> + Send + 'static,
+{
+    tokio::spawn(operation(service))
+        .await
+        .map_err(|error| ApiError::Io(std::io::Error::other(error)))?
+}
+
 async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResult<Response<Body>> {
     let Some(resolved) = crate::catalog::resolve(request.method(), request.uri().path()) else {
         return Err(ApiError::Status(404, "route not found".into()));
@@ -304,8 +317,32 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
         Operation::Images => Ok(json_response(200, json!({"images": service.image_names()}))),
         Operation::Capacity => Ok(json_response(
             200,
-            capacity(service.runtime.capacity(), service.max_running_source()),
+            capacity(
+                service.runtime.capacity(),
+                service.max_running_source(),
+                service.drain(),
+            ),
         )),
+        Operation::Drain => {
+            let strict = match optional_param(&query(&request), "strict").as_deref() {
+                None | Some("false" | "0") => false,
+                Some("true" | "1") => true,
+                Some(other) => {
+                    return Err(ApiError::bad_request(format!(
+                        "invalid strict {other:?}: expected true or false"
+                    )));
+                }
+            };
+            service.set_drain(crate::service::Drain::On { strict });
+            Ok(json_response(
+                200,
+                json!({"draining": true, "strict": strict}),
+            ))
+        }
+        Operation::Undrain => {
+            service.set_drain(crate::service::Drain::Off);
+            Ok(json_response(200, json!({"draining": false})))
+        }
         Operation::Info => Ok(json_response(
             200,
             serde_json::to_value(service.info()).expect("info serializes"),
@@ -340,6 +377,34 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                     "entries": page.entries,
                     "truncated": page.truncated,
                     "nextCursor": page.next_cursor.map(|cursor| cursor.to_string()),
+                }),
+            ))
+        }
+        Operation::Events => {
+            let params = query(&request);
+            let limit = optional_param(&params, "limit")
+                .map(|value| {
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| ApiError::bad_request("invalid limit"))
+                })
+                .transpose()?
+                .unwrap_or(crate::events::DEFAULT_PAGE);
+            let cursor = optional_param(&params, "cursor")
+                .map(|value| {
+                    crate::events::EventCursor::parse(&value)
+                        .ok_or_else(|| ApiError::bad_request("invalid cursor"))
+                })
+                .transpose()?;
+            let page = service.events_page(cursor, limit).await?;
+            Ok(json_response(
+                200,
+                json!({
+                    "events": page.events,
+                    "truncated": page.truncated,
+                    "nextCursor": page.next_cursor.map(|cursor| cursor.to_string()),
+                    "reset": page.reset,
+                    "gap": page.gap,
                 }),
             ))
         }
@@ -399,17 +464,25 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             ))
         }
         Operation::Delete => {
-            service.delete(&id).await?;
+            detached(
+                service,
+                move |service| async move { service.delete(&id).await },
+            )
+            .await?;
             Ok(json_response(200, json!({"deleted": true})))
         }
         Operation::Start => Ok(json_response(
             200,
             serde_json::to_value(service.start(&id).await?).unwrap(),
         )),
-        Operation::Stop => Ok(json_response(
-            200,
-            serde_json::to_value(service.stop(&id).await?).unwrap(),
-        )),
+        Operation::Stop => {
+            let summary = detached(
+                service,
+                move |service| async move { service.stop(&id).await },
+            )
+            .await?;
+            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+        }
         Operation::SetSecrets => {
             let body: SecretsRequest = read_json(request.into_body()).await?;
             let mounted = service.put_secrets(&id, body.secrets).await?;
@@ -850,11 +923,17 @@ async fn run(service: Arc<Service>, body: RunRequest) -> ApiResult<Response<Body
     .await
 }
 
-fn capacity(capacity: kumoba::Capacity, source: crate::max_running::Source) -> Value {
+fn capacity(
+    capacity: kumoba::Capacity,
+    source: crate::max_running::Source,
+    drain: crate::service::Drain,
+) -> Value {
     let mut value = json!({
         "running": capacity.running,
         "maxRunning": capacity.max_running,
         "maxRunningSource": source,
+        "draining": drain.is_on(),
+        "drainStrict": drain.is_strict(),
     });
     if cfg!(target_os = "macos") {
         value["macosRunning"] = capacity.macos_running.into();
@@ -2445,11 +2524,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_event_feed_resumes_from_its_cursor_and_keeps_it_when_caught_up() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let (mut sender, _connection) = connect(service).await;
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let (status, _, body) = reply(
+                &mut sender,
+                json_request(
+                    "POST",
+                    "/v1/sandboxes",
+                    r#"{"image":"default","labels":{"team":"a"}}"#,
+                ),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            ids.push(body["id"].as_str().unwrap().to_string());
+        }
+        let page = |cursor: Option<&str>| {
+            let mut path = "/v1/events?limit=2".to_string();
+            if let Some(cursor) = cursor {
+                path.push_str(&format!("&cursor={cursor}"));
+            }
+            json_request("GET", &path, "")
+        };
+        let (status, _, first) = reply(&mut sender, page(None)).await;
+        assert_eq!(status, 200, "{first}");
+        assert_eq!(first["truncated"], true);
+        let events = first["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "created");
+        assert_eq!(events[0]["sandboxId"], ids[0].as_str());
+        assert_eq!(events[0]["labels"], serde_json::json!({"team": "a"}));
+        assert!(events[0]["atMs"].as_u64().unwrap() > 0);
+        let cursor = first["nextCursor"].as_str().unwrap().to_string();
+        let (_, _, second) = reply(&mut sender, page(Some(&cursor))).await;
+        assert_eq!(second["events"].as_array().unwrap().len(), 1);
+        assert_eq!(second["events"][0]["sandboxId"], ids[2].as_str());
+        assert_eq!(second["truncated"], false);
+        let caught_up = second["nextCursor"].as_str().unwrap().to_string();
+        let (_, _, idle) = reply(&mut sender, page(Some(&caught_up))).await;
+        assert_eq!(idle["events"], serde_json::json!([]));
+        assert_eq!(idle["nextCursor"], caught_up.as_str());
+        assert_eq!(
+            (&idle["reset"], &idle["gap"]),
+            (&serde_json::json!(false), &serde_json::json!(false))
+        );
+        let (_, _, foreign) = reply(&mut sender, page(Some("00ff:1:0"))).await;
+        assert_eq!(foreign["reset"], true);
+        assert_eq!(foreign["events"][0]["sandboxId"], ids[0].as_str());
+
+        let (status, _, _) = reply(
+            &mut sender,
+            json_request("DELETE", &format!("/v1/sandboxes/{}", ids[1]), ""),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (_, _, after) = reply(&mut sender, page(Some(&caught_up))).await;
+        assert_eq!(after["events"][0]["type"], "deleted");
+        assert_eq!(after["events"][0]["sandboxId"], ids[1].as_str());
+
+        for path in [
+            "/v1/events?cursor=junk",
+            "/v1/events?limit=-1",
+            "/v1/events?since=1",
+        ] {
+            let (status, _, body) = reply(&mut sender, json_request("GET", path, "")).await;
+            assert_eq!(status, 400, "{path}: {body}");
+        }
+        let anonymous = Request::get("/v1/events")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, _, _) = reply(&mut sender, anonymous).await;
+        assert_eq!(status, 401);
+    }
+
+    #[tokio::test]
     async fn info_reports_the_host_its_images_limits_and_labels() {
         let daemon = crate::testing::Daemon::new();
         let runtime = daemon.runtime_with(Duration::from_secs(60), 3).await;
         let labels = std::collections::BTreeMap::from([("zone".to_string(), "a".to_string())]);
-        let service = daemon.service_labelled(runtime, labels).await;
+        let service = daemon
+            .service_with(runtime, labels, crate::service::Drain::Off)
+            .await;
         let (mut sender, _connection) = connect(service).await;
         let mut body = serde_json::Value::Null;
         for _ in 0..200 {
@@ -2536,6 +2694,232 @@ mod tests {
                 Err(kumoba::Error::InvalidInput(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn a_draining_host_refuses_new_sandboxes_with_its_own_code() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_booting_for(Duration::from_millis(300)).await;
+        let service = daemon.service(runtime.clone()).await;
+        let (mut sender, _connection) = connect(service).await;
+        let (_, _, stopped) = reply(
+            &mut sender,
+            json_request("POST", "/v1/sandboxes", r#"{"image":"default"}"#),
+        )
+        .await;
+        let id = stopped["id"].as_str().unwrap().to_string();
+        let (_, _, other) = reply(
+            &mut sender,
+            json_request("POST", "/v1/sandboxes", r#"{"image":"default"}"#),
+        )
+        .await;
+        let other = format!("/v1/sandboxes/{}", other["id"].as_str().unwrap());
+        let (status, _, body) = reply(&mut sender, json_request("POST", "/v1/drain", "")).await;
+        assert_eq!(
+            (status, body),
+            (200, serde_json::json!({"draining": true, "strict": false}))
+        );
+        let before = sandbox_dirs(&daemon);
+        for (path, body) in [
+            ("/v1/sandboxes", r#"{"image":"default"}"#),
+            (
+                "/v1/sandboxes",
+                r#"{"image":"default","start":true,"waitMs":60000}"#,
+            ),
+            ("/v1/run", r#"{"argv":["true"],"waitMs":60000}"#),
+        ] {
+            let begun = std::time::Instant::now();
+            let (status, retry, reply) = reply(&mut sender, json_request("POST", path, body)).await;
+            assert!(begun.elapsed() < Duration::from_secs(1), "{path} {body}");
+            assert_eq!(status, 409, "{path} {body}: {reply}");
+            assert_eq!(reply["error"], "draining", "{path} {body}");
+            assert_eq!(retry, None);
+            assert_eq!(sandbox_dirs(&daemon), before, "{path} {body} made a disk");
+        }
+        for path in ["/v1/capacity", "/v1/info"] {
+            let (_, _, body) = reply(&mut sender, json_request("GET", path, "")).await;
+            assert_eq!(
+                (&body["draining"], &body["drainStrict"]),
+                (&true.into(), &false.into()),
+                "{path}"
+            );
+        }
+        let exec = format!("/v1/sandboxes/{id}/exec");
+        let (status, _, body) = reply(
+            &mut sender,
+            Request::post(exec.as_str())
+                .header("authorization", "Bearer token")
+                .body(Full::new(Bytes::from_static(br#"{"argv":["true"]}"#)))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (409, Some("conflict")),
+            "other conflicts keep their code"
+        );
+        let start = format!("/v1/sandboxes/{id}/start");
+        let (status, _, body) = reply(&mut sender, json_request("POST", &start, "")).await;
+        assert_ne!(
+            body["error"], "draining",
+            "a plain drain still starts stopped sandboxes"
+        );
+        assert_eq!(status, 500, "the test worker never boots: {body}");
+
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("POST", "/v1/drain?strict=true", ""),
+        )
+        .await;
+        assert_eq!((status, body["strict"].as_bool()), (200, Some(true)));
+        let other_start = format!("{other}/start");
+        let (status, _, body) = reply(&mut sender, json_request("POST", &other_start, "")).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (409, Some("draining")),
+            "{body}"
+        );
+        let (_, _, body) = reply(&mut sender, json_request("GET", &other, "")).await;
+        assert_eq!(body["state"], "stopped");
+        for path in ["/v1/capacity", "/v1/info"] {
+            let (_, _, body) = reply(&mut sender, json_request("GET", path, "")).await;
+            assert_eq!(body["drainStrict"], true, "{path}");
+        }
+        let (_, _, body) = reply(&mut sender, json_request("POST", "/v1/drain", "")).await;
+        assert_eq!(
+            body["strict"], false,
+            "a drain without strict is a plain one"
+        );
+        let (_, _, body) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(
+            (&body["draining"], &body["drainStrict"]),
+            (&true.into(), &false.into())
+        );
+
+        let (status, _, body) = reply(&mut sender, json_request("DELETE", "/v1/drain", "")).await;
+        assert_eq!(
+            (status, body),
+            (200, serde_json::json!({"draining": false}))
+        );
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("POST", "/v1/sandboxes", r#"{"image":"default"}"#),
+        )
+        .await;
+        assert_eq!((status, body["state"].as_str()), (200, Some("stopped")));
+        let (_, _, body) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(body["draining"], false);
+    }
+
+    #[tokio::test]
+    async fn a_drain_answers_creates_already_waiting_for_a_slot() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_with(Duration::from_secs(60), 1).await;
+        let service = daemon.service(runtime.clone()).await;
+        let _slot = runtime
+            .reserve(&kumoba::SandboxConfig::new(daemon.image()), Duration::ZERO)
+            .await
+            .unwrap();
+        let (mut waiter, _waiting) = connect(service.clone()).await;
+        let waiting = tokio::spawn(async move {
+            reply(
+                &mut waiter,
+                json_request(
+                    "POST",
+                    "/v1/sandboxes",
+                    r#"{"image":"default","start":true,"waitMs":600000}"#,
+                ),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished());
+        let (mut sender, _connection) = connect(service).await;
+        reply(&mut sender, json_request("POST", "/v1/drain", "")).await;
+        let (status, _, body) = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the waiting create is answered once the drain begins")
+            .unwrap();
+        assert_eq!((status, body["error"].as_str()), (409, Some("draining")));
+        assert!(sandbox_dirs(&daemon).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_strict_drain_lets_an_admitted_create_with_start_boot() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_booting_for(Duration::from_millis(300)).await;
+        let service = daemon.service(runtime.clone()).await;
+        let copying = service.copy_gate.write().await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let pending = tokio::spawn(async move {
+            reply(
+                &mut sender,
+                json_request(
+                    "POST",
+                    "/v1/sandboxes",
+                    r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
+                ),
+            )
+            .await
+        });
+        until("the create never took a slot", || {
+            runtime.capacity().running == 1
+        })
+        .await;
+        service.set_drain(crate::service::Drain::On { strict: true });
+        drop(copying);
+        let (status, _, body) = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(body["error"], "draining", "{body}");
+        assert_eq!(
+            status, 500,
+            "the test worker never boots, so the boot itself fails: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_and_undrain_need_the_token() {
+        for method in ["POST", "DELETE"] {
+            let request = Request::builder()
+                .method(method)
+                .uri("/v1/drain")
+                .body(http_body_util::Empty::<Bytes>::new())
+                .unwrap();
+            assert_eq!(api_error(request).await.0, 401, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_takes_only_a_boolean_strict() {
+        for query in ["?strict=yes", "?strict=", "?force=true"] {
+            let (status, body) =
+                api_error(json_request("POST", &format!("/v1/drain{query}"), "")).await;
+            assert_eq!(
+                (status, body["error"].as_str()),
+                (400, Some("invalid_request")),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_started_draining_refuses_creates_until_undrained() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon
+            .service_with(
+                daemon.runtime().await,
+                std::collections::BTreeMap::new(),
+                crate::service::Drain::On { strict: false },
+            )
+            .await;
+        let (mut sender, _connection) = connect(service).await;
+        let create = || json_request("POST", "/v1/sandboxes", r#"{"image":"default"}"#);
+        let (status, _, body) = reply(&mut sender, create()).await;
+        assert_eq!((status, body["error"].as_str()), (409, Some("draining")));
+        reply(&mut sender, json_request("DELETE", "/v1/drain", "")).await;
+        assert_eq!(reply(&mut sender, create()).await.0, 200);
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+use crate::events::{Event, EventKind, StopReason};
 use crate::model::{
     CreateRequest, MAX_WAIT_MS, Meta, NetworkMode, SecretSpec, Summary, UpdateRequest,
     check_label_keys, labels_match,
@@ -23,6 +24,12 @@ pub const UPLOAD_SLOTS: usize = 8;
 pub enum ApiError {
     #[error("{1}")]
     Status(u16, String),
+    #[error("{message}")]
+    Coded {
+        status: u16,
+        code: &'static str,
+        message: String,
+    },
     #[error(transparent)]
     Sandbox(#[from] kumoba::Error),
     #[error(transparent)]
@@ -32,7 +39,7 @@ pub enum ApiError {
 impl ApiError {
     pub fn status(&self) -> u16 {
         match self {
-            ApiError::Status(status, _) => *status,
+            ApiError::Status(status, _) | ApiError::Coded { status, .. } => *status,
             ApiError::Sandbox(kumoba::Error::InvalidInput(_)) => 400,
             ApiError::Sandbox(kumoba::Error::NotRunning) => 409,
             ApiError::Sandbox(kumoba::Error::Deleted) => 404,
@@ -44,6 +51,9 @@ impl ApiError {
     }
 
     pub fn code(&self) -> &'static str {
+        if let ApiError::Coded { code, .. } = self {
+            return code;
+        }
         match self.status() {
             400 => "invalid_request",
             403 => "forbidden",
@@ -55,6 +65,7 @@ impl ApiError {
             426 => "upgrade_required",
             429 => "capacity",
             502 => "bad_gateway",
+            503 => "unavailable",
             504 => "gateway_timeout",
             _ => "internal",
         }
@@ -67,11 +78,53 @@ impl ApiError {
     pub fn bad_request(message: impl Into<String>) -> Self {
         ApiError::Status(400, message.into())
     }
+
+    pub fn draining(message: &str) -> Self {
+        ApiError::Coded {
+            status: 409,
+            code: "draining",
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Drain {
+    #[default]
+    Off,
+    On {
+        strict: bool,
+    },
+}
+
+impl Drain {
+    pub fn is_on(self) -> bool {
+        matches!(self, Drain::On { .. })
+    }
+
+    pub fn is_strict(self) -> bool {
+        self == Drain::On { strict: true }
+    }
+
+    fn log(self, source: &str) {
+        let line = serde_json::json!({
+            "type": "kumobad",
+            "event": "drain",
+            "draining": self.is_on(),
+            "strict": self.is_strict(),
+            "source": source,
+        });
+        eprintln!("{line}");
+    }
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+const DRAINING: &str = "kumobad is draining and creates no sandboxes";
+
 const RESTART_DELETE_GRACE_MS: u64 = 60 * 60 * 1000;
+const SHUTDOWN_PARALLEL: usize = 16;
+const SHUTDOWN_STOP: Duration = Duration::from_secs(15);
 
 async fn screen_answers(screen: &std::path::Path) -> Result<(), String> {
     use kumoba_protocol::screen::{HELLO, Parser, REFUSED};
@@ -107,18 +160,18 @@ pub struct Entry {
     pub sandbox: Mutex<Sandbox>,
     activity_ms: AtomicU64,
     stopped_at_ms: AtomicU64,
-    started: AtomicBool,
     operations: AtomicUsize,
     last_state: std::sync::Mutex<State>,
     secrets: std::sync::Mutex<BTreeMap<String, (SecretId, Vec<String>)>>,
     uploads: Semaphore,
+    deleted: AtomicBool,
+    stop_intent: std::sync::Mutex<Option<StopReason>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntrySnapshot {
     pub activity_ms: u64,
     pub stopped_at_ms: u64,
-    pub started: bool,
     pub operations: usize,
 }
 
@@ -153,10 +206,6 @@ pub fn reap_action(
     }
 }
 
-pub fn exit_stamp(state: State, snapshot: EntrySnapshot, now_ms: u64) -> Option<u64> {
-    (state == State::Stopped && snapshot.started && snapshot.stopped_at_ms == 0).then_some(now_ms)
-}
-
 pub struct OperationGuard(Arc<Entry>);
 
 impl Drop for OperationGuard {
@@ -173,11 +222,12 @@ impl Entry {
             sandbox: Mutex::new(sandbox),
             activity_ms: AtomicU64::new(now_ms()),
             stopped_at_ms: AtomicU64::new(stopped_at_ms),
-            started: AtomicBool::new(false),
             operations: AtomicUsize::new(0),
             last_state: std::sync::Mutex::new(State::Stopped),
             secrets: std::sync::Mutex::new(BTreeMap::new()),
             uploads: Semaphore::new(UPLOAD_SLOTS),
+            deleted: AtomicBool::new(false),
+            stop_intent: std::sync::Mutex::new(None),
         })
     }
 
@@ -192,27 +242,12 @@ impl Entry {
         EntrySnapshot {
             activity_ms: self.activity_ms.load(Ordering::SeqCst),
             stopped_at_ms: self.stopped_at_ms.load(Ordering::SeqCst),
-            started: self.started.load(Ordering::SeqCst),
             operations: self.operations.load(Ordering::SeqCst),
         }
     }
 
-    fn observe(&self, sandbox: &mut Sandbox) -> kumoba::Result<State> {
-        let state = sandbox.state()?;
-        if let Some(stamp) = exit_stamp(state, self.snapshot(), now_ms()) {
-            let _ =
-                self.stopped_at_ms
-                    .compare_exchange(0, stamp, Ordering::SeqCst, Ordering::SeqCst);
-        }
-        *self.last_state.lock().expect("state lock") = state;
-        Ok(state)
-    }
-
-    fn try_observe(&self) -> kumoba::Result<Option<State>> {
-        let Ok(mut sandbox) = self.sandbox.try_lock() else {
-            return Ok(None);
-        };
-        self.observe(&mut sandbox).map(Some)
+    fn intend(&self, reason: Option<StopReason>) -> Option<StopReason> {
+        std::mem::replace(&mut *self.stop_intent.lock().expect("intent lock"), reason)
     }
 
     fn last_state(&self) -> State {
@@ -248,6 +283,7 @@ pub struct ServiceConfig {
     pub view: PathBuf,
     pub max_running_source: crate::max_running::Source,
     pub labels: BTreeMap<String, String>,
+    pub drain: Drain,
 }
 
 const LIVE_SOCKET: &str = "live.sock";
@@ -287,14 +323,17 @@ pub struct Service {
     pub runtime: Runtime,
     pub preview_key: crate::preview::PreviewKey,
     pub access_log: Arc<crate::access_log::AccessLog>,
+    pub events: Arc<crate::events::EventLog>,
     dropped: DroppedRecords,
     store: SecretStore,
     config: ServiceConfig,
     public_url: std::sync::RwLock<Option<String>>,
     pairing: std::sync::OnceLock<Arc<crate::pairing::Pairing>>,
     entries: RwLock<HashMap<String, Arc<Entry>>>,
+    shutting_down: AtomicBool,
     host_id: String,
     digests: crate::host::ImageDigests,
+    drain: tokio::sync::watch::Sender<Drain>,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
 }
@@ -334,6 +373,7 @@ impl Service {
         store: SecretStore,
         config: ServiceConfig,
         mut access: tokio::sync::mpsc::Receiver<(kumoba::SandboxId, kumoba::AccessRecord)>,
+        mut exits: tokio::sync::mpsc::UnboundedReceiver<kumoba::SandboxId>,
         dropped: DroppedRecords,
     ) -> ApiResult<Arc<Self>> {
         std::fs::create_dir_all(config.state_dir.join("meta"))?;
@@ -342,28 +382,47 @@ impl Service {
         let access_log = Arc::new(crate::access_log::AccessLog::open(
             config.state_dir.join("access"),
         )?);
+        let events = Arc::new(crate::events::EventLog::open(
+            config.state_dir.join("events"),
+        )?);
         let host_id = crate::host::load_or_create_host_id(&config.state_dir)
             .map_err(|error| ApiError::Status(500, error))?;
         let digests = crate::host::ImageDigests::open(&config.state_dir);
         for path in config.images.values() {
             digests.digest(path);
         }
+        if config.drain.is_on() {
+            config.drain.log("startup");
+        }
+        let drain = tokio::sync::watch::Sender::new(config.drain);
         let service = Arc::new(Self {
             runtime,
             preview_key,
             access_log,
+            events,
             dropped,
             store,
             config,
             public_url: std::sync::RwLock::new(None),
             pairing: std::sync::OnceLock::new(),
             entries: RwLock::new(HashMap::new()),
+            shutting_down: AtomicBool::new(false),
             host_id,
             digests,
+            drain,
             #[cfg(test)]
             copy_gate: RwLock::new(()),
         });
         service.reconcile().await?;
+        let watcher = Arc::downgrade(&service);
+        tokio::spawn(async move {
+            while let Some(id) = exits.recv().await {
+                let Some(service) = watcher.upgrade() else {
+                    return;
+                };
+                tokio::spawn(async move { service.exited(&id.to_string()).await });
+            }
+        });
         let recorder = service.clone();
         tokio::spawn(async move {
             while let Some((id, record)) = access.recv().await {
@@ -383,6 +442,129 @@ impl Service {
             }
         });
         Ok(service)
+    }
+
+    async fn exited(&self, id: &str) {
+        let Ok(entry) = self.entry(id).await else {
+            return;
+        };
+        let mut sandbox = entry.sandbox.lock().await;
+        if let Err(error) = self.observe(&entry, &mut sandbox) {
+            log("exit_observe_failed", id, Some(error.into()));
+        }
+    }
+
+    fn record(&self, event: Event) {
+        self.events.record(event, now_ms());
+    }
+
+    fn observe(&self, entry: &Entry, sandbox: &mut Sandbox) -> kumoba::Result<State> {
+        let state = sandbox.state()?;
+        if state != State::Running && entry.meta.lock().expect("meta lock").running() {
+            let exit = sandbox.take_exit();
+            let reason =
+                entry
+                    .intend(None)
+                    .unwrap_or(if exit.as_ref().is_some_and(kumoba::VmExit::clean) {
+                        StopReason::GuestExit
+                    } else {
+                        StopReason::Crash
+                    });
+            let at = exit.map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
+            self.record_stop(entry, at, reason);
+            entry.stopped_at_ms.store(at, Ordering::SeqCst);
+        }
+        *entry.last_state.lock().expect("state lock") = state;
+        Ok(state)
+    }
+
+    async fn halt(
+        &self,
+        entry: &Entry,
+        sandbox: &mut Sandbox,
+        reason: StopReason,
+    ) -> kumoba::Result<State> {
+        entry.intend(Some(reason));
+        match sandbox.stop().await {
+            Ok(_) => self.stopped(entry, sandbox, reason),
+            Err(error) => {
+                if matches!(self.observe(entry, sandbox), Ok(State::Running)) {
+                    entry.intend(None);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn stopped(
+        &self,
+        entry: &Entry,
+        sandbox: &mut Sandbox,
+        reason: StopReason,
+    ) -> kumoba::Result<State> {
+        entry.intend(None);
+        let at = sandbox
+            .take_exit()
+            .map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
+        self.record_stop(entry, at, reason);
+        entry.stopped_at_ms.store(at, Ordering::SeqCst);
+        self.observe(entry, sandbox)
+    }
+
+    fn record_stop(&self, entry: &Entry, at_ms: u64, reason: StopReason) {
+        self.close_run(&mut entry.meta.lock().expect("meta lock"), at_ms, reason);
+    }
+
+    fn close_run(&self, meta: &mut Meta, at_ms: u64, reason: StopReason) {
+        if !meta.running() {
+            return;
+        }
+        meta.stopped_at_ms = Some(at_ms);
+        if let Err(error) = self.persist(meta) {
+            log("meta_persist_failed", &meta.id, Some(error));
+        }
+        self.record(Event::stopped(&meta.id, meta.labels.clone(), at_ms, reason));
+    }
+
+    fn record_start(&self, entry: &Entry) {
+        entry.intend(None);
+        let mut meta = entry.meta.lock().expect("meta lock");
+        let at_ms = now_ms();
+        meta.started_at_ms = Some(at_ms);
+        meta.stopped_at_ms = None;
+        if let Err(error) = self.persist(&meta) {
+            log("meta_persist_failed", &meta.id, Some(error));
+        }
+        let event = Event::new(EventKind::Started, &meta.id, meta.labels.clone(), at_ms);
+        drop(meta);
+        self.record(event);
+    }
+
+    fn record_deleted(&self, entry: &Entry) {
+        if !entry.deleted.swap(true, Ordering::SeqCst) {
+            self.record_removed(&entry.meta());
+        }
+    }
+
+    fn record_removed(&self, meta: &Meta) {
+        self.record(Event::new(
+            EventKind::Deleted,
+            &meta.id,
+            meta.labels.clone(),
+            now_ms(),
+        ));
+    }
+
+    pub async fn events_page(
+        &self,
+        cursor: Option<crate::events::EventCursor>,
+        limit: usize,
+    ) -> ApiResult<crate::events::Page> {
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || events.page(cursor, limit))
+            .await
+            .map_err(std::io::Error::other)?
+            .map_err(ApiError::from)
     }
 
     async fn labels_of(&self, id: &str) -> BTreeMap<String, String> {
@@ -439,7 +621,33 @@ impl Service {
         Ok(())
     }
 
+    fn align_with_log(&self, meta: &mut Meta, kind: EventKind, at_ms: u64) {
+        let recorded = match (meta.started_at_ms, meta.stopped_at_ms) {
+            (Some(started), None) => started,
+            (_, Some(stopped)) => stopped,
+            (None, None) => 0,
+        };
+        if at_ms <= recorded {
+            return;
+        }
+        match kind {
+            EventKind::Started => {
+                meta.started_at_ms = Some(at_ms);
+                meta.stopped_at_ms = None;
+            }
+            EventKind::Stopped => meta.stopped_at_ms = Some(at_ms),
+            _ => return,
+        }
+        if let Err(error) = self.persist(meta) {
+            log("meta_persist_failed", &meta.id, Some(error));
+        }
+    }
+
     async fn reconcile(&self) -> ApiResult<()> {
+        let logged = self.events.last_runs().unwrap_or_else(|error| {
+            log("event_log_read_failed", "", Some(ApiError::Io(error)));
+            HashMap::new()
+        });
         let mut entries = self.entries.write().await;
         for id in self.runtime.list().await? {
             let key = id.to_string();
@@ -454,7 +662,22 @@ impl Service {
                 }
                 Err(error) => return Err(error.into()),
             };
+            let mut meta = meta;
             let mut sandbox = self.runtime.get(id).await?;
+            if let Some(&(kind, at_ms)) = logged.get(&key) {
+                self.align_with_log(&mut meta, kind, at_ms);
+            }
+            if meta.running() {
+                let started = meta.started_at_ms.unwrap_or(0);
+                let died = sandbox
+                    .worker_log_modified()
+                    .map_or_else(now_ms, |modified| {
+                        crate::access_log::epoch_ms(modified)
+                            .max(started)
+                            .min(now_ms())
+                    });
+                self.close_run(&mut meta, died, StopReason::Crash);
+            }
             if meta.ephemeral {
                 sandbox.delete().await?;
                 match std::fs::remove_file(self.meta_path(&key)) {
@@ -463,6 +686,7 @@ impl Service {
                     }
                     _ => {}
                 }
+                self.record_removed(&meta);
                 log("run_deleted_after_restart", &key, None);
                 continue;
             }
@@ -541,6 +765,8 @@ impl Service {
                 },
             },
             labels: self.config.labels.clone(),
+            draining: self.drain().is_on(),
+            drain_strict: self.drain().is_strict(),
         }
     }
 
@@ -561,8 +787,15 @@ impl Service {
             .ok_or_else(ApiError::not_found)
     }
 
+    fn try_observe(&self, entry: &Entry) -> kumoba::Result<Option<State>> {
+        let Ok(mut sandbox) = entry.sandbox.try_lock() else {
+            return Ok(None);
+        };
+        self.observe(entry, &mut sandbox).map(Some)
+    }
+
     pub fn summary(&self, entry: &Arc<Entry>) -> ApiResult<Summary> {
-        let state = match entry.try_observe()? {
+        let state = match self.try_observe(entry)? {
             Some(state) => state,
             None => entry.last_state(),
         };
@@ -582,20 +815,50 @@ impl Service {
         Ok(config)
     }
 
+    pub fn drain(&self) -> Drain {
+        *self.drain.borrow()
+    }
+
+    pub fn set_drain(&self, drain: Drain) {
+        self.drain.send_replace(drain);
+        drain.log("api");
+    }
+
+    fn admit_new(&self) -> ApiResult<()> {
+        if self.drain().is_on() {
+            return Err(ApiError::draining(DRAINING));
+        }
+        Ok(())
+    }
+
     pub async fn reserve(&self, request: &CreateRequest) -> ApiResult<Reservation> {
         if request.wait_ms > MAX_WAIT_MS {
             return Err(ApiError::bad_request(format!(
                 "waitMs is at most {MAX_WAIT_MS}"
             )));
         }
+        self.admit_lifecycle()?;
+        self.admit_new()?;
         let config = self.sandbox_config(request)?;
-        Ok(self
-            .runtime
-            .reserve(&config, Duration::from_millis(request.wait_ms))
-            .await?)
+        let mut drain = self.drain.subscribe();
+        tokio::select! {
+            reserved = self
+                .runtime
+                .reserve(&config, Duration::from_millis(request.wait_ms)) => Ok(reserved?),
+            _ = drain.wait_for(|drain| drain.is_on()) => Err(ApiError::draining(DRAINING)),
+        }
+    }
+
+    fn admit_lifecycle(&self) -> ApiResult<()> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(ApiError::Status(503, "kumobad is shutting down".into()));
+        }
+        Ok(())
     }
 
     pub async fn create(&self, request: CreateRequest, ephemeral: bool) -> ApiResult<Summary> {
+        self.admit_lifecycle()?;
+        self.admit_new()?;
         let config = self.sandbox_config(&request)?;
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
@@ -610,6 +873,8 @@ impl Service {
             auto_delete_minutes: request.auto_delete_minutes,
             network: request.network,
             created_at_ms: now_ms(),
+            started_at_ms: None,
+            stopped_at_ms: None,
             ephemeral,
         };
         self.persist(&meta)?;
@@ -618,6 +883,12 @@ impl Service {
             .write()
             .await
             .insert(meta.id.clone(), entry.clone());
+        self.record(Event::new(
+            EventKind::Created,
+            &meta.id,
+            meta.labels,
+            meta.created_at_ms,
+        ));
         self.summary(&entry)
     }
 
@@ -685,19 +956,32 @@ impl Service {
     }
 
     async fn boot(&self, id: &str, reservation: Option<Reservation>) -> ApiResult<Summary> {
+        self.admit_lifecycle()?;
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            if sandbox.state()? != State::Running {
+            if self.observe(&entry, &mut sandbox)? != State::Running {
+                self.admit_lifecycle()?;
                 match reservation {
                     Some(reservation) => sandbox.start_reserved(reservation).await?,
+                    None if self.drain().is_strict() => {
+                        return Err(ApiError::draining(
+                            "kumobad is draining strictly and starts no stopped sandboxes",
+                        ));
+                    }
                     None => sandbox.start().await?,
                 }
             }
-            entry.started.store(true, Ordering::SeqCst);
+            if !entry.meta.lock().expect("meta lock").running() {
+                self.record_start(&entry);
+            }
             entry.stopped_at_ms.store(0, Ordering::SeqCst);
             entry.touch();
-            entry.observe(&mut sandbox)?;
+            self.observe(&entry, &mut sandbox)?;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                let _ = self.halt(&entry, &mut sandbox, StopReason::Shutdown).await;
+                self.admit_lifecycle()?;
+            }
         }
         self.summary(&entry)
     }
@@ -706,14 +990,14 @@ impl Service {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            sandbox.stop().await?;
-            entry.stopped_at_ms.store(now_ms(), Ordering::SeqCst);
-            entry.observe(&mut sandbox)?;
+            self.observe(&entry, &mut sandbox)?;
+            self.halt(&entry, &mut sandbox, StopReason::Api).await?;
         }
         self.summary(&entry)
     }
 
     async fn forget(&self, id: &str, entry: &Entry) {
+        self.record_deleted(entry);
         let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
         for (secret, _) in secrets.into_values() {
             let _ = self.store.delete(secret);
@@ -724,7 +1008,14 @@ impl Service {
 
     pub async fn delete(&self, id: &str) -> ApiResult<()> {
         let entry = self.entry(id).await?;
-        entry.sandbox.lock().await.delete().await?;
+        {
+            let mut sandbox = entry.sandbox.lock().await;
+            if self.observe(&entry, &mut sandbox)? == State::Running {
+                self.halt(&entry, &mut sandbox, StopReason::Api).await?;
+            }
+            sandbox.delete().await?;
+        }
+        self.record_deleted(&entry);
         let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
         for (secret, _) in secrets.into_values() {
             self.store.delete(secret)?;
@@ -910,6 +1201,10 @@ impl Service {
         {
             log("access_log_prune_failed", "", Some(ApiError::Io(error)));
         }
+        self.events.flush_dropped(now_ms());
+        if let Err(error) = self.events.prune(now_ms()) {
+            log("event_log_prune_failed", "", Some(ApiError::Io(error)));
+        }
         let entries: Vec<(String, Arc<Entry>)> = self
             .entries
             .read()
@@ -920,7 +1215,7 @@ impl Service {
         let now = now_ms();
         for (id, entry) in entries {
             let meta = entry.meta();
-            let Ok(Some(state)) = entry.try_observe() else {
+            let Ok(Some(state)) = self.try_observe(&entry) else {
                 continue;
             };
             match reap_action(state, &meta, entry.snapshot(), now) {
@@ -928,15 +1223,11 @@ impl Service {
                     let Ok(mut sandbox) = entry.sandbox.try_lock() else {
                         continue;
                     };
-                    if matches!(sandbox.state(), Ok(State::Running))
+                    if matches!(self.observe(&entry, &mut sandbox), Ok(State::Running))
                         && reap_action(State::Running, &meta, entry.snapshot(), now_ms())
                             == Some(ReapAction::Stop)
                     {
-                        let result = sandbox.stop().await;
-                        if result.is_ok() {
-                            entry.stopped_at_ms.store(now_ms(), Ordering::SeqCst);
-                            let _ = entry.observe(&mut sandbox);
-                        }
+                        let result = self.halt(&entry, &mut sandbox, StopReason::AutoStop).await;
                         log("auto_stop", &id, result.err().map(ApiError::from));
                     }
                     continue;
@@ -965,14 +1256,29 @@ impl Service {
         }
     }
 
-    pub async fn stop_all(&self) {
+    pub async fn stop_all(self: &Arc<Self>) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
+        let slots = Arc::new(Semaphore::new(SHUTDOWN_PARALLEL));
+        let mut stops = tokio::task::JoinSet::new();
         for entry in entries {
-            let _ = tokio::time::timeout(Duration::from_secs(15), async {
-                entry.sandbox.lock().await.stop().await
-            })
-            .await;
+            let service = self.clone();
+            let slots = slots.clone();
+            stops.spawn(async move {
+                let _slot = slots.acquire_owned().await;
+                let _ = tokio::time::timeout(SHUTDOWN_STOP, async {
+                    let mut sandbox = entry.sandbox.lock().await;
+                    if matches!(service.observe(&entry, &mut sandbox), Ok(State::Running)) {
+                        let _ = service
+                            .halt(&entry, &mut sandbox, StopReason::Shutdown)
+                            .await;
+                    }
+                })
+                .await;
+                service.record_stop(&entry, now_ms(), StopReason::Shutdown);
+            });
         }
+        while stops.join_next().await.is_some() {}
     }
 }
 
@@ -1108,6 +1414,8 @@ mod tests {
             auto_delete_minutes,
             network: crate::model::NetworkSpec::default(),
             created_at_ms: 0,
+            started_at_ms: None,
+            stopped_at_ms: None,
             ephemeral: false,
         }
     }
@@ -1116,27 +1424,7 @@ mod tests {
         EntrySnapshot {
             activity_ms,
             stopped_at_ms,
-            started: false,
             operations,
-        }
-    }
-
-    fn tick(
-        state: State,
-        meta: &Meta,
-        snapshot: &mut EntrySnapshot,
-        now_ms: u64,
-    ) -> Option<ReapAction> {
-        if let Some(stamp) = exit_stamp(state, *snapshot, now_ms) {
-            snapshot.stopped_at_ms = stamp;
-        }
-        reap_action(state, meta, *snapshot, now_ms)
-    }
-
-    fn started() -> EntrySnapshot {
-        EntrySnapshot {
-            started: true,
-            ..snapshot(0, 0, 0)
         }
     }
 
@@ -1190,8 +1478,10 @@ mod tests {
                 view: root.join("kumoba-view"),
                 max_running_source: crate::max_running::Source::Fixed,
                 labels: BTreeMap::new(),
+                drain: Drain::Off,
             },
             receiver,
+            tokio::sync::mpsc::unbounded_channel().1,
             DroppedRecords::default(),
         )
         .await
@@ -1389,60 +1679,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_sandbox_that_exits_on_its_own_is_deleted_after_its_limit() {
-        let m = meta(0, Some(30));
-        let mut entry = started();
-        assert_eq!(tick(State::Running, &m, &mut entry, MINUTE), None);
-        assert_eq!(tick(State::Stopped, &m, &mut entry, 2 * MINUTE), None);
-        assert_eq!(tick(State::Stopped, &m, &mut entry, 31 * MINUTE), None);
-        assert_eq!(
-            tick(State::Stopped, &m, &mut entry, 32 * MINUTE),
-            Some(ReapAction::Delete)
-        );
-    }
-
-    #[test]
-    fn the_exit_time_is_recorded_once_per_run_and_only_after_a_start() {
-        let mut never_started = snapshot(0, 0, 0);
-        let m = meta(0, Some(30));
-        assert_eq!(tick(State::Stopped, &m, &mut never_started, u64::MAX), None);
-        assert_eq!(never_started.stopped_at_ms, 0);
-
-        let mut entry = started();
-        tick(State::Stopped, &m, &mut entry, 2 * MINUTE);
-        tick(State::Stopped, &m, &mut entry, 10 * MINUTE);
-        assert_eq!(entry.stopped_at_ms, 2 * MINUTE);
-
-        entry.stopped_at_ms = 0;
-        tick(State::Running, &m, &mut entry, 20 * MINUTE);
-        assert_eq!(entry.stopped_at_ms, 0);
-        tick(State::Stopped, &m, &mut entry, 40 * MINUTE);
-        assert_eq!(entry.stopped_at_ms, 40 * MINUTE);
-        assert_eq!(tick(State::Stopped, &m, &mut entry, 69 * MINUTE), None);
-        assert_eq!(
-            tick(State::Stopped, &m, &mut entry, 70 * MINUTE),
-            Some(ReapAction::Delete)
-        );
-
-        let mut stopped_by_hand = EntrySnapshot {
-            stopped_at_ms: 5 * MINUTE,
-            ..started()
-        };
-        tick(State::Stopped, &m, &mut stopped_by_hand, 50 * MINUTE);
-        assert_eq!(stopped_by_hand.stopped_at_ms, 5 * MINUTE);
-
-        let mut kept = started();
-        let keep = meta(0, None);
-        assert_eq!(tick(State::Stopped, &keep, &mut kept, 3 * MINUTE), None);
-        assert_eq!(kept.stopped_at_ms, 3 * MINUTE);
-        assert_eq!(tick(State::Stopped, &keep, &mut kept, u64::MAX), None);
-
-        let mut deleted = started();
-        tick(State::Deleted, &m, &mut deleted, 3 * MINUTE);
-        assert_eq!(deleted.stopped_at_ms, 0);
-    }
-
     fn listed(id: &str, created_at_ms: u64) -> Summary {
         Summary {
             meta: Meta {
@@ -1495,5 +1731,455 @@ mod tests {
             (vec!["x", "y", "z", "old"], false)
         );
         assert_eq!(ids(&newest_first(all, 2)), (vec!["x", "y"], true));
+    }
+
+    fn feed(events: &[Event]) -> Vec<(EventKind, &str, Option<StopReason>)> {
+        events
+            .iter()
+            .map(|event| (event.kind, event.sandbox_id.as_str(), event.reason))
+            .collect()
+    }
+
+    async fn all_events(service: &Service) -> Vec<Event> {
+        service.events_page(None, 1000).await.unwrap().events
+    }
+
+    async fn created(service: &Service, body: &str) -> String {
+        service
+            .create(serde_json::from_str(body).unwrap(), false)
+            .await
+            .unwrap()
+            .meta
+            .id
+    }
+
+    const BLOCKED: &str =
+        r#"{"image":"default","labels":{"team":"a"},"network":{"mode":"blocked"}}"#;
+
+    #[tokio::test]
+    async fn an_auto_stopped_and_auto_deleted_sandbox_keeps_its_exact_times_in_the_feed() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let id = created(
+            &service,
+            r#"{"image":"default","labels":{"team":"a"},"autoStopMinutes":1,"autoDeleteMinutes":0,"network":{"mode":"blocked"}}"#,
+        )
+        .await;
+        let before_start = now_ms();
+        assert_eq!(service.start(&id).await.unwrap().state, "started");
+        let after_start = now_ms();
+        let entry = service.entry(&id).await.unwrap();
+        entry.activity_ms.store(0, Ordering::SeqCst);
+        let before_stop = now_ms();
+        service.reap().await;
+        let after_stop = now_ms();
+        let summary = service.summary(&entry).unwrap();
+        assert_eq!(summary.state, "stopped");
+        let stopped_at = summary
+            .meta
+            .stopped_at_ms
+            .expect("a stopped sandbox has a stop time");
+        assert!((before_stop..=after_stop).contains(&stopped_at));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while service.entry(&id).await.is_ok() {
+            assert!(tokio::time::Instant::now() < deadline, "never auto-deleted");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            service.reap().await;
+        }
+        let after_delete = now_ms();
+
+        service.events.prune(now_ms() + 24 * 3_600_000).unwrap();
+        let events = all_events(&service).await;
+        assert_eq!(
+            feed(&events),
+            [
+                (EventKind::Created, id.as_str(), None),
+                (EventKind::Started, id.as_str(), None),
+                (EventKind::Stopped, id.as_str(), Some(StopReason::AutoStop)),
+                (EventKind::Deleted, id.as_str(), None),
+            ]
+        );
+        let labels = BTreeMap::from([("team".to_string(), "a".to_string())]);
+        assert!(events.iter().all(|event| event.labels == labels));
+        assert!((before_start..=after_start).contains(&events[1].at_ms));
+        assert_eq!(events[2].at_ms, stopped_at);
+        assert!((after_stop..=after_delete).contains(&events[3].at_ms));
+    }
+
+    async fn next_event(service: &Service, seen: usize) -> Event {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = all_events(service).await;
+            if events.len() > seen {
+                return events[seen].clone();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no event arrived");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vm_that_ends_on_its_own_is_recorded_when_the_worker_exits() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let id = created(&service, BLOCKED).await;
+        for (code, reason) in [(0, StopReason::GuestExit), (125, StopReason::Crash)] {
+            service.start(&id).await.unwrap();
+            let seen = all_events(&service).await.len();
+            let ended = now_ms();
+            daemon.end_last_boot(code);
+            let event = next_event(&service, seen).await;
+            let recorded = now_ms();
+            assert_eq!(
+                (event.kind, event.reason),
+                (EventKind::Stopped, Some(reason))
+            );
+            assert!(
+                (ended..=recorded).contains(&event.at_ms),
+                "stamped at {} for an exit between {ended} and {recorded}",
+                event.at_ms
+            );
+            let entry = service.entry(&id).await.unwrap();
+            assert_eq!(entry.meta().stopped_at_ms, Some(event.at_ms));
+            assert_eq!(entry.snapshot().stopped_at_ms, event.at_ms);
+        }
+        service.stop(&id).await.unwrap();
+        assert_eq!(all_events(&service).await.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_failed_boot_records_no_run() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, id) = booting_service(root.path(), Duration::from_millis(200)).await;
+        assert!(service.start(&id).await.is_err());
+        service.stop(&id).await.unwrap();
+        assert_eq!(
+            feed(&all_events(&service).await),
+            [(EventKind::Created, id.as_str(), None)]
+        );
+        assert_eq!(service.entry(&id).await.unwrap().meta().stopped_at_ms, None);
+    }
+
+    async fn shut(runtime: &Runtime, old: Arc<Service>) {
+        let ids = runtime.list().await.unwrap();
+        drop(old);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        for id in ids {
+            while runtime.get(id).await.is_err() {
+                assert!(tokio::time::Instant::now() < deadline, "{id} stayed locked");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    async fn reopen(
+        daemon: &crate::testing::Daemon,
+        runtime: &Runtime,
+        old: Arc<Service>,
+    ) -> Arc<Service> {
+        shut(runtime, old).await;
+        daemon.service(runtime.clone()).await
+    }
+
+    fn forget_on_disk(daemon: &crate::testing::Daemon, id: &str, field: &str) {
+        let path = daemon.meta_dir().join(format!("{id}.json"));
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(meta.as_object_mut().unwrap().remove(field).is_some());
+        std::fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_times_survive_a_restart_and_a_lost_daemon_closes_its_runs() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime.clone()).await;
+        let stopped = created(&service, BLOCKED).await;
+        let running = created(&service, BLOCKED).await;
+        let unsaved = created(&service, BLOCKED).await;
+        let idle = created(&service, BLOCKED).await;
+        service.start(&stopped).await.unwrap();
+        let stopped_at = service
+            .stop(&stopped)
+            .await
+            .unwrap()
+            .meta
+            .stopped_at_ms
+            .unwrap();
+        let started_at = service
+            .start(&running)
+            .await
+            .unwrap()
+            .meta
+            .started_at_ms
+            .unwrap();
+        service.start(&unsaved).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shut(&runtime, service).await;
+        let died = started_at + (now_ms() - started_at) / 2;
+        std::fs::File::options()
+            .write(true)
+            .open(
+                daemon
+                    .state_dir()
+                    .join("sandboxes")
+                    .join(&running)
+                    .join("worker.log"),
+            )
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(died))
+            .unwrap();
+        forget_on_disk(&daemon, &stopped, "stoppedAtMs");
+        forget_on_disk(&daemon, &unsaved, "startedAtMs");
+        let service = daemon.service(runtime.clone()).await;
+        let after_restart = now_ms();
+
+        let summary = |id: &str| {
+            let service = service.clone();
+            let id = id.to_string();
+            async move {
+                let entry = service.entry(&id).await.unwrap();
+                serde_json::to_value(service.summary(&entry).unwrap()).unwrap()
+            }
+        };
+        let kept = summary(&stopped).await;
+        assert_eq!(kept["state"], "stopped");
+        assert_eq!(kept["stoppedAtMs"], stopped_at);
+        assert_eq!(summary(&running).await["stoppedAtMs"], died);
+        let unsaved_at = summary(&unsaved).await["stoppedAtMs"].as_u64().unwrap();
+        assert!(unsaved_at <= after_restart);
+        assert!(summary(&idle).await.get("stoppedAtMs").is_none());
+
+        let events = all_events(&service).await;
+        let mut stops: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == EventKind::Stopped)
+            .map(|event| (event.sandbox_id.as_str(), event.reason, event.at_ms))
+            .collect();
+        let mut expected = vec![
+            (stopped.as_str(), Some(StopReason::Api), stopped_at),
+            (running.as_str(), Some(StopReason::Crash), died),
+            (unsaved.as_str(), Some(StopReason::Crash), unsaved_at),
+        ];
+        stops.sort_by(|left, right| left.0.cmp(right.0));
+        expected.sort_by(|left, right| left.0.cmp(right.0));
+        assert_eq!(stops, expected);
+        let unsaved_start = events
+            .iter()
+            .find(|event| event.sandbox_id == unsaved && event.kind == EventKind::Started)
+            .unwrap();
+        assert_eq!(unsaved_at, unsaved_start.at_ms);
+        let service = reopen(&daemon, &runtime, service).await;
+        assert_eq!(all_events(&service).await, events);
+    }
+
+    #[tokio::test]
+    async fn a_run_sandbox_left_by_a_restart_is_stopped_and_deleted_in_the_feed() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime.clone()).await;
+        let id = service
+            .create(serde_json::from_str(BLOCKED).unwrap(), true)
+            .await
+            .unwrap()
+            .meta
+            .id;
+        service.start(&id).await.unwrap();
+        let service = reopen(&daemon, &runtime, service).await;
+        assert!(service.entry(&id).await.is_err());
+        assert_eq!(
+            feed(&all_events(&service).await),
+            [
+                (EventKind::Created, id.as_str(), None),
+                (EventKind::Started, id.as_str(), None),
+                (EventKind::Stopped, id.as_str(), Some(StopReason::Crash)),
+                (EventKind::Deleted, id.as_str(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_or_failing_api_stop_is_still_recorded_as_api() {
+        use std::os::unix::fs::PermissionsExt;
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let id = created(&service, BLOCKED).await;
+        service.start(&id).await.unwrap();
+        let seen = all_events(&service).await.len();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), service.stop(&id))
+                .await
+                .is_err()
+        );
+        let event = next_event(&service, seen).await;
+        assert_eq!(
+            (event.kind, event.reason),
+            (EventKind::Stopped, Some(StopReason::Api))
+        );
+
+        service.start(&id).await.unwrap();
+        let directory = daemon.state_dir().join("sandboxes").join(&id);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = service.stop(&id).await;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err());
+        let events = all_events(&service).await;
+        assert_eq!(
+            feed(&events[seen + 1..]),
+            [
+                (EventKind::Started, id.as_str(), None),
+                (EventKind::Stopped, id.as_str(), Some(StopReason::Api)),
+            ]
+        );
+        service.start(&id).await.unwrap();
+        let seen = all_events(&service).await.len();
+        daemon.end_last_boot(0);
+        let event = next_event(&service, seen).await;
+        assert_eq!(event.reason, Some(StopReason::GuestExit));
+    }
+
+    #[tokio::test]
+    async fn an_exit_seen_late_keeps_the_time_the_worker_ended() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        daemon.ignore_exits();
+        let service = daemon.service(runtime.clone()).await;
+        let late = created(&service, BLOCKED).await;
+        let before_shutdown = created(&service, BLOCKED).await;
+        service.start(&late).await.unwrap();
+        daemon.end_last_boot(0);
+        let ended = daemon.until_last_boot_ended().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let entry = service.entry(&late).await.unwrap();
+        assert_eq!(service.summary(&entry).unwrap().state, "stopped");
+        let stop = all_events(&service).await.pop().unwrap();
+        assert_eq!(
+            (stop.kind, stop.reason),
+            (EventKind::Stopped, Some(StopReason::GuestExit))
+        );
+        assert!(stop.at_ms <= ended, "{} after {ended}", stop.at_ms);
+
+        service.start(&before_shutdown).await.unwrap();
+        daemon.end_last_boot(0);
+        daemon.until_last_boot_ended().await;
+        service.stop_all().await;
+        let stop = all_events(&service).await.pop().unwrap();
+        assert_eq!(
+            (stop.sandbox_id.as_str(), stop.reason),
+            (before_shutdown.as_str(), Some(StopReason::GuestExit))
+        );
+        for result in [
+            service.start(&late).await.err(),
+            service
+                .create(serde_json::from_str(BLOCKED).unwrap(), false)
+                .await
+                .err(),
+        ] {
+            assert_eq!(result.map(|error| error.status()), Some(503));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_run_does_not_report_the_previous_runs_exit() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        let mut sandbox = runtime
+            .create(SandboxConfig::new(daemon.image()))
+            .await
+            .unwrap();
+        sandbox.start().await.unwrap();
+        daemon.end_last_boot(0);
+        daemon.until_last_boot_ended().await;
+        assert_eq!(sandbox.state().unwrap(), State::Stopped);
+        sandbox.start().await.unwrap();
+        assert!(sandbox.take_exit().is_none());
+        sandbox.stop().await.unwrap();
+        assert!(sandbox.take_exit().is_some_and(|exit| exit.clean()));
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_records_a_stop_for_every_running_sandbox() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let first = created(&service, BLOCKED).await;
+        let second = created(&service, BLOCKED).await;
+        let idle = created(&service, BLOCKED).await;
+        service.start(&first).await.unwrap();
+        service.start(&second).await.unwrap();
+        let before = now_ms();
+        service.stop_all().await;
+        let after = now_ms();
+        let mut stops: Vec<_> = all_events(&service)
+            .await
+            .into_iter()
+            .filter(|event| event.kind == EventKind::Stopped)
+            .map(|event| {
+                assert!((before..=after).contains(&event.at_ms));
+                (event.sandbox_id, event.reason)
+            })
+            .collect();
+        stops.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut expected = vec![
+            (first, Some(StopReason::Shutdown)),
+            (second, Some(StopReason::Shutdown)),
+        ];
+        expected.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(stops, expected);
+        assert!(
+            service
+                .entry(&idle)
+                .await
+                .unwrap()
+                .meta()
+                .stopped_at_ms
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn racing_deletes_record_one_deletion() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let id = created(&service, BLOCKED).await;
+        let entry = service.entry(&id).await.unwrap();
+        let held = entry.sandbox.lock().await;
+        let deletes: Vec<_> = (0..2)
+            .map(|_| {
+                let service = service.clone();
+                let id = id.clone();
+                tokio::spawn(async move { service.delete(&id).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+        for delete in deletes {
+            let _ = delete.await.unwrap();
+        }
+        service.reap().await;
+        assert_eq!(
+            feed(&all_events(&service).await),
+            [
+                (EventKind::Created, id.as_str(), None),
+                (EventKind::Deleted, id.as_str(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_running_sandbox_records_its_stop_then_its_deletion() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let id = created(&service, BLOCKED).await;
+        service.start(&id).await.unwrap();
+        service.delete(&id).await.unwrap();
+        assert_eq!(
+            feed(&all_events(&service).await),
+            [
+                (EventKind::Created, id.as_str(), None),
+                (EventKind::Started, id.as_str(), None),
+                (EventKind::Stopped, id.as_str(), Some(StopReason::Api)),
+                (EventKind::Deleted, id.as_str(), None),
+            ]
+        );
     }
 }
