@@ -134,11 +134,9 @@ async fn restore_partial_copy_error_removes_staging_and_allows_retry() -> Result
     );
 
     let mut restored = runtime.restore_image(&image).await?;
-    let restored_directory = parent.join(restored.id().to_string());
-    assert_eq!(
-        std::fs::read(restored_directory.join("root.raw"))?,
-        SOURCE_BYTES
-    );
+    let check = restored.snapshot().await?;
+    assert_eq!(std::fs::read(check.path().join("root.raw"))?, SOURCE_BYTES);
+    runtime.delete_snapshot(&check).await?;
     let mut expected = before.clone();
     expected.push(restored.id().to_string().into());
     expected.sort();

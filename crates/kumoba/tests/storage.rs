@@ -107,7 +107,11 @@ async fn old_protocol_disks_are_rejected_explicitly() -> Result<(), Box<dyn std:
     assert!(
         matches!(runtime.get(id).await, Err(Error::InvalidInput(message)) if message.contains("rebuilt image"))
     );
-    assert!(path.parent().unwrap().join("root.raw").exists());
+    assert!(
+        ["root.raw", "root.qcow2"]
+            .iter()
+            .any(|disk| path.parent().unwrap().join(disk).exists())
+    );
     Ok(())
 }
 

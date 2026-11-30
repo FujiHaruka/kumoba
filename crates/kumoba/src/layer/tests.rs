@@ -364,7 +364,12 @@ fn qemu_img_accepts_the_layer() {
 }
 
 const TORTURE_DIR: &str = "KUMOBA_LAYER_TORTURE_DIR";
-const TORTURE_SIZE: u64 = 256 * MIB;
+const TORTURE_SIZE: u64 = 1536 * MIB;
+const TORTURE_FROM: u64 = 128 * MIB;
+
+fn torture_offset(round: u64, write: u64) -> u64 {
+    (write * 7919 + round * 131) * CLUSTER % (TORTURE_SIZE - TORTURE_FROM) + TORTURE_FROM
+}
 
 #[test]
 fn torture_child() {
@@ -382,18 +387,27 @@ fn torture_child() {
         .unwrap();
     disk.flush().unwrap();
     println!("flushed");
-    let mut written = 0u64;
+    let mut discards = 0u64;
+    let mut write = 0u64;
     loop {
-        let offset =
-            (written * 7919 * CLUSTER + round * CLUSTER) % (TORTURE_SIZE - 128 * MIB) + 128 * MIB;
-        disk.write(&[0x22u8; 65536][..], offset).unwrap();
-        written += 1;
-        if written == 64 {
-            println!("unflushed");
+        let offset = torture_offset(round, write);
+        if write.is_multiple_of(5) {
+            disk.write(&[0x33u8; 4096][..], offset + 8192).unwrap();
+        } else {
+            disk.write(&[0x22u8; 65536][..], offset).unwrap();
         }
-        if written.is_multiple_of(512) {
-            disk.discard_to_any(offset, CLUSTER).unwrap();
+        if write >= 2 && write.is_multiple_of(3) {
+            disk.discard_to_any(torture_offset(round, write - 2), CLUSTER)
+                .unwrap();
+            discards += 1;
         }
+        if write.is_multiple_of(32) {
+            disk.flush().unwrap();
+        }
+        if write == 96 {
+            println!("unflushed {discards}");
+        }
+        write += 1;
     }
 }
 
@@ -410,7 +424,9 @@ fn killed_writers_never_corrupt_a_repaired_layer() {
     let fixture = fixture(TORTURE_SIZE);
     let dir = fixture.layer.parent().unwrap().to_path_buf();
     let exe = std::env::current_exe().unwrap();
-    for round in 0..8u64 {
+    let rounds: u64 =
+        std::env::var("KUMOBA_LAYER_TORTURE_ROUNDS").map_or(8, |rounds| rounds.parse().unwrap());
+    for round in 0..rounds {
         let mut child = Child(
             std::process::Command::new(&exe)
                 .args(["--exact", "layer::tests::torture_child", "--nocapture"])
@@ -423,13 +439,20 @@ fn killed_writers_never_corrupt_a_repaired_layer() {
         );
         let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
         let mut seen = Vec::new();
-        while !seen.iter().any(|line: &String| line.contains("unflushed")) {
+        let discards = loop {
             match lines.next() {
-                Some(line) => seen.push(line.unwrap()),
+                Some(line) => {
+                    let line = line.unwrap();
+                    if let Some(count) = line.split("unflushed ").nth(1) {
+                        break count.trim().parse::<u64>().unwrap();
+                    }
+                    seen.push(line);
+                }
                 None => panic!("writer died in round {round}: {seen:?}"),
             }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(round * 3));
+        };
+        assert!(discards > 0);
+        std::thread::sleep(std::time::Duration::from_millis(round % 8 * 3));
         drop(child);
         repair(&fixture.layer, &fixture.base).unwrap();
         let disk = open(&fixture.layer, false);

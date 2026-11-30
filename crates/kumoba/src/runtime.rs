@@ -363,16 +363,28 @@ impl Runtime {
     pub async fn prepare_base(&self, image: &Path) -> Result<()> {
         let inner = self.inner.clone();
         let image = image.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let source = std::fs::canonicalize(&image)?;
-            if !inner.uses_bases() || is_machine(&source) || inner.pinned(&source) {
-                return Ok(());
-            }
-            inner
-                .bases
-                .with_base(&source, crate::disk_copy::copy_disk, |_| Ok(()))
-        })
-        .await?
+        let (done, result) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("kumoba-base".into())
+            .spawn(move || {
+                let prepared =
+                    std::fs::canonicalize(&image)
+                        .map_err(Error::from)
+                        .and_then(|source| {
+                            if !inner.uses_bases() || is_machine(&source) || inner.pinned(&source) {
+                                return Ok(());
+                            }
+                            inner
+                                .bases
+                                .with_base(&source, crate::disk_copy::copy_disk, |_| Ok(()))
+                        });
+                let _ = done.send(prepared);
+            })?;
+        result.await.map_err(|_| {
+            Error::Io(std::io::Error::other(
+                "preparing the shared disk stopped unexpectedly",
+            ))
+        })?
     }
 
     pub fn capacity(&self) -> Capacity {

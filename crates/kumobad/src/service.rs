@@ -333,6 +333,7 @@ pub struct ServiceConfig {
     pub max_running_source: crate::max_running::Source,
     pub labels: BTreeMap<String, String>,
     pub drain: Drain,
+    pub warm_reserve: u64,
 }
 
 const LIVE_SOCKET: &str = "live.sock";
@@ -441,7 +442,7 @@ impl Service {
         let warmer = crate::warm::Warmer::start(
             runtime.clone(),
             config.state_dir.clone(),
-            crate::warm::RESERVE_BYTES,
+            config.warm_reserve,
         );
         for path in config.images.values() {
             digests.digest(path);
@@ -1602,6 +1603,7 @@ mod tests {
                 max_running_source: crate::max_running::Source::Fixed,
                 labels: BTreeMap::new(),
                 drain: Drain::Off,
+                warm_reserve: 0,
             },
             receiver,
             tokio::sync::mpsc::unbounded_channel().1,
