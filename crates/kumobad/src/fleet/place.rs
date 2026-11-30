@@ -319,6 +319,11 @@ pub async fn create(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !start || remaining.is_zero() {
+            if outcome.status() == 429 {
+                fleet
+                    .refused
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return Err(outcome);
         }
         tokio::time::sleep(remaining.min(retry)).await;

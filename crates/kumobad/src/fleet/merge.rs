@@ -484,3 +484,168 @@ pub async fn delete_secrets(
         }),
     ))
 }
+
+const SCRAPE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const SCRAPE_LIMIT: usize = 4 << 20;
+const SCRAPE_TOTAL: usize = 32 << 20;
+
+async fn scrape(
+    host: &Host,
+    after: u32,
+    budget: Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<Vec<u8>, String> {
+    use http_body_util::BodyExt;
+    use std::sync::atomic::Ordering;
+    let upstream = host.upstream(after).map_err(|error| error.to_string())?;
+    let request = Request::get("/metrics")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .map_err(|error| error.to_string())?;
+    tokio::time::timeout(SCRAPE_TIMEOUT, async {
+        let response = upstream
+            .send(request)
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.status() != 200 {
+            return Err(format!("/metrics answered {}", response.status()));
+        }
+        let plain = response
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/plain"));
+        if !plain {
+            return Err("/metrics is not text/plain".into());
+        }
+        let mut body = response.into_body();
+        let mut collected = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|error| error.to_string())?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let spent = budget.fetch_add(data.len(), Ordering::Relaxed) + data.len();
+            if collected.len() + data.len() > SCRAPE_LIMIT || spent > SCRAPE_TOTAL {
+                return Err("/metrics is too large".into());
+            }
+            collected.extend_from_slice(&data);
+        }
+        Ok(collected)
+    })
+    .await
+    .map_err(|_| "/metrics did not answer in time".to_string())?
+}
+
+pub async fn metrics(fleet: &Fleet) -> Response<Body> {
+    use crate::metrics::{Kind, Relayed, Text};
+    let hosts = fleet.registry.hosts().to_vec();
+    let budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answers: BTreeMap<String, Result<Vec<u8>, String>> =
+        each(fleet, reachable(fleet), |host, reach| {
+            let budget = budget.clone();
+            Box::pin(async move { scrape(&host, reach.after, budget).await })
+        })
+        .await
+        .into_iter()
+        .map(|(host, answer)| (host.record.host_id.clone(), answer))
+        .collect();
+    let mut relayed = Relayed::default();
+    let mut read = std::collections::BTreeSet::new();
+    for (host_id, answer) in &answers {
+        let added = answer
+            .as_ref()
+            .map_err(String::clone)
+            .and_then(|bytes| std::str::from_utf8(bytes).map_err(|error| error.to_string()))
+            .and_then(|text| relayed.add(text, host_id));
+        if added.is_ok() {
+            read.insert(host_id.as_str());
+        }
+    }
+    let mut text = Text::default();
+    text.family(
+        "kumobad_fleet_info",
+        Kind::Gauge,
+        "Always 1; the label names this fleet's version",
+    );
+    text.sample(
+        "kumobad_fleet_info",
+        &[("version", super::health::VERSION)],
+        1,
+    );
+    let name = "kumobad_fleet_host_state";
+    text.family(
+        name,
+        Kind::Gauge,
+        "1 for each host's current state: active, draining, unhealthy or refused",
+    );
+    for host in &hosts {
+        let state = host.state(fleet.unhealthy_after);
+        for (candidate, label) in [
+            (State::Active, "active"),
+            (State::Draining, "draining"),
+            (State::Unhealthy, "unhealthy"),
+            (State::Refused, "refused"),
+        ] {
+            text.sample(
+                name,
+                &[("host", &host.record.host_id), ("state", label)],
+                u8::from(state == candidate),
+            );
+        }
+    }
+    let polled: Vec<(Arc<Host>, Value)> = reachable(fleet)
+        .into_iter()
+        .filter_map(|host| {
+            let capacity = host.status().capacity?;
+            Some((host, capacity))
+        })
+        .collect();
+    for (name, field, help) in [
+        (
+            "kumobad_fleet_host_running",
+            "running",
+            "Running slots in use on each active or draining host, as of its last health check",
+        ),
+        (
+            "kumobad_fleet_host_max_running",
+            "maxRunning",
+            "Running slots each active or draining host has, as of its last health check",
+        ),
+        (
+            "kumobad_fleet_host_draining",
+            "draining",
+            "1 while an active or draining host reports a drain, as of its last health check",
+        ),
+    ] {
+        text.family(name, Kind::Gauge, help);
+        for (host, capacity) in &polled {
+            let value = capacity[field]
+                .as_u64()
+                .or_else(|| capacity[field].as_bool().map(u64::from))
+                .unwrap_or(0);
+            text.sample(name, &[("host", &host.record.host_id)], value);
+        }
+    }
+    let name = "kumobad_fleet_host_metrics_up";
+    text.family(
+        name,
+        Kind::Gauge,
+        "1 when the fleet read the host's own /metrics for this scrape",
+    );
+    for host in &hosts {
+        let up = read.contains(host.record.host_id.as_str());
+        text.sample(name, &[("host", &host.record.host_id)], u8::from(up));
+    }
+    let name = "kumobad_fleet_capacity_refusals_total";
+    text.family(
+        name,
+        Kind::Counter,
+        "Requests the fleet answered 429 capacity because no host had a free slot",
+    );
+    text.sample(
+        name,
+        &[],
+        fleet.refused.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    relayed.write(&mut text);
+    crate::metrics::response(text)
+}

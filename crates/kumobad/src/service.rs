@@ -3,6 +3,7 @@ use crate::model::{
     CreateRequest, MAX_WAIT_MS, Meta, NetworkMode, SecretSpec, Summary, UpdateRequest,
     check_label_keys, labels_match,
 };
+use crate::stderr::Level;
 use kumoba::{
     EgressEndpoint, HttpConnectPolicy, Network, Reservation, Runtime, Sandbox, SandboxConfig,
     SecretId, SecretStore, SecretValue, State,
@@ -112,14 +113,15 @@ impl Drain {
     }
 
     fn log(self, source: &str) {
-        let line = serde_json::json!({
-            "type": "kumobad",
-            "event": "drain",
-            "draining": self.is_on(),
-            "strict": self.is_strict(),
-            "source": source,
-        });
-        eprintln!("{line}");
+        crate::stderr::event(
+            Level::Info,
+            "drain",
+            serde_json::json!({
+                "draining": self.is_on(),
+                "strict": self.is_strict(),
+                "source": source,
+            }),
+        );
     }
 }
 
@@ -388,6 +390,7 @@ pub struct Service {
     host_id: String,
     digests: crate::host::ImageDigests,
     drain: tokio::sync::watch::Sender<Drain>,
+    pub metrics: crate::metrics::Metrics,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
 }
@@ -464,6 +467,7 @@ impl Service {
             host_id,
             digests,
             drain,
+            metrics: crate::metrics::Metrics::default(),
             #[cfg(test)]
             copy_gate: RwLock::new(()),
         });
@@ -510,6 +514,7 @@ impl Service {
     }
 
     fn record(&self, event: Event) {
+        self.metrics.record(&event);
         self.events.record(event, now_ms());
     }
 
@@ -804,6 +809,10 @@ impl Service {
             .map(|base| format!("{base}{path}"))
     }
 
+    pub fn state_dir(&self) -> &std::path::Path {
+        &self.config.state_dir
+    }
+
     pub fn max_running_source(&self) -> crate::max_running::Source {
         self.config.max_running_source
     }
@@ -871,6 +880,26 @@ impl Service {
             return Ok(None);
         };
         self.observe(entry, &mut sandbox).map(Some)
+    }
+
+    pub async fn tally(&self) -> crate::metrics::Tally {
+        let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
+        let mut tally = crate::metrics::Tally::default();
+        for entry in entries {
+            let state = match self.try_observe(&entry) {
+                Ok(Some(state)) => state,
+                Ok(None) => entry.last_state(),
+                Err(_) => continue,
+            };
+            match state {
+                State::Running => tally.running += 1,
+                State::Stopped => tally.stopped += 1,
+                State::Deleted => continue,
+            }
+            tally.operations += entry.operations.load(Ordering::SeqCst);
+            tally.previews += entry.previews.load(Ordering::SeqCst);
+        }
+        tally
     }
 
     pub fn summary(&self, entry: &Arc<Entry>) -> ApiResult<Summary> {
@@ -943,7 +972,9 @@ impl Service {
         let config = self.sandbox_config(&request)?;
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
+        let copying = std::time::Instant::now();
         let sandbox = self.runtime.create(config).await?;
+        self.metrics.disk_copied(copying.elapsed());
         let meta = Meta {
             id: sandbox.id().to_string(),
             image: request.image,
@@ -1049,15 +1080,18 @@ impl Service {
             let mut sandbox = entry.sandbox.lock().await;
             if self.observe(&entry, &mut sandbox)? != State::Running {
                 self.admit_lifecycle()?;
-                match reservation {
-                    Some(reservation) => sandbox.start_reserved(reservation).await?,
-                    None if self.drain().is_strict() => {
-                        return Err(ApiError::draining(
-                            "kumobad is draining strictly and starts no stopped sandboxes",
-                        ));
-                    }
-                    None => sandbox.start().await?,
+                if reservation.is_none() && self.drain().is_strict() {
+                    return Err(ApiError::draining(
+                        "kumobad is draining strictly and starts no stopped sandboxes",
+                    ));
                 }
+                let boot = self.metrics.boot();
+                let booted = match reservation {
+                    Some(reservation) => sandbox.start_reserved(reservation).await,
+                    None => sandbox.start().await,
+                };
+                boot.ended(&booted);
+                booted?;
             }
             if !entry.meta.lock().expect("meta lock").running() {
                 self.record_start(&entry);
@@ -1386,7 +1420,11 @@ impl Service {
         .await;
         drop(stops);
         if finished.is_err() {
-            log("shutdown_deadline", "", None);
+            crate::stderr::event(
+                Level::Warn,
+                "shutdown_deadline",
+                serde_json::json!({"sandboxId": "", "error": null}),
+            );
             for entry in &entries {
                 self.give_up(entry);
             }
@@ -1406,13 +1444,14 @@ fn unique_suffix() -> String {
 }
 
 pub(crate) fn log(event: &str, id: &str, error: Option<ApiError>) {
-    let line = serde_json::json!({
-        "type": "kumobad",
-        "event": event,
-        "sandboxId": id,
-        "error": error.map(|error| error.to_string()),
-    });
-    crate::stderr::line(line);
+    crate::stderr::event(
+        Level::Info,
+        event,
+        serde_json::json!({
+            "sandboxId": id,
+            "error": error.map(|error| error.to_string()),
+        }),
+    );
 }
 
 fn newest_first(mut matched: Vec<Summary>, limit: usize) -> (Vec<Summary>, bool) {
@@ -1431,6 +1470,40 @@ fn newest_first(mut matched: Vec<Summary>, limit: usize) -> (Vec<Summary>, bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn logged(event: &str, id: &str) -> Vec<serde_json::Value> {
+        crate::stderr::recorded::matching(|line| line["event"] == event && line["sandboxId"] == id)
+    }
+
+    #[test]
+    fn a_sandbox_event_is_an_error_exactly_when_it_carries_one() {
+        log("auto_stop", "levels-ok", None);
+        log(
+            "auto_stop",
+            "levels-failed",
+            Some(ApiError::Io(std::io::Error::other("disk gone"))),
+        );
+        let ok = logged("auto_stop", "levels-ok");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0]["level"], "info");
+        assert_eq!(ok[0]["error"], serde_json::Value::Null);
+        assert_eq!(ok[0]["type"], "kumobad");
+        let failed = logged("auto_stop", "levels-failed");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["level"], "error");
+        assert_eq!(failed[0]["error"], "disk gone");
+    }
+
+    #[test]
+    fn a_drain_change_is_routine() {
+        Drain::On { strict: true }.log("levels-test");
+        let lines = crate::stderr::recorded::matching(|line| line["source"] == "levels-test");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            serde_json::json!({"type": "kumobad", "level": "info", "event": "drain", "draining": true, "strict": true, "source": "levels-test"})
+        );
+    }
 
     async fn screen_that_says(message: Option<Vec<u8>>) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
@@ -1636,6 +1709,51 @@ mod tests {
     }
 
     const PROMPTLY: Duration = Duration::from_millis(500);
+
+    fn scraped(text: crate::metrics::Text) -> String {
+        let text = text.into_string();
+        crate::metrics::tests::check_format(&text);
+        text
+    }
+
+    #[tokio::test]
+    async fn a_scrape_does_not_wait_for_a_boot() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, id) = booting_service(root.path(), Duration::from_secs(60)).await;
+        let booting = begin_boot(&service, &id).await;
+        let during = tokio::time::timeout(PROMPTLY, crate::metrics::host(&service))
+            .await
+            .expect("the scrape waited for the boot");
+        let during = scraped(during);
+        assert!(!booting.is_finished());
+        assert!(during.contains("\nkumobad_running 1\n"), "{during}");
+        assert!(during.contains("\nkumobad_boot_failures_total 0\n"));
+        booting.abort();
+        assert!(booting.await.unwrap_err().is_cancelled());
+        let after = scraped(crate::metrics::host(&service).await);
+        assert!(
+            after.contains("\nkumobad_boot_cancellations_total 1\n"),
+            "{after}"
+        );
+        assert!(after.contains("\nkumobad_boot_failures_total 0\n"));
+        assert!(after.contains("\nkumobad_boot_seconds_count 0\n"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_boot_is_counted_and_not_timed() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, id) = booting_service(root.path(), Duration::from_millis(200)).await;
+        assert!(service.start(&id).await.is_err());
+        let after = scraped(crate::metrics::host(&service).await);
+        assert!(
+            after.contains("\nkumobad_boot_failures_total 1\n"),
+            "{after}"
+        );
+        assert!(after.contains("\nkumobad_boot_seconds_count 0\n"));
+        assert!(after.contains("\nkumobad_boot_cancellations_total 0\n"));
+        assert!(after.contains("\nkumobad_sandboxes_started_total 0\n"));
+        assert!(after.contains("\nkumobad_disk_copy_seconds_count 1\n"));
+    }
 
     #[tokio::test]
     async fn listing_and_reaping_do_not_wait_for_a_boot() {
