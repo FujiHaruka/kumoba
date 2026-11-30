@@ -288,8 +288,9 @@ fn drain_on_start(value: Option<&str>) -> Result<service::Drain, String> {
     match value.map(str::trim) {
         None | Some("" | "0") => Ok(service::Drain::Off),
         Some("1") => Ok(service::Drain::On { strict: false }),
+        Some("strict") => Ok(service::Drain::On { strict: true }),
         Some(other) => Err(format!(
-            "KUMOBAD_DRAIN_ON_START must be 0 or 1, not {other:?}"
+            "KUMOBAD_DRAIN_ON_START must be 0, 1 or strict, not {other:?}"
         )),
     }
 }
@@ -342,7 +343,8 @@ Environment, all optional:
                         clients that place sandboxes across hosts. A key follows the sandbox
                         label rules: not empty and no `:`
   KUMOBAD_DRAIN_ON_START  1 starts kumobad draining: it creates no sandboxes until
-                        DELETE /v1/drain (kumoba undrain)
+                        DELETE /v1/drain (kumoba undrain); strict also refuses to start
+                        stopped ones
   KUMOBAD_ALLOW_PRIVATE_HOSTS  intranet destinations sandboxes may reach: host names (with
                         subdomains) and IPv4 CIDRs, comma separated. Loopback, link-local
                         and this host's own addresses stay blocked
@@ -513,15 +515,19 @@ mod tests {
     ];
 
     #[test]
-    fn drain_on_start_takes_only_zero_or_one() {
+    fn drain_on_start_takes_zero_one_or_strict() {
         use crate::service::Drain;
         assert_eq!(drain_on_start(None), Ok(Drain::Off));
         assert_eq!(drain_on_start(Some("")), Ok(Drain::Off));
         assert_eq!(drain_on_start(Some("0")), Ok(Drain::Off));
         assert_eq!(drain_on_start(Some("1")), Ok(Drain::On { strict: false }));
-        for value in ["true", "yes", "2"] {
+        assert_eq!(
+            drain_on_start(Some("strict")),
+            Ok(Drain::On { strict: true })
+        );
+        for value in ["true", "yes", "2", "Strict"] {
             let error = drain_on_start(Some(value)).unwrap_err();
-            assert!(error.contains("must be 0 or 1"), "{value}: {error}");
+            assert!(error.contains("must be 0, 1 or strict"), "{value}: {error}");
         }
     }
 

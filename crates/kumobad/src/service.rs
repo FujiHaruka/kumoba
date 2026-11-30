@@ -99,6 +99,21 @@ impl Drain {
     pub fn is_on(self) -> bool {
         matches!(self, Drain::On { .. })
     }
+
+    pub fn is_strict(self) -> bool {
+        self == Drain::On { strict: true }
+    }
+
+    fn log(self, source: &str) {
+        let line = serde_json::json!({
+            "type": "kumobad",
+            "event": "drain",
+            "draining": self.is_on(),
+            "strict": self.is_strict(),
+            "source": source,
+        });
+        eprintln!("{line}");
+    }
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -383,6 +398,9 @@ impl Service {
         for path in config.images.values() {
             digests.digest(path);
         }
+        if config.drain.is_on() {
+            config.drain.log("startup");
+        }
         let drain = tokio::sync::watch::Sender::new(config.drain);
         let service = Arc::new(Self {
             runtime,
@@ -566,6 +584,7 @@ impl Service {
             },
             labels: self.config.labels.clone(),
             draining: self.drain().is_on(),
+            drain_strict: self.drain().is_strict(),
         }
     }
 
@@ -613,6 +632,7 @@ impl Service {
 
     pub fn set_drain(&self, drain: Drain) {
         self.drain.send_replace(drain);
+        drain.log("api");
     }
 
     fn admit_new(&self) -> ApiResult<()> {
@@ -736,7 +756,7 @@ impl Service {
             if sandbox.state()? != State::Running {
                 match reservation {
                     Some(reservation) => sandbox.start_reserved(reservation).await?,
-                    None if self.drain() == (Drain::On { strict: true }) => {
+                    None if self.drain().is_strict() => {
                         return Err(ApiError::draining(
                             "kumobad is draining strictly and starts no stopped sandboxes",
                         ));

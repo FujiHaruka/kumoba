@@ -170,7 +170,12 @@ describe("kumoba CLI", () => {
     expect(fake.createBodies.at(-1)).toMatchObject({ start: true, waitMs: 2000 });
     out = [];
     expect(await main(["capacity"], io())).toBe(0);
-    expect(JSON.parse(text())).toEqual({ running: 1, maxRunning: 1, draining: false });
+    expect(JSON.parse(text())).toEqual({
+      running: 1,
+      maxRunning: 1,
+      draining: false,
+      drainStrict: false,
+    });
     expect(await main(["create", "--image", "test", "--start", "-q"], io())).not.toBe(0);
     expect(err.join("")).toContain("capacity");
     expect(fake.sandboxes.size).toBe(1);

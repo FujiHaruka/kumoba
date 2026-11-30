@@ -80,6 +80,7 @@ export type Capacity = {
   macosRunning?: number | undefined;
   macosMaxRunning?: number | undefined;
   draining?: boolean | undefined;
+  drainStrict?: boolean | undefined;
 };
 
 export type DrainOptions = CallOptions & { strict?: boolean };
@@ -108,7 +109,8 @@ export type HostInfo = {
     max: SandboxShape;
   };
   labels: Record<string, string>;
-  draining: boolean;
+  draining?: boolean | undefined;
+  drainStrict?: boolean | undefined;
 };
 
 export type ListOptions = CallOptions & {

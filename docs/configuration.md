@@ -26,7 +26,7 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_RESERVED_MEMORY_MIB` | `2048` | Memory in MiB that `auto` leaves to the host and kumobad itself |
 | `KUMOBAD_SANDBOX_MEMORY_MIB` | `4096`, what a create gets without `memoryMib` | Memory in MiB of the sandbox that `auto` sizes the limit for, 256 to 16384 like a create |
 | `KUMOBAD_HOST_LABELS` | none | `key=value[,key2=value2]` labels `GET /v1/info` reports for this host, for clients that place sandboxes across hosts. A key follows the sandbox label rules (not empty, no `:`); a malformed entry or a key set twice stops kumobad at startup |
-| `KUMOBAD_DRAIN_ON_START` | `0` | `1` starts kumobad [draining](/http-api#drain): it creates no sandboxes until `DELETE /v1/drain` (`kumoba undrain`). Without it a restart ends a drain |
+| `KUMOBAD_DRAIN_ON_START` | `0` | `1` starts kumobad [draining](/http-api#drain): it creates no sandboxes until `DELETE /v1/drain` (`kumoba undrain`). `strict` also refuses to start stopped sandboxes. Any other value stops kumobad at startup. Without it a restart ends a drain |
 | `KUMOBAD_ALLOW_PRIVATE_HOSTS` | none | Intranet host names and IPv4 CIDRs sandboxes may reach |
 | `KUMOBAD_UPSTREAM_PROXY` | none | `http://[user:pass@]host[:port]` proxy for outbound traffic |
 | `KUMOBAD_NO_PROXY` | none | Host names reached directly instead of through the proxy |

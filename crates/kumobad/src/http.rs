@@ -777,6 +777,7 @@ fn capacity(
         "maxRunning": capacity.max_running,
         "maxRunningSource": source,
         "draining": drain.is_on(),
+        "drainStrict": drain.is_strict(),
     });
     if cfg!(target_os = "macos") {
         value["macosRunning"] = capacity.macos_running.into();
@@ -2504,7 +2505,11 @@ mod tests {
         }
         for path in ["/v1/capacity", "/v1/info"] {
             let (_, _, body) = reply(&mut sender, json_request("GET", path, "")).await;
-            assert_eq!(body["draining"], true, "{path}");
+            assert_eq!(
+                (&body["draining"], &body["drainStrict"]),
+                (&true.into(), &false.into()),
+                "{path}"
+            );
         }
         let exec = format!("/v1/sandboxes/{id}/exec");
         let (status, _, body) = reply(
@@ -2543,6 +2548,20 @@ mod tests {
         );
         let (_, _, body) = reply(&mut sender, json_request("GET", &other, "")).await;
         assert_eq!(body["state"], "stopped");
+        for path in ["/v1/capacity", "/v1/info"] {
+            let (_, _, body) = reply(&mut sender, json_request("GET", path, "")).await;
+            assert_eq!(body["drainStrict"], true, "{path}");
+        }
+        let (_, _, body) = reply(&mut sender, json_request("POST", "/v1/drain", "")).await;
+        assert_eq!(
+            body["strict"], false,
+            "a drain without strict is a plain one"
+        );
+        let (_, _, body) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(
+            (&body["draining"], &body["drainStrict"]),
+            (&true.into(), &false.into())
+        );
 
         let (status, _, body) = reply(&mut sender, json_request("DELETE", "/v1/drain", "")).await;
         assert_eq!(
@@ -2590,6 +2609,41 @@ mod tests {
             .unwrap();
         assert_eq!((status, body["error"].as_str()), (409, Some("draining")));
         assert!(sandbox_dirs(&daemon).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_strict_drain_lets_an_admitted_create_with_start_boot() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_booting_for(Duration::from_millis(300)).await;
+        let service = daemon.service(runtime.clone()).await;
+        let copying = service.copy_gate.write().await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let pending = tokio::spawn(async move {
+            reply(
+                &mut sender,
+                json_request(
+                    "POST",
+                    "/v1/sandboxes",
+                    r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
+                ),
+            )
+            .await
+        });
+        until("the create never took a slot", || {
+            runtime.capacity().running == 1
+        })
+        .await;
+        service.set_drain(crate::service::Drain::On { strict: true });
+        drop(copying);
+        let (status, _, body) = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(body["error"], "draining", "{body}");
+        assert_eq!(
+            status, 500,
+            "the test worker never boots, so the boot itself fails: {body}"
+        );
     }
 
     #[tokio::test]

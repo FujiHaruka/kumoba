@@ -43,6 +43,7 @@ const capacitySchema = z.object({
   macosRunning: z.number().optional(),
   macosMaxRunning: z.number().optional(),
   draining: z.boolean().optional(),
+  drainStrict: z.boolean().optional(),
 });
 const drainSchema = z.object({ draining: z.boolean(), strict: z.boolean().optional() });
 const shapeSchema = z.object({ cpu: z.number(), memoryMib: z.number() });
@@ -67,7 +68,8 @@ const hostInfoSchema = z.object({
     max: shapeSchema,
   }),
   labels: z.record(z.string(), z.string()),
-  draining: z.boolean(),
+  draining: z.boolean().optional(),
+  drainStrict: z.boolean().optional(),
 });
 
 const execEventSchema = z.discriminatedUnion("type", [

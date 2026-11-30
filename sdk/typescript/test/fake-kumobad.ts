@@ -297,6 +297,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           },
           labels: { zone: "a" },
           draining: fake.draining !== undefined,
+          drainStrict: fake.draining?.strict === true,
         });
         return;
       }
@@ -315,6 +316,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           maxRunning: fake.maxRunning,
           maxRunningSource: fake.maxRunningSource,
           draining: fake.draining !== undefined,
+          drainStrict: fake.draining?.strict === true,
         });
         return;
       }
