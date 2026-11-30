@@ -351,12 +351,22 @@
     },
     {
       "in": {
+        "idle": "query",
+        "idleForMs": "query",
         "label": "query",
         "limit": "query"
       },
       "input": "none",
       "inputSchema": {
         "properties": {
+          "idle": {
+            "description": "Only started sandboxes with no open operations, the test auto-stop uses",
+            "type": "boolean"
+          },
+          "idleForMs": {
+            "description": "With idle, only those with no activity for at least this many milliseconds (default 0)",
+            "type": "integer"
+          },
           "label": {
             "description": "Only sandboxes with this label, written key:value (not key=value); repeat to require several",
             "items": {

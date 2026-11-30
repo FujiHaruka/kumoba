@@ -22,6 +22,8 @@ export type FakeSandbox = {
   network: { mode: string; hosts: string[] };
   createdAtMs: number;
   lastActivityAtMs: number;
+  activeOperations?: number;
+  openPreviews?: number;
   state: "started" | "stopped" | "destroyed";
   files: Map<string, Buffer>;
   secrets: { name: string; envVars: string[] }[];
@@ -79,6 +81,7 @@ export type FakeKumobad = {
   execs: FakeExecCall[];
   listFilters: string[][];
   listLimits: (string | null)[];
+  listIdle: [string | null, string | null][];
   listCap: number;
   downloadCut: { bytes: number; finish: "end" | "abort" | "hang" } | undefined;
   downloadsClosed: number;
@@ -178,6 +181,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     execs: [],
     listFilters: [],
     listLimits: [],
+    listIdle: [],
     listCap: Number.POSITIVE_INFINITY,
     downloadCut: undefined,
     downloadsClosed: 0,
@@ -404,9 +408,19 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           return [filter.slice(0, split), filter.slice(split + 1)] as const;
         });
         fake.listLimits.push(url.searchParams.get("limit"));
+        fake.listIdle.push([url.searchParams.get("idle"), url.searchParams.get("idleForMs")]);
+        const idle = url.searchParams.get("idle") === "true";
+        const idleForMs = Number(url.searchParams.get("idleForMs") ?? 0);
         const limit = Math.min(Number(url.searchParams.get("limit") ?? 1000), fake.listCap);
         const matched = [...fake.sandboxes.values()]
           .filter((candidate) => filters.every(([key, value]) => candidate.labels[key] === value))
+          .filter(
+            (candidate) =>
+              !idle ||
+              (candidate.state === "started" &&
+                (candidate.activeOperations ?? 0) === 0 &&
+                Date.now() - candidate.lastActivityAtMs >= idleForMs)
+          )
           .sort(
             (left, right) =>
               right.createdAtMs - left.createdAtMs ||

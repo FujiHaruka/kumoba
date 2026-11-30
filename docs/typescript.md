@@ -109,6 +109,7 @@ console.log(view.url, view.viewer);
 const sandboxes = await kumoba.list({ labels: { project: "demo" } });
 const { sandboxes: newest, truncated } = await kumoba.listPage({ limit: 20 });
 const one = await kumoba.get(id);
+const unused = await kumoba.list({ idle: true, idleForMs: 10 * 60_000 });
 
 for await (const entry of kumoba.accessLog({ since: new Date(Date.now() - 3_600_000) })) {
   console.log(entry.sandboxId, entry.host, entry.decision);
@@ -120,6 +121,8 @@ for await (const entry of kumoba.accessLog({ since: new Date(Date.now() - 3_600_
 `kumoba.info()` returns what the host is, as `GET /v1/info` describes it: a stable `hostId`, the kumoba `version` and `guestProtocolVersion`, each image with its `sha256:` `digest` (`null` while kumobad is still hashing it), the `platform`, the `limits` and the host's `labels`. Against kumobad 0.9 or earlier it throws `not_found`.
 
 `kumoba.drain()` takes the host out of service: from then on `create()` and `run()`, from any client, throw a `KumobaError` with code `draining`, which is not retryable, while running sandboxes carry on. `drain({ strict: true })` also makes `sandbox.start()` of a stopped sandbox throw `draining`. `kumoba.undrain()` puts the host back. `capacity()` and `info()` report `draining` and `drainStrict`. Each `drain()` call sets strictness anew, so `drain()` after `drain({ strict: true })` makes it a plain drain.
+
+`list({ idle: true, idleForMs })` returns only started sandboxes with no open operation and no activity for `idleForMs` milliseconds, the test kumobad's auto-stop uses. Each sandbox's `info.activeOperations` counts its open commands, shells, file transfers and preview or live view connections, and `info.openPreviews` the preview and live view ones; a kumobad from 0.9 or earlier leaves both out and refuses `idle`.
 
 `list()` and `listPage()` throw a `KumobaError` with code `invalid_request`, before asking the daemon, when a `labels` key is empty or contains `:`, since a filter cannot express it, or when `limit` is not a whole number of 0 or more.
 

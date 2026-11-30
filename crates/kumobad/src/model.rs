@@ -138,6 +138,8 @@ pub struct Summary {
     pub meta: Meta,
     pub state: &'static str,
     pub last_activity_at_ms: u64,
+    pub active_operations: usize,
+    pub open_previews: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

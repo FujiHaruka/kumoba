@@ -215,6 +215,16 @@ pub static SPECS: &[Spec] = &[
                 "Only sandboxes with this label, written key:value (not key=value); repeat to require several",
             ),
             param("limit", Kind::Integer, "Maximum sandboxes to return"),
+            param(
+                "idle",
+                Kind::Boolean,
+                "Only started sandboxes with no open operations, the test auto-stop uses",
+            ),
+            param(
+                "idleForMs",
+                Kind::Integer,
+                "With idle, only those with no activity for at least this many milliseconds (default 0)",
+            ),
         ],
         input: Input::None,
         output: Output::Json,

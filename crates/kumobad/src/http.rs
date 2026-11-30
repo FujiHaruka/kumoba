@@ -478,7 +478,29 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                     .map(|(_, value)| value.as_str()),
             )
             .map_err(ApiError::bad_request)?;
-            let (sandboxes, truncated) = service.list(&filter, limit).await?;
+            let idle = match optional_param(&params, "idle").as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(other) => {
+                    return Err(ApiError::bad_request(format!(
+                        "invalid idle {other:?}: expected true or false"
+                    )));
+                }
+            };
+            let idle_for_ms = optional_param(&params, "idleForMs")
+                .map(|value| {
+                    value.parse::<u64>().map_err(|_| {
+                        ApiError::bad_request(format!(
+                            "invalid idleForMs {value:?}: expected a whole number of milliseconds"
+                        ))
+                    })
+                })
+                .transpose()?;
+            if idle_for_ms.is_some() && !idle {
+                return Err(ApiError::bad_request("idleForMs needs idle=true"));
+            }
+            let idle_ms = idle.then(|| idle_for_ms.unwrap_or(0));
+            let (sandboxes, truncated) = service.list(&filter, idle_ms, limit).await?;
             Ok(json_response(
                 200,
                 json!({"sandboxes": sandboxes, "truncated": truncated}),
@@ -1661,7 +1683,7 @@ async fn preview(
         ));
     }
     let (entry, agent, _) = service.running_agent(&claims.sandbox_id, None).await?;
-    let operation = entry.begin();
+    let operation = entry.begin_preview();
     let guest_stream = claims.port == DESKTOP_STREAM_PORT
         && !claims.host_view
         && service
@@ -2959,6 +2981,138 @@ mod tests {
         assert_eq!(reply(&mut sender, create()).await.0, 200);
     }
 
+    async fn summary_of(
+        sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        id: &str,
+    ) -> serde_json::Value {
+        let (status, _, body) = reply(
+            sender,
+            json_request("GET", &format!("/v1/sandboxes/{id}"), ""),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    async fn idle_ids(
+        sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        query: &str,
+    ) -> Vec<String> {
+        let (status, _, body) = reply(
+            sender,
+            json_request("GET", &format!("/v1/sandboxes?{query}"), ""),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body["sandboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|summary| summary["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_open_preview_counts_as_an_operation_and_keeps_its_sandbox_out_of_idle() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let body = r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#;
+        let (status, _, watched) =
+            reply(&mut sender, json_request("POST", "/v1/sandboxes", body)).await;
+        assert_eq!(status, 200, "{watched}");
+        let watched = watched["id"].as_str().unwrap().to_string();
+        let (_, _, quiet) = reply(&mut sender, json_request("POST", "/v1/sandboxes", body)).await;
+        let quiet = quiet["id"].as_str().unwrap().to_string();
+        let (_, _, stopped) = reply(
+            &mut sender,
+            json_request("POST", "/v1/sandboxes", r#"{"image":"default"}"#),
+        )
+        .await;
+        let stopped = stopped["id"].as_str().unwrap().to_string();
+        let fresh = summary_of(&mut sender, &watched).await;
+        assert_eq!(
+            (&fresh["activeOperations"], &fresh["openPreviews"]),
+            (&0.into(), &0.into())
+        );
+
+        let (_, _, link) = reply(
+            &mut sender,
+            json_request(
+                "POST",
+                &format!("/v1/sandboxes/{watched}/preview"),
+                r#"{"port":8080,"ttlSeconds":600}"#,
+            ),
+        )
+        .await;
+        let (mut viewer, viewing) = connect(service.clone()).await;
+        let response = viewer
+            .send_request(
+                Request::get(link["path"].as_str().unwrap())
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let mut stream = response.into_body();
+        let _ = stream.frame().await;
+
+        let open = summary_of(&mut sender, &watched).await;
+        assert_eq!(
+            (&open["activeOperations"], &open["openPreviews"]),
+            (&1.into(), &1.into())
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let idle = idle_ids(&mut sender, "idle=true&idleForMs=100").await;
+        assert_eq!(
+            idle,
+            std::slice::from_ref(&quiet),
+            "only the started sandbox nobody watches"
+        );
+        assert!(!idle_ids(&mut sender, "idle=true").await.contains(&watched));
+        assert_eq!(
+            idle_ids(&mut sender, "").await.len(),
+            3,
+            "without idle every sandbox is listed"
+        );
+
+        drop(stream);
+        drop(viewer);
+        viewing.abort();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let closed = summary_of(&mut sender, &watched).await;
+            if closed["activeOperations"] == 0 {
+                assert_eq!(closed["openPreviews"], 0);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the tunnel never closed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !idle_ids(&mut sender, "idle=true&idleForMs=300")
+                .await
+                .contains(&watched)
+        );
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let idle = idle_ids(&mut sender, "idle=true&idleForMs=300").await;
+        assert!(idle.contains(&watched) && idle.contains(&quiet));
+        assert!(!idle.contains(&stopped));
+
+        for query in ["idle=yes", "idleForMs=10", "idle=true&idleForMs=-1"] {
+            let (status, _, body) = reply(
+                &mut sender,
+                json_request("GET", &format!("/v1/sandboxes?{query}"), ""),
+            )
+            .await;
+            assert_eq!(status, 400, "{query}: {body}");
+        }
+    }
+
     #[tokio::test]
     async fn capacity_counts_the_slots_in_use_against_the_limit() {
         let daemon = crate::testing::Daemon::new();
@@ -3219,7 +3373,7 @@ mod tests {
         assert_eq!(body["error"], "invalid_request");
         assert_eq!(
             body["message"],
-            "unknown query parameter labels: this route takes label, limit"
+            "unknown query parameter labels: this route takes label, limit, idle, idleForMs"
         );
     }
 

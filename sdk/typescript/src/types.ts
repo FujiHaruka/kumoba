@@ -29,6 +29,14 @@ export type SandboxInfo = {
   /** When it last stopped, only while it is stopped. kumobad keeps it across restarts. */
   stoppedAt?: Date;
   lastActivityAt: Date;
+  /**
+   * Operations open in the sandbox now: commands, shells, file transfers and preview or
+   * live view connections. While any is open kumobad does not auto-stop it. Absent from
+   * kumobad 0.9 and earlier.
+   */
+  activeOperations?: number;
+  /** How many of `activeOperations` are preview or live view connections. */
+  openPreviews?: number;
 };
 
 /**
@@ -120,6 +128,13 @@ export type HostInfo = {
 export type ListOptions = CallOptions & {
   labels?: Record<string, string>;
   limit?: number;
+  /**
+   * Only started sandboxes with no open operation, the test auto-stop uses. kumobad 0.9 and
+   * earlier refuse it with `invalid_request`.
+   */
+  idle?: boolean;
+  /** With `idle`, only those with no activity for at least this many milliseconds. */
+  idleForMs?: number;
 };
 
 export type UpdateOptions = CallOptions & {

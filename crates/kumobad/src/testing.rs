@@ -30,6 +30,27 @@ fn end(dir: &Path, code: u8) {
     std::fs::rename(staged, dir.join("exit")).unwrap();
 }
 
+async fn hold_open(mut stream: tokio::net::UnixStream) {
+    use tokio::io::AsyncWriteExt;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read_exact(&mut byte).await.is_err() {
+            return;
+        }
+        head.push(byte[0]);
+    }
+    if stream
+        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: open\n\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut rest = [0u8; 64];
+    while matches!(stream.read(&mut rest).await, Ok(count) if count > 0) {}
+}
+
 async fn serve_guest(dir: PathBuf) {
     let Ok(listener) = tokio::net::UnixListener::bind(dir.join("agent.sock")) else {
         return;
@@ -38,6 +59,14 @@ async fn serve_guest(dir: PathBuf) {
         let dir = dir.clone();
         tokio::spawn(async move {
             while let Ok(request) = receive::<_, Request>(&mut stream).await {
+                if matches!(request, Request::Connect { .. }) {
+                    if send(&mut stream, &Response::Connected).await.is_ok()
+                        && stream.read_u8().await.is_ok()
+                    {
+                        hold_open(stream).await;
+                    }
+                    return;
+                }
                 let response = match request {
                     Request::Hello => Response::Hello {
                         version: VERSION,
