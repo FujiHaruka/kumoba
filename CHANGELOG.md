@@ -14,6 +14,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 - `SIGHUP` no longer stops kumobad. It used to end it at once without stopping its sandboxes cleanly. Closing the terminal of a kumobad started in the foreground no longer stops it either, so stop it with Ctrl-C or `SIGTERM` first.
 - A token file shorter than 32 bytes is reported with its path.
 
+### Fixed
+
+- kumobad keeps working when its log output goes away, such as a closed terminal or a pipe whose reader exited. A log line it could not write used to end the task that wrote it, such as the one that answers a later `SIGHUP`.
+
 ## [0.9.0] - 2026-11-30
 
 ### Added

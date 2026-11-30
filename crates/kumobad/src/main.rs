@@ -5,6 +5,7 @@ mod listen;
 mod model;
 mod preview;
 mod service;
+mod stderr;
 mod terminal;
 #[cfg(test)]
 mod testing;
@@ -330,10 +331,7 @@ async fn main() {
         }
     }
     if let Err(error) = run().await {
-        eprintln!(
-            "{}",
-            serde_json::json!({"type": "kumobad", "event": "fatal", "error": error})
-        );
+        stderr::line(serde_json::json!({"type": "kumobad", "event": "fatal", "error": error}));
         std::process::exit(1);
     }
 }
@@ -352,7 +350,7 @@ fn log_reload(event: &str, result: Result<serde_json::Value, String>) {
             line["error"] = error.into();
         }
     }
-    eprintln!("{line}");
+    stderr::line(line);
 }
 
 fn reload(tls: Option<&tls::Tls>, tokens: &tokens::Tokens) {
@@ -437,7 +435,7 @@ async fn run() -> Result<(), String> {
     if let Some(mode) = listening.tls {
         ready["tls"] = serde_json::json!(mode);
     }
-    eprintln!("{ready}");
+    stderr::line(ready);
     let socket = listening.socket.clone();
 
     let reaper = service.clone();

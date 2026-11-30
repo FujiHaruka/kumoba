@@ -232,9 +232,8 @@ fn accept(
                 Err(_) => "the TLS handshake timed out".to_string(),
             };
         if let Some(suppressed) = refusals.admit(Instant::now()) {
-            eprintln!(
-                "{}",
-                serde_json::json!({"type": "kumobad", "event": "tls_refused", "peer": peer, "error": error, "suppressed": suppressed})
+            crate::stderr::line(
+                serde_json::json!({"type": "kumobad", "event": "tls_refused", "peer": peer, "error": error, "suppressed": suppressed}),
             );
         }
     });
@@ -260,9 +259,8 @@ async fn admit(
 
 fn log_full(listener: &'static str, limit: usize) -> impl FnOnce(u64) {
     move |suppressed| {
-        eprintln!(
-            "{}",
-            serde_json::json!({"type": "kumobad", "event": "connections_full", "listener": listener, "limit": limit, "suppressed": suppressed})
+        crate::stderr::line(
+            serde_json::json!({"type": "kumobad", "event": "connections_full", "listener": listener, "limit": limit, "suppressed": suppressed}),
         );
     }
 }
@@ -302,9 +300,8 @@ async fn bind_tcp(
     match TcpListener::bind(address).await {
         Ok(listener) => Ok(Some(listener)),
         Err(error) if skippable => {
-            eprintln!(
-                "{}",
-                serde_json::json!({"type": "kumobad", "event": skipped_event, "listen": address, "error": error.to_string()})
+            crate::stderr::line(
+                serde_json::json!({"type": "kumobad", "event": skipped_event, "listen": address, "error": error.to_string()}),
             );
             Ok(None)
         }
