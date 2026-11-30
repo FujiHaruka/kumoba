@@ -1076,7 +1076,7 @@ impl Service {
         };
         let export = sandbox.export(host).await?;
         drop(sandbox);
-        Ok((export, entry.begin(), crate::model::stop_marker(&meta)))
+        Ok((export, entry.begin(false), crate::model::stop_marker(&meta)))
     }
 
     pub async fn import<R: tokio::io::AsyncRead + Unpin>(

@@ -2799,6 +2799,7 @@ mod tests {
             (400, Some("invalid_request"))
         );
         assert_eq!(sandbox_dirs(&daemon), before);
+        let (mut sender, _connection) = connect(service.clone()).await;
 
         let (status, _, imported) = reply(
             &mut sender,
