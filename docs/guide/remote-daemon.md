@@ -87,6 +87,51 @@ To replace the token without a moment when clients are refused, start kumobad wi
 2. Move every client to the new token.
 3. Write the new token to the token file, delete the next-token file and send `SIGHUP`. The old token is refused from then on.
 
+## Set up a host for a fleet
+
+`kumobad host init` prepares machine B for a fleet of kumobad hosts without making certificates by hand. Run it as the user kumobad runs as, with the same `KUMOBA_HOME`, `KUMOBAD_STATE_DIR` and listen variables as the service, or the files and codes land where the daemon never looks:
+
+```sh
+kumobad host init --address sandboxes.example.com
+```
+
+It writes these files to `$KUMOBA_HOME/tls/`, each mode 0600 in a 0700 directory:
+
+- `server.pem` and `server.key`: a self-signed certificate for the `--address` names (repeat the flag for more), the machine's host name, its IPv4 addresses, `localhost`, `127.0.0.1` and `::1`. The first `--address` is the name the pairing code gives.
+- `client-ca.pem` and `client-ca.key`: a CA that signs only the client certificates paired fleets get.
+- `host.json`: that address and the names the certificate covers.
+
+Then it prints a pairing code on stdout. Running it again keeps the keys and prints a new code. An `--address` the certificate does not cover is an error until you add `--force`, which replaces both keys and certificates and withdraws every unused pairing code, so every fleet must pair again.
+
+When `KUMOBAD_TLS_CERT`, `KUMOBAD_TLS_KEY` and `KUMOBAD_TLS_CLIENT_CA` are all unset and `$KUMOBA_HOME/tls/host.json` exists, kumobad serves those files. The API listens on `0.0.0.0:7788` and previews on `0.0.0.0:7789` unless `KUMOBAD_LISTEN` or `KUMOBAD_PREVIEW_LISTEN` say otherwise. Preview links use `https://<address>:7789` unless `KUMOBAD_PREVIEW_URL` is set, and the Unix socket stays on as well. A port that is taken stops kumobad. The ready line says `"tls":"mutual"` and `"pairing":true`. Restart kumobad after the first `host init`; after `--force`, `SIGHUP` is enough.
+
+### Pairing codes
+
+`kumobad host pair-code` prints a fresh code. A code is `kfp1.` followed by base64url JSON:
+
+```json
+{"url": "https://sandboxes.example.com:7788", "previewUrl": "https://sandboxes.example.com:7789", "fingerprint": "<SHA-256 of server.pem's certificate, hex>", "pairingToken": "..."}
+```
+
+The token works once and expires after an hour. kumobad keeps only its SHA-256, in `$KUMOBAD_STATE_DIR/pairing-tokens.json`. Treat a code like a password until it has been used.
+
+### Pair with a code
+
+A client without a certificate can finish the TLS handshake with the API listener, but on that connection kumobad answers only `POST /v1/pair`. Every other request, `/healthz` and preview links included, gets 403 and the connection is closed. A client certificate that another CA signed still fails the handshake, and the Unix socket is unaffected. To pair by hand, with the token from the code in `$TOKEN`:
+
+```sh
+openssl s_client -connect sandboxes.example.com:7788 </dev/null 2>/dev/null | openssl x509 > host.pem
+openssl x509 -in host.pem -outform der | shasum -a 256    # must equal the code's fingerprint
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -subj /CN=fleet -keyout fleet.key -out fleet.csr
+jq -n --arg token "$TOKEN" --rawfile csr fleet.csr \
+  '{pairingToken: $token, csr: $csr, name: "fleet-a"}' |
+  curl --cacert host.pem -H 'content-type: application/json' -d @- \
+    https://sandboxes.example.com:7788/v1/pair
+```
+
+The reply holds `certificate`, `caCertificate`, the bearer `token`, `hostId`, `name` and `notAfterMs`. kumobad signs the certificate with its client CA for one year, for client authentication only, with `name` as its common name; from the CSR it takes only the public key. Use the certificate, `fleet.key` and the token as in [Require client certificates](#require-client-certificates). kumobad logs `paired` with the name. A wrong, used or expired token answers 403 and logs `pair_refused`, and after 5 of those within a minute every pairing attempt answers 429 `rate_limited` with `Retry-After` until the minute has passed. To withdraw a paired fleet's certificate, run `kumobad host init --force` and send `SIGHUP`; the fleets you keep then pair again.
+
 ## Open previews and the live view
 
 `expose` and `desktop` links point at `KUMOBAD_PREVIEW_URL`, here `https://sandboxes.example.com:7789`. A browser that opens them has to trust the certificate: with a private CA, add `ca.pem` to the browser's or the system's trusted certificates. The preview listener never asks for a client certificate, since browsers usually have none. Its links are signed, bound to one sandbox and port, and expire, so share them like passwords.

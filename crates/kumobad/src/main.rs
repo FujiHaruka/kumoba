@@ -401,6 +401,14 @@ kumobad.sock. The SDKs find that socket and token by themselves.
                         guest agent, and checks it boots (about 30 minutes). Over a
                         finished image it updates the guest agent and settings and
                         compacts the disk; run it after upgrading kumoba
+  kumobad host init [--address <name-or-ip>]... [--force]
+                        prepares this machine for a fleet: writes a server certificate for
+                        the addresses given and the ones it knows, and a client CA, to
+                        $KUMOBA_HOME/tls/, then prints a pairing code. kumobad then serves
+                        the API and previews over TLS on 0.0.0.0, requires client
+                        certificates, and lets a client without one call only POST /v1/pair.
+                        --force replaces existing keys, so every fleet must pair again
+  kumobad host pair-code  prints a new one-time pairing code (valid for an hour)
 
 Environment, all optional:
   KUMOBA_HOME           base directory for the defaults below (default ~/.kumoba)
