@@ -88,7 +88,7 @@ macOS サンドボックスで `kumoba desktop` を実行すると、`the live v
 
 ## サンドボックスの作成に数分かかる
 
-kumobad がイメージをコピーしています。`kumoba info` で `diskMode` と、イメージごとの `baseReady` を確認してください。`diskMode` が `layer` か `reflink` で `baseReady` が `false` のときは、イメージの現在の版の共有コピーがまだありません。kumobad は起動後とイメージが変わった後にバックグラウンドで作り、それより先に来た作成はその場で作ります。以降の作成はミリ秒で終わります。共有コピーがいつまでもできないときは、kumobad のログに理由が出ます（例: `not preparing the shared disk ... below the 2048 MiB kept spare`）。ディスクの空きを増やしてください。`diskMode` が `copy` のときは、作成のたびにイメージ全体をコピーします。レイヤーを使うには `KUMOBAD_DISK_MODE=copy` を外してください。
+kumobad がイメージをコピーしています。`kumoba info` で `diskMode` と、イメージごとの `baseReady` を確認してください。`diskMode` が `layer` か `reflink` で `baseReady` が `false` のときは、イメージの現在の版の共有コピーがまだありません。kumobad は起動後とイメージが変わった後にバックグラウンドで作り、それより先に来た作成はその場で作ります。以降の作成はミリ秒で終わります。共有コピーがいつまでもできないときは、kumobad のログに理由が出ます。`neededMib`、`leftMib`、`reserveMib` を含む `base_skipped` の行は、コピーすると空きが確保する 2 GiB を下回ることを示すので、ディスクの空きを増やしてください。`base_failed` の行にはエラーが入ります。`diskMode` が `copy` のときは、作成のたびにイメージ全体をコピーします。レイヤーを使うには `KUMOBAD_DISK_MODE=copy` を外してください。
 
 ## `running sandbox capacity exhausted`（429 `capacity`）になる
 

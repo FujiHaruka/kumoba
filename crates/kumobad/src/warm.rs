@@ -1,3 +1,4 @@
+use crate::stderr::Level;
 use std::{
     collections::HashSet,
     os::unix::fs::MetadataExt,
@@ -74,26 +75,31 @@ async fn warm(
         Ok((free, needed)) if fits(free, needed, reserve) => {
             skipped.remove(image);
             if let Err(error) = runtime.prepare_base(image).await {
-                eprintln!(
-                    "kumobad: could not prepare the shared disk of {}: {error}",
-                    image.display()
+                crate::stderr::event(
+                    Level::Error,
+                    "base_failed",
+                    serde_json::json!({"image": image, "error": error.to_string()}),
                 );
             }
         }
         Ok((free, needed)) => {
             if skipped.insert(image.to_path_buf()) {
-                eprintln!(
-                    "kumobad: not preparing the shared disk of {} ahead of time: it needs {} MiB and {} MiB would be left free, below the {} MiB kept spare; the first sandbox from it copies the image instead",
-                    image.display(),
-                    needed >> 20,
-                    free.saturating_sub(needed) >> 20,
-                    reserve >> 20
+                crate::stderr::event(
+                    Level::Warn,
+                    "base_skipped",
+                    serde_json::json!({
+                        "image": image,
+                        "neededMib": needed >> 20,
+                        "leftMib": free.saturating_sub(needed) >> 20,
+                        "reserveMib": reserve >> 20,
+                    }),
                 );
             }
         }
-        Err(error) => eprintln!(
-            "kumobad: cannot check free disk space for {}: {error}",
-            image.display()
+        Err(error) => crate::stderr::event(
+            Level::Error,
+            "base_skipped",
+            serde_json::json!({"image": image, "error": error.to_string()}),
         ),
     }
 }

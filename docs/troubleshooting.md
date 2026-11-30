@@ -88,7 +88,7 @@ The reader of `kumoba exec` or `kumoba run` output closed early, as in `kumoba e
 
 ## Creating a sandbox takes minutes
 
-kumobad is copying the image. `kumoba info` shows `diskMode` and, for each image, `baseReady`. With `diskMode` `layer` or `reflink` and `baseReady: false`, kumobad has no shared copy of the image's current version yet: it makes one in the background after it starts and after the image changes, and a create that comes first makes it instead. Later creates take milliseconds. If the copy never appears, the kumobad log says why, for example `not preparing the shared disk ... below the 2048 MiB kept spare`: free some disk space. With `diskMode` `copy`, every create copies the whole image; remove `KUMOBAD_DISK_MODE=copy` to use layers.
+kumobad is copying the image. `kumoba info` shows `diskMode` and, for each image, `baseReady`. With `diskMode` `layer` or `reflink` and `baseReady: false`, kumobad has no shared copy of the image's current version yet: it makes one in the background after it starts and after the image changes, and a create that comes first makes it instead. Later creates take milliseconds. If the copy never appears, the kumobad log says why: a `base_skipped` line with `neededMib`, `leftMib` and `reserveMib` means the copy would leave less free disk than the 2 GiB kept spare, so free some space; a `base_failed` line carries the error. With `diskMode` `copy`, every create copies the whole image; remove `KUMOBAD_DISK_MODE=copy` to use layers.
 
 ## `running sandbox capacity exhausted` (429 `capacity`)
 
