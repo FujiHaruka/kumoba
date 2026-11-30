@@ -19,6 +19,8 @@ mod macos;
 mod shell;
 #[cfg(any(target_os = "linux", test))]
 mod shutdown;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod tunnel;
 
 #[cfg(target_os = "linux")]
 #[tokio::main]
