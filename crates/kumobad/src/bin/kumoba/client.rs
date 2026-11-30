@@ -1,12 +1,11 @@
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, body::Incoming};
-use hyper_util::rt::TokioIo;
 use rustls::{
-    ClientConfig, RootCertStore,
+    RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
 };
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 use tokio_rustls::TlsConnector;
 
 pub enum Failure {
@@ -310,13 +309,7 @@ fn tls_endpoint(
         ))
     };
     let host = parsed.host().ok_or_else(invalid)?;
-    let name = match &host {
-        url::Host::Domain(domain) => {
-            ServerName::try_from(domain.to_string()).map_err(|_| invalid())?
-        }
-        url::Host::Ipv4(ip) => ServerName::from(std::net::IpAddr::V4(*ip)),
-        url::Host::Ipv6(ip) => ServerName::from(std::net::IpAddr::V6(*ip)),
-    };
+    let name = crate::dial::server_name(&host).ok_or_else(invalid)?;
     let address = format!("{host}:{}", parsed.port_or_known_default().unwrap_or(443));
     let roots = match read_pem(&lookup, "KUMOBA_CA_FILE", certificates)? {
         Some(certificates) => {
@@ -331,22 +324,13 @@ fn tls_endpoint(
         }
         None => RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     };
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|error| Failure::Usage(error.to_string()))?
-            .with_root_certificates(roots);
     let cert = read_pem(&lookup, "KUMOBA_CERT_FILE", certificates)?;
     let key = read_pem(&lookup, "KUMOBA_KEY_FILE", |path| {
         PrivateKeyDer::from_pem_file(path)
     })?;
-    let mut config = match (cert, key) {
-        (Some(cert), Some(key)) => builder.with_client_auth_cert(cert, key).map_err(|error| {
-            Failure::Usage(format!(
-                "KUMOBA_CERT_FILE and KUMOBA_KEY_FILE do not form a usable pair: {error}"
-            ))
-        })?,
-        (None, None) => builder.with_no_client_auth(),
+    let identity = match (cert, key) {
+        (Some(cert), Some(key)) => Some((cert, key)),
+        (None, None) => None,
         _ => {
             return Err(Failure::Usage(
                 "set both KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to present a client certificate"
@@ -354,11 +338,19 @@ fn tls_endpoint(
             ));
         }
     };
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let paired = identity.is_some();
+    let verifier = crate::dial::roots_verifier(roots).map_err(Failure::Usage)?;
+    let connector = crate::dial::connector(verifier, identity).map_err(|error| {
+        Failure::Usage(if paired {
+            format!("KUMOBA_CERT_FILE and KUMOBA_KEY_FILE do not form a usable pair: {error}")
+        } else {
+            error
+        })
+    })?;
     Ok(Endpoint::Tls {
         address,
         name,
-        connector: TlsConnector::from(Arc::new(config)),
+        connector,
     })
 }
 
@@ -366,11 +358,9 @@ async fn handshake<S>(stream: S) -> Result<Sender, Failure>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+    crate::dial::handshake(stream)
         .await
-        .map_err(|error| Failure::Unreachable(format!("kumobad handshake failed: {error}")))?;
-    tokio::spawn(connection.with_upgrades());
-    Ok(sender)
+        .map_err(|error| Failure::Unreachable(format!("kumobad handshake failed: {error}")))
 }
 
 impl Connection {

@@ -151,6 +151,23 @@ fn closing(mut response: Response<Body>) -> Response<Body> {
     response
 }
 
+pub struct Api {
+    pub service: Arc<Service>,
+    pub tokens: Arc<crate::tokens::Tokens>,
+}
+
+impl crate::listen::Handler for Api {
+    async fn handle(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+        listener: Listener,
+    ) -> Response<Body> {
+        handle(request, self.service.clone(), self.tokens.clone(), listener)
+            .await
+            .unwrap_or_else(|never| match never {})
+    }
+}
+
 pub async fn handle(
     request: Request<Incoming>,
     service: Arc<Service>,
@@ -2141,8 +2158,10 @@ mod tests {
         let (server, client) = UnixStream::pair().unwrap();
         crate::listen::serve(
             server,
-            service,
-            Arc::new(crate::tokens::Tokens::fixed(b"token")),
+            Arc::new(super::Api {
+                service,
+                tokens: Arc::new(crate::tokens::Tokens::fixed(b"token")),
+            }),
             super::Listener::Api,
             crate::listen::Limits::default(),
         );
@@ -2964,8 +2983,10 @@ mod tests {
         let (server, client) = UnixStream::pair().unwrap();
         crate::listen::serve(
             server,
-            service,
-            Arc::new(crate::tokens::Tokens::fixed(b"token")),
+            Arc::new(super::Api {
+                service,
+                tokens: Arc::new(crate::tokens::Tokens::fixed(b"token")),
+            }),
             super::Listener::Api,
             crate::listen::Limits::default(),
         );
@@ -3254,8 +3275,10 @@ mod tests {
             let (server, client) = UnixStream::pair().unwrap();
             crate::listen::serve(
                 server,
-                service.clone(),
-                Arc::new(crate::tokens::Tokens::fixed(b"token")),
+                Arc::new(super::Api {
+                    service: service.clone(),
+                    tokens: Arc::new(crate::tokens::Tokens::fixed(b"token")),
+                }),
                 super::Listener::Browser,
                 crate::listen::Limits::default(),
             );
