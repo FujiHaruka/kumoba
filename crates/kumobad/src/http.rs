@@ -327,7 +327,18 @@ pub async fn handle(
             json!({"error": "unauthorized"}),
         )));
     }
-    Ok(route(request, service).await.unwrap_or_else(error_response))
+    if request.uri().path() == "/metrics" && request.method() == hyper::Method::GET {
+        return Ok(crate::metrics::response(
+            crate::metrics::host(&service).await,
+        ));
+    }
+    let response = route(request, service.clone())
+        .await
+        .unwrap_or_else(error_response);
+    if response.status() == 429 {
+        service.metrics.refused();
+    }
+    Ok(response)
 }
 
 async fn detached<T, F>(
@@ -3121,6 +3132,133 @@ mod tests {
             )
             .await;
             assert_eq!(status, 400, "{query}: {body}");
+        }
+    }
+
+    async fn scrape(
+        sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    ) -> std::collections::BTreeMap<String, f64> {
+        let response = sender
+            .send_request(json_request("GET", "/metrics", ""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        crate::metrics::tests::check_format(&text);
+        text.lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| {
+                let (name, value) = line.rsplit_once(' ').unwrap();
+                (name.to_string(), value.parse().unwrap())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn metrics_count_lifecycle_refusals_and_boots_without_naming_a_sandbox() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon.runtime_with(Duration::from_secs(60), 1).await;
+        let service = daemon.service(runtime).await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let unauthorized = sender
+            .send_request(
+                Request::get("/metrics")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), 401);
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let (status, _, started) = reply(
+            &mut sender,
+            json_request(
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","start":true,"network":{"mode":"blocked"},"labels":{"team":"secret-team"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{started}");
+        let started = started["id"].as_str().unwrap().to_string();
+        let (_, _, waiting) = reply(
+            &mut sender,
+            json_request("POST", "/v1/sandboxes", r#"{"image":"default"}"#),
+        )
+        .await;
+        let waiting = waiting["id"].as_str().unwrap().to_string();
+        let (status, _, _) = reply(
+            &mut sender,
+            json_request("POST", &format!("/v1/sandboxes/{waiting}/start"), ""),
+        )
+        .await;
+        assert_eq!(status, 429);
+        let (status, _, _) = reply(
+            &mut sender,
+            json_request("POST", "/v1/run", r#"{"argv":["true"]}"#),
+        )
+        .await;
+        assert_eq!(status, 429);
+
+        let metrics = scrape(&mut sender).await;
+        for (series, value) in [
+            ("kumobad_sandboxes_created_total", 2.0),
+            ("kumobad_sandboxes_started_total", 1.0),
+            ("kumobad_sandboxes_stopped_total{reason=\"api\"}", 0.0),
+            ("kumobad_sandboxes_stopped_total{reason=\"crash\"}", 0.0),
+            ("kumobad_sandboxes_deleted_total", 0.0),
+            ("kumobad_capacity_refusals_total", 2.0),
+            ("kumobad_boot_failures_total", 0.0),
+            ("kumobad_boot_seconds_count", 1.0),
+            ("kumobad_boot_seconds_bucket{le=\"+Inf\"}", 1.0),
+            ("kumobad_disk_copy_seconds_count", 2.0),
+            ("kumobad_running", 1.0),
+            ("kumobad_max_running", 1.0),
+            ("kumobad_sandboxes{state=\"running\"}", 1.0),
+            ("kumobad_sandboxes{state=\"stopped\"}", 1.0),
+            ("kumobad_active_operations", 0.0),
+            ("kumobad_open_previews", 0.0),
+            ("kumobad_draining", 0.0),
+        ] {
+            assert_eq!(metrics.get(series), Some(&value), "{series}: {metrics:?}");
+        }
+        assert!(metrics["kumobad_disk_free_bytes"] > 0.0);
+        assert!(metrics["kumobad_disk_total_bytes"] >= metrics["kumobad_disk_free_bytes"]);
+        assert!(
+            metrics.keys().all(|series| !series.contains(&started)
+                && !series.contains(&waiting)
+                && !series.contains("secret-team")),
+            "{metrics:?}"
+        );
+
+        let (status, _, _) = reply(
+            &mut sender,
+            json_request("POST", &format!("/v1/sandboxes/{started}/stop"), ""),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _, _) = reply(
+            &mut sender,
+            json_request("DELETE", &format!("/v1/sandboxes/{waiting}"), ""),
+        )
+        .await;
+        assert_eq!(status, 200);
+        service.set_drain(crate::service::Drain::On { strict: false });
+        let metrics = scrape(&mut sender).await;
+        for (series, value) in [
+            ("kumobad_sandboxes_stopped_total{reason=\"api\"}", 1.0),
+            ("kumobad_sandboxes_deleted_total", 1.0),
+            ("kumobad_running", 0.0),
+            ("kumobad_sandboxes{state=\"running\"}", 0.0),
+            ("kumobad_sandboxes{state=\"stopped\"}", 1.0),
+            ("kumobad_draining", 1.0),
+        ] {
+            assert_eq!(metrics.get(series), Some(&value), "{series}: {metrics:?}");
         }
     }
 
