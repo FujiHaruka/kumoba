@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- A sandbox allowlist takes IPv4 and IPv6 addresses and CIDR ranges (`203.0.113.7`, `10.20.0.0/16`, `2001:db8::/32`) and a port on any entry (`git.example.com:7999`, `*.example.com:8443`, `10.20.0.0/16:8443`, `[2001:db8::7]:8443`); an entry without a port still means 80 and 443. Address entries match connections the guest makes to an IP address; a name is matched only by name entries, so kumobad still looks up only names the allowlist lists. Private, link-local, metadata and the host's own addresses stay blocked unless `KUMOBAD_ALLOW_PRIVATE_HOSTS` opens them, so an entry like `0.0.0.0/0` reaches public addresses only. A bad entry is 400 `invalid_request` naming it, and the access log records the address as the host for these connections. Rust crate: `HttpConnectPolicy::allowlist` parses these entries.
+
 ## [0.10.0] - 2026-11-30
 
 Upgrade notes: kumobad now refuses to start when `KUMOBAD_MAX_RUNNING` is neither a whole number from 1 to 1024 nor `auto` (it used to fall back to 4); `SIGHUP` reloads TLS files and tokens instead of stopping kumobad, sandbox VMs run in their own process group, so Ctrl-C stops them cleanly and closing the terminal of a foreground kumobad leaves it and its sandboxes running; add `KillMode=mixed` and `TimeoutStopSec=90` to a systemd unit so `systemctl stop` records `shutdown` rather than `crash` (see the service guide); while shutting down, kumobad answers create and start with 503 `unavailable`; and in the Rust crate `RuntimeConfig` has a new public field, `exit_sink`, so struct literals need `..Default::default()` or the field.

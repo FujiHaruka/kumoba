@@ -7,7 +7,9 @@ export type Network = { mode: NetworkMode; hosts: string[] };
  * How a new sandbox may reach the network.
  * - `"open"` lets it reach any public host (private and link-local ranges are always blocked).
  * - `"blocked"` gives it no network at all.
- * - `{ allow: [...] }` permits only the listed hosts.
+ * - `{ allow: [...] }` permits only the listed hosts: names, `*.example.com` subdomains,
+ *   IP addresses and CIDR ranges, on ports 80 and 443 or the one given as `:port`
+ *   (`git.example.com:7999`, `10.20.0.0/16`, `[2001:db8::/32]:443`).
  */
 export type NetworkOption = "open" | "blocked" | { allow: string[] };
 

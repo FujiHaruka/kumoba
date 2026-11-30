@@ -382,7 +382,8 @@ Environment, all optional:
                         subdomains) and IPv4 CIDRs, comma separated. Loopback, link-local
                         and this host's own addresses stay blocked
   KUMOBAD_UPSTREAM_PROXY  http://[user:pass@]host[:port] corporate proxy to tunnel through
-  KUMOBAD_NO_PROXY      host names reached directly instead of through the upstream proxy
+  KUMOBAD_NO_PROXY      host names, and IP addresses for connections to an address, reached
+                        directly instead of through the upstream proxy
   KUMOBAD_UPSTREAM_PROXY_CONNECT  what the proxy CONNECT names: address (the checked IP,
                         default) or host (the name, for proxies with domain rules)
   KUMOBAD_LIBKRUN       libkrun to load (default: ../lib next to kumobad, then the system)

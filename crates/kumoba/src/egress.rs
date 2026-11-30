@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     ffi::CString,
     io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     path::Path,
     pin::Pin,
     sync::{
@@ -68,7 +68,7 @@ impl EgressEndpoint {
             || host.is_empty()
             || host.len() > 253
             || !host.is_ascii()
-            || host.parse::<std::net::IpAddr>().is_ok()
+            || host.parse::<IpAddr>().is_ok()
             || numeric_ipv4_name(host)
             || host.split('.').any(|label| {
                 label.is_empty()
@@ -89,6 +89,227 @@ impl EgressEndpoint {
             port,
         })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    Name(EgressEndpoint),
+    Address(SocketAddr),
+}
+
+impl Target {
+    pub(crate) fn host(&self) -> String {
+        match self {
+            Self::Name(endpoint) => endpoint.host.clone(),
+            Self::Address(address) => address.ip().to_string(),
+        }
+    }
+    pub(crate) fn port(&self) -> u16 {
+        match self {
+            Self::Name(endpoint) => endpoint.port,
+            Self::Address(address) => address.port(),
+        }
+    }
+}
+
+pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct IpNetwork {
+    address: IpAddr,
+    prefix: u8,
+}
+
+fn ip_bits(ip: IpAddr) -> (u128, u32) {
+    match ip {
+        IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32),
+        IpAddr::V6(v6) => (u128::from(v6), 128),
+    }
+}
+
+fn high_bits(bits: u128, width: u32, prefix: u8) -> u128 {
+    let shift = width - u32::from(prefix);
+    if shift >= 128 { 0 } else { bits >> shift }
+}
+
+impl IpNetwork {
+    pub(crate) fn new(address: IpAddr, prefix: u8) -> Result<Self> {
+        let (address, prefix) = match address {
+            IpAddr::V6(v6) if prefix >= 96 && v6.to_ipv4_mapped().is_some() => {
+                (canonical_ip(address), prefix - 96)
+            }
+            _ => (address, prefix),
+        };
+        let (bits, width) = ip_bits(address);
+        if u32::from(prefix) > width {
+            return Err(Error::InvalidInput(format!(
+                "an IPv{} prefix length is at most {width}",
+                if width == 32 { 4 } else { 6 }
+            )));
+        }
+        let shift = width - u32::from(prefix);
+        if shift < 128 && (bits >> shift) << shift != bits || shift >= 128 && bits != 0 {
+            return Err(Error::InvalidInput(format!(
+                "{address}/{prefix} has bits set past its prefix length"
+            )));
+        }
+        Ok(Self { address, prefix })
+    }
+
+    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
+        let (network, width) = ip_bits(self.address);
+        let (ip, ip_width) = ip_bits(canonical_ip(ip));
+        width == ip_width
+            && high_bits(network, width, self.prefix) == high_bits(ip, width, self.prefix)
+    }
+}
+
+impl std::fmt::Display for IpNetwork {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", self.address, self.prefix)
+    }
+}
+
+impl std::str::FromStr for IpNetwork {
+    type Err = Error;
+    fn from_str(text: &str) -> Result<Self> {
+        let (address, prefix) = match text.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (text, None),
+        };
+        let address: IpAddr = address.parse().map_err(|_| {
+            Error::InvalidInput(format!("{address:?} is not an IPv4 or IPv6 address"))
+        })?;
+        let prefix = match prefix {
+            None => match address {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            },
+            Some(prefix)
+                if !prefix.is_empty()
+                    && prefix.len() <= 3
+                    && prefix.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                prefix
+                    .parse()
+                    .map_err(|_| Error::InvalidInput("invalid prefix length".into()))?
+            }
+            Some(_) => return Err(Error::InvalidInput("invalid prefix length".into())),
+        };
+        Self::new(address, prefix)
+    }
+}
+
+impl Serialize for IpNetwork {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for IpNetwork {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "AddressRuleData")]
+pub(crate) struct AddressRule {
+    network: IpNetwork,
+    port: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddressRuleData {
+    network: IpNetwork,
+    port: u16,
+}
+
+impl TryFrom<AddressRuleData> for AddressRule {
+    type Error = Error;
+    fn try_from(value: AddressRuleData) -> Result<Self> {
+        if value.port == 0 {
+            return Err(Error::InvalidInput("egress requires a nonzero port".into()));
+        }
+        Ok(Self {
+            network: value.network,
+            port: value.port,
+        })
+    }
+}
+
+enum Entry {
+    Name(String),
+    Domain(String),
+    Network(IpNetwork),
+}
+
+fn entry_port(text: &str) -> Result<u16> {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| text.parse::<u16>().ok())
+        .flatten()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| Error::InvalidInput("a port is a number from 1 to 65535".into()))
+}
+
+fn parse_entry(entry: &str) -> Result<(Entry, Option<u16>)> {
+    if let Some(rest) = entry.strip_prefix('[') {
+        let (inside, after) = rest
+            .split_once(']')
+            .ok_or_else(|| Error::InvalidInput("a [ has no matching ]".into()))?;
+        let port = match after {
+            "" => None,
+            after => Some(entry_port(after.strip_prefix(':').ok_or_else(|| {
+                Error::InvalidInput("write a port after ] as :port".into())
+            })?)?),
+        };
+        if !inside.contains(':') {
+            return Err(Error::InvalidInput(
+                "brackets hold IPv6 addresses only".into(),
+            ));
+        }
+        return Ok((Entry::Network(inside.parse()?), port));
+    }
+    if entry.matches(':').count() > 1 {
+        return Ok((
+            Entry::Network(entry.parse().map_err(|_| {
+                Error::InvalidInput(
+                    "not an IPv6 address or range; write one with a port as [address]:port".into(),
+                )
+            })?),
+            None,
+        ));
+    }
+    let (host, port) = match entry.split_once(':') {
+        Some((host, port)) => (host, Some(entry_port(port)?)),
+        None => (entry, None),
+    };
+    if host.contains('/') || host.parse::<IpAddr>().is_ok() {
+        return Ok((Entry::Network(host.parse()?), port));
+    }
+    let name = |host: &str| {
+        EgressEndpoint::new(host, 443)
+            .map(|endpoint| endpoint.host)
+            .map_err(|_| Error::InvalidInput("not a host name, address or range".into()))
+    };
+    Ok(match host.strip_prefix("*.") {
+        Some(domain) => (Entry::Domain(name(domain)?), port),
+        None => (Entry::Name(name(host)?), port),
+    })
 }
 
 fn numeric_ipv4_name(host: &str) -> bool {
@@ -112,6 +333,10 @@ pub struct HttpConnectPolicy {
     endpoints: Vec<EgressEndpoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    domain_endpoints: Vec<EgressEndpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    addresses: Vec<AddressRule>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     public_web: bool,
 }
@@ -123,6 +348,10 @@ struct PolicyData {
     #[serde(default)]
     domains: Vec<String>,
     #[serde(default)]
+    domain_endpoints: Vec<EgressEndpoint>,
+    #[serde(default)]
+    addresses: Vec<AddressRule>,
+    #[serde(default)]
     public_web: bool,
 }
 
@@ -130,16 +359,44 @@ impl TryFrom<PolicyData> for HttpConnectPolicy {
     type Error = Error;
     fn try_from(value: PolicyData) -> Result<Self> {
         if value.public_web {
-            if !value.endpoints.is_empty() || !value.domains.is_empty() {
+            if !value.endpoints.is_empty()
+                || !value.domains.is_empty()
+                || !value.domain_endpoints.is_empty()
+                || !value.addresses.is_empty()
+            {
                 return Err(Error::InvalidInput(
                     "public-web policy cannot contain endpoint grants".into(),
                 ));
             }
             Ok(Self::public_web())
         } else {
-            Self::with_domains(value.endpoints, value.domains)
+            Self::build(
+                value.endpoints,
+                value.domains,
+                value.domain_endpoints,
+                value.addresses,
+            )
         }
     }
+}
+
+fn capped<T: Ord>(items: impl IntoIterator<Item = T>, what: &str) -> Result<Vec<T>> {
+    let mut unique = BTreeSet::new();
+    for (index, item) in items.into_iter().enumerate() {
+        if index >= MAX_ENDPOINTS {
+            return Err(Error::InvalidInput(format!(
+                "egress allows at most 128 {what} entries"
+            )));
+        }
+        unique.insert(item);
+    }
+    Ok(unique.into_iter().collect())
+}
+
+fn domain_matches(domain: &str, host: &str) -> bool {
+    host.len() > domain.len() + 1
+        && host.ends_with(domain)
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
 }
 
 impl HttpConnectPolicy {
@@ -151,32 +408,72 @@ impl HttpConnectPolicy {
         endpoints: impl IntoIterator<Item = EgressEndpoint>,
         domains: impl IntoIterator<Item = String>,
     ) -> Result<Self> {
-        let mut unique = BTreeSet::new();
-        for (index, endpoint) in endpoints.into_iter().enumerate() {
-            if index >= MAX_ENDPOINTS {
-                return Err(Error::InvalidInput(
-                    "egress allows at most 128 endpoint entries".into(),
-                ));
+        Self::build(endpoints, domains, Vec::new(), Vec::new())
+    }
+
+    pub fn allowlist<S: AsRef<str>>(entries: impl IntoIterator<Item = S>) -> Result<Self> {
+        let mut endpoints = Vec::new();
+        let mut domains = Vec::new();
+        let mut domain_endpoints = Vec::new();
+        let mut addresses = Vec::new();
+        for entry in entries {
+            let entry = entry.as_ref();
+            let (rule, port) = parse_entry(entry).map_err(|error| {
+                let shown: String = entry.chars().take(100).collect();
+                Error::InvalidInput(format!("allowlist entry {shown:?}: {}", reason(error)))
+            })?;
+            let ports = port.map_or(vec![80, 443], |port| vec![port]);
+            match rule {
+                Entry::Domain(domain) if port.is_none() => domains.push(domain),
+                Entry::Domain(domain) => {
+                    domain_endpoints.extend(ports.into_iter().map(|port| EgressEndpoint {
+                        host: domain.clone(),
+                        port,
+                    }));
+                }
+                Entry::Name(host) => {
+                    endpoints.extend(ports.into_iter().map(|port| EgressEndpoint {
+                        host: host.clone(),
+                        port,
+                    }));
+                }
+                Entry::Network(network) => {
+                    addresses.extend(ports.into_iter().map(|port| AddressRule { network, port }));
+                }
             }
-            unique.insert(endpoint);
         }
-        let mut unique_domains = BTreeSet::new();
-        for (index, domain) in domains.into_iter().enumerate() {
-            if index >= MAX_ENDPOINTS {
-                return Err(Error::InvalidInput(
-                    "egress allows at most 128 domain entries".into(),
-                ));
-            }
-            unique_domains.insert(EgressEndpoint::new(domain, 443)?.host);
-        }
-        if unique.is_empty() && unique_domains.is_empty() {
+        Self::build(endpoints, domains, domain_endpoints, addresses)
+    }
+
+    fn build(
+        endpoints: impl IntoIterator<Item = EgressEndpoint>,
+        domains: impl IntoIterator<Item = String>,
+        domain_endpoints: impl IntoIterator<Item = EgressEndpoint>,
+        addresses: impl IntoIterator<Item = AddressRule>,
+    ) -> Result<Self> {
+        let endpoints = capped(endpoints, "endpoint")?;
+        let domains = capped(domains, "domain")?
+            .into_iter()
+            .map(|domain| EgressEndpoint::new(domain, 443).map(|endpoint| endpoint.host))
+            .collect::<Result<BTreeSet<_>>>()?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let domain_endpoints = capped(domain_endpoints, "domain")?;
+        let addresses = capped(addresses, "address")?;
+        if endpoints.is_empty()
+            && domains.is_empty()
+            && domain_endpoints.is_empty()
+            && addresses.is_empty()
+        {
             return Err(Error::InvalidInput(
                 "egress endpoint policy is empty".into(),
             ));
         }
         Ok(Self {
-            endpoints: unique.into_iter().collect(),
-            domains: unique_domains.into_iter().collect(),
+            endpoints,
+            domains,
+            domain_endpoints,
+            addresses,
             public_web: false,
         })
     }
@@ -185,6 +482,8 @@ impl HttpConnectPolicy {
         Self {
             endpoints: Vec::new(),
             domains: Vec::new(),
+            domain_endpoints: Vec::new(),
+            addresses: Vec::new(),
             public_web: true,
         }
     }
@@ -201,11 +500,37 @@ impl HttpConnectPolicy {
         }
         self.endpoints.binary_search(endpoint).is_ok()
             || (matches!(endpoint.port, 80 | 443)
-                && self.domains.iter().any(|domain| {
-                    endpoint.host.len() > domain.len() + 1
-                        && endpoint.host.ends_with(domain)
-                        && endpoint.host.as_bytes()[endpoint.host.len() - domain.len() - 1] == b'.'
-                }))
+                && self
+                    .domains
+                    .iter()
+                    .any(|domain| domain_matches(domain, &endpoint.host)))
+            || self.domain_endpoints.iter().any(|domain| {
+                domain.port == endpoint.port && domain_matches(&domain.host, &endpoint.host)
+            })
+    }
+
+    pub(crate) fn allows_address(&self, address: SocketAddr) -> bool {
+        !self.public_web
+            && self
+                .addresses
+                .iter()
+                .any(|rule| rule.port == address.port() && rule.network.contains(address.ip()))
+    }
+
+    pub(crate) fn allows_target(&self, target: &Target) -> bool {
+        match target {
+            Target::Name(endpoint) => {
+                self.allows(endpoint) && !(self.public_web && endpoint.port != 443)
+            }
+            Target::Address(address) => self.allows_address(*address),
+        }
+    }
+}
+
+fn reason(error: Error) -> String {
+    match error {
+        Error::InvalidInput(reason) => reason,
+        other => other.to_string(),
     }
 }
 
@@ -345,9 +670,19 @@ impl EgressConfig {
         (!bypass).then_some(proxy)
     }
 
-    pub(crate) fn private_allowed(&self, host: &str, ip: Ipv4Addr) -> bool {
+    fn proxy_for_address(&self, ip: IpAddr) -> Option<&UpstreamProxy> {
+        let proxy = self.upstream_proxy.as_ref()?;
+        let bypass = self.no_proxy.iter().any(|item| {
+            item.trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|listed| canonical_ip(listed) == ip)
+        });
+        (!bypass).then_some(proxy)
+    }
+
+    pub(crate) fn private_allowed(&self, host: Option<&str>, ip: Ipv4Addr) -> bool {
         self.private_allow.iter().any(|allow| match allow {
-            PrivateAllow::Host(pattern) => host_matches(pattern, host),
+            PrivateAllow::Host(pattern) => host.is_some_and(|host| host_matches(pattern, host)),
             PrivateAllow::Cidr(network, prefix) => cidr_contains(*network, *prefix, ip),
         })
     }
@@ -600,18 +935,37 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn authority(value: &str) -> io::Result<EgressEndpoint> {
-    let (host, port) = value
-        .split_once(':')
-        .ok_or_else(|| invalid("missing CONNECT port"))?;
+fn authority(value: &str) -> io::Result<Target> {
+    let (host, port) = match value.strip_prefix('[') {
+        Some(rest) => rest
+            .split_once("]:")
+            .ok_or_else(|| invalid("invalid CONNECT authority"))?,
+        None => value
+            .split_once(':')
+            .ok_or_else(|| invalid("missing CONNECT port"))?,
+    };
     if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid("invalid CONNECT port"));
     }
-    let port = port.parse().map_err(|_| invalid("invalid CONNECT port"))?;
-    EgressEndpoint::new(host, port).map_err(|_| invalid("invalid CONNECT authority"))
+    let port: u16 = port.parse().map_err(|_| invalid("invalid CONNECT port"))?;
+    if port == 0 {
+        return Err(invalid("invalid CONNECT port"));
+    }
+    let address = if value.starts_with('[') {
+        host.parse::<Ipv6Addr>().map(IpAddr::V6).ok()
+    } else {
+        host.parse::<Ipv4Addr>().map(IpAddr::V4).ok()
+    };
+    match address {
+        Some(ip) => Ok(Target::Address(SocketAddr::new(canonical_ip(ip), port))),
+        None if value.starts_with('[') => Err(invalid("invalid CONNECT authority")),
+        None => EgressEndpoint::new(host, port)
+            .map(Target::Name)
+            .map_err(|_| invalid("invalid CONNECT authority")),
+    }
 }
 
-fn parse_headers(bytes: &[u8]) -> io::Result<EgressEndpoint> {
+fn parse_headers(bytes: &[u8]) -> io::Result<Target> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid("invalid CONNECT headers"))?;
     if !text.is_ascii() || !text.ends_with("\r\n\r\n") {
         return Err(invalid("invalid CONNECT headers"));
@@ -680,7 +1034,7 @@ async fn read_head(stream: &mut UnixStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
 }
 
 #[cfg(test)]
-async fn read_request(stream: &mut UnixStream) -> io::Result<(EgressEndpoint, Vec<u8>)> {
+async fn read_request(stream: &mut UnixStream) -> io::Result<(Target, Vec<u8>)> {
     let (head, pending) = read_head(stream).await?;
     Ok((parse_headers(&head)?, pending))
 }
@@ -696,9 +1050,9 @@ async fn connection(
     scope: AccessScope,
     egress: &Egress,
 ) -> io::Result<()> {
-    let (endpoint, pending) = match timeout(SETUP_TIMEOUT, read_head(&mut client)).await {
+    let (target, pending) = match timeout(SETUP_TIMEOUT, read_head(&mut client)).await {
         Ok(Ok((head, pending))) => match parse_headers(&head) {
-            Ok(endpoint) => (endpoint, pending),
+            Ok(target) => (target, pending),
             Err(error) if error.kind() == io::ErrorKind::Unsupported && policy.public_web => {
                 return crate::public_http::serve(client, head, pending, scope, egress).await;
             }
@@ -724,8 +1078,9 @@ async fn connection(
             return Ok(());
         }
     };
-    if !policy.allows(&endpoint) || (policy.public_web && endpoint.port != 443) {
-        scope.record(endpoint.host(), endpoint.port(), AccessDecision::Denied);
+    let (host, port) = (target.host(), target.port());
+    if !policy.allows_target(&target) {
+        scope.record(&host, port, AccessDecision::Denied);
         response(
             &mut client,
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -733,10 +1088,19 @@ async fn connection(
         .await?;
         return Ok(());
     }
-    let remote = match remote_for(&endpoint, &inspection, egress).await {
+    let (remote, inspection) = match &target {
+        Target::Name(endpoint) => (
+            remote_for(endpoint, &inspection, egress).await,
+            inspection
+                .filter(|inspection| inspection.covers(endpoint))
+                .map(|inspection| (inspection, endpoint.clone())),
+        ),
+        Target::Address(address) => (connect_address(*address, egress).await, None),
+    };
+    let remote = match remote {
         Ok(remote) => remote,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            scope.record(endpoint.host(), endpoint.port(), AccessDecision::Denied);
+            scope.record(&host, port, AccessDecision::Denied);
             response(
                 &mut client,
                 b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -745,7 +1109,7 @@ async fn connection(
             return Ok(());
         }
         Err(_) => {
-            scope.record(endpoint.host(), endpoint.port(), AccessDecision::Failed);
+            scope.record(&host, port, AccessDecision::Failed);
             response(
                 &mut client,
                 b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -760,8 +1124,8 @@ async fn connection(
         .from_guest
         .fetch_add(pending.len() as u64, Ordering::Relaxed);
     let client = Counted::new(client, scope.counters());
-    let result = tunnel(client, pending, remote, policy, inspection, &endpoint).await;
-    scope.record(endpoint.host(), endpoint.port(), AccessDecision::Allowed);
+    let result = tunnel(client, pending, remote, policy, inspection).await;
+    scope.record(&host, port, AccessDecision::Allowed);
     result
 }
 
@@ -777,7 +1141,7 @@ fn remote_for(
         .as_ref()
         .and_then(|inspection| inspection.test_route(&endpoint));
     #[cfg(not(test))]
-    let test_route: Option<std::net::SocketAddr> = {
+    let test_route: Option<SocketAddr> = {
         let _ = inspection;
         None
     };
@@ -794,16 +1158,13 @@ async fn tunnel<S>(
     pending: Vec<u8>,
     mut remote: TcpStream,
     policy: &HttpConnectPolicy,
-    inspection: Option<crate::secret_https::Inspection>,
-    endpoint: &EgressEndpoint,
+    inspection: Option<(crate::secret_https::Inspection, EgressEndpoint)>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if let Some(inspection) = inspection.filter(|inspection| inspection.covers(endpoint)) {
-        return inspection
-            .serve(client, pending, remote, endpoint.clone())
-            .await;
+    if let Some((inspection, endpoint)) = inspection {
+        return inspection.serve(client, pending, remote, endpoint).await;
     }
     timeout(SETUP_TIMEOUT, remote.write_all(&pending)).await??;
     relay(
@@ -851,15 +1212,51 @@ pub(crate) async fn connect(endpoint: &EgressEndpoint, egress: &Egress) -> io::R
         let checked = *addresses
             .first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no destination addresses"))?;
-        return connect_via_proxy(proxy, endpoint, checked).await;
+        let target = if proxy.by_name {
+            format!("{}:{}", endpoint.host, endpoint.port)
+        } else {
+            checked.to_string()
+        };
+        return connect_via_proxy(proxy, &target).await;
     }
-    dial(addresses, TcpStream::connect::<SocketAddrV4>).await
+    dial(addresses, |address| tcp_connect(address.into())).await
 }
 
-async fn dial<T, F, Fut>(addresses: Vec<SocketAddrV4>, connect: F) -> io::Result<T>
+async fn connect_address(address: SocketAddr, egress: &Egress) -> io::Result<TcpStream> {
+    let address = SocketAddr::new(canonical_ip(address.ip()), address.port());
+    if !address_permitted(address.ip(), None, &local_addresses()?, &egress.config) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "destination address is not public",
+        ));
+    }
+    if let Some(proxy) = egress.config.proxy_for_address(address.ip()) {
+        return connect_via_proxy(proxy, &address.to_string()).await;
+    }
+    dial(vec![address], tcp_connect).await
+}
+
+#[cfg(test)]
+pub(crate) static TEST_DIAL: std::sync::Mutex<std::collections::BTreeMap<SocketAddr, SocketAddr>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn tcp_connect(
+    address: SocketAddr,
+) -> impl Future<Output = io::Result<TcpStream>> + Send + 'static {
+    #[cfg(test)]
+    let address = TEST_DIAL
+        .lock()
+        .unwrap()
+        .get(&address)
+        .copied()
+        .unwrap_or(address);
+    TcpStream::connect(address)
+}
+
+async fn dial<A, T, F, Fut>(addresses: Vec<A>, connect: F) -> io::Result<T>
 where
     T: Send + 'static,
-    F: Fn(SocketAddrV4) -> Fut,
+    F: Fn(A) -> Fut,
     Fut: Future<Output = io::Result<T>> + Send + 'static,
 {
     timeout(SETUP_TIMEOUT, async {
@@ -907,21 +1304,12 @@ fn looks_internal(host: &str) -> bool {
             .any(|suffix| host.ends_with(suffix))
 }
 
-async fn connect_via_proxy(
-    proxy: &UpstreamProxy,
-    endpoint: &EgressEndpoint,
-    checked: SocketAddrV4,
-) -> io::Result<TcpStream> {
+async fn connect_via_proxy(proxy: &UpstreamProxy, target: &str) -> io::Result<TcpStream> {
     let mut stream = timeout(
         SETUP_TIMEOUT,
         TcpStream::connect((proxy.host.as_str(), proxy.port)),
     )
     .await??;
-    let target = if proxy.by_name {
-        format!("{}:{}", endpoint.host, endpoint.port)
-    } else {
-        checked.to_string()
-    };
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(authorization) = &proxy.authorization {
         request.push_str(&format!("Proxy-Authorization: {authorization}\r\n"));
@@ -984,7 +1372,7 @@ fn resolve(endpoint: &EgressEndpoint, egress: &EgressConfig) -> io::Result<Vec<S
     if let Some(candidates) = test_answer(&endpoint.host) {
         return checked_addresses(
             candidates?,
-            &local_ipv4_addresses()?,
+            &local_addresses()?,
             endpoint.port,
             &endpoint.host,
             egress,
@@ -1033,7 +1421,7 @@ fn resolve(endpoint: &EgressEndpoint, egress: &EgressConfig) -> io::Result<Vec<S
     }
     checked_addresses(
         candidates,
-        &local_ipv4_addresses()?,
+        &local_addresses()?,
         endpoint.port,
         &endpoint.host,
         egress,
@@ -1041,6 +1429,16 @@ fn resolve(endpoint: &EgressEndpoint, egress: &EgressConfig) -> io::Result<Vec<S
 }
 
 pub fn local_ipv4_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
+    Ok(local_addresses()?
+        .into_iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+        .collect())
+}
+
+pub(crate) fn local_addresses() -> io::Result<BTreeSet<IpAddr>> {
     let mut interfaces = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&raw mut interfaces) } != 0 {
         return Err(io::Error::last_os_error());
@@ -1056,11 +1454,22 @@ pub fn local_ipv4_addresses() -> io::Result<BTreeSet<Ipv4Addr>> {
     let mut current = interfaces;
     while !current.is_null() {
         let interface = unsafe { &*current };
-        if !interface.ifa_addr.is_null()
-            && unsafe { (*interface.ifa_addr).sa_family as i32 } == libc::AF_INET
-        {
-            let address = unsafe { &*(interface.ifa_addr.cast::<libc::sockaddr_in>()) };
-            result.insert(Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)));
+        if !interface.ifa_addr.is_null() {
+            match unsafe { (*interface.ifa_addr).sa_family as i32 } {
+                libc::AF_INET => {
+                    let address = unsafe { &*(interface.ifa_addr.cast::<libc::sockaddr_in>()) };
+                    result.insert(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                        address.sin_addr.s_addr,
+                    ))));
+                }
+                libc::AF_INET6 => {
+                    let address = unsafe { &*(interface.ifa_addr.cast::<libc::sockaddr_in6>()) };
+                    result.insert(canonical_ip(IpAddr::V6(Ipv6Addr::from(
+                        address.sin6_addr.s6_addr,
+                    ))));
+                }
+                _ => {}
+            }
         }
         current = interface.ifa_next;
     }
@@ -1082,21 +1491,34 @@ fn never_allowed_ipv4(ip: Ipv4Addr) -> bool {
         .any(|(network, prefix)| ip & (u32::MAX << (32 - prefix)) == *network)
 }
 
+fn address_permitted(
+    ip: IpAddr,
+    host: Option<&str>,
+    local: &BTreeSet<IpAddr>,
+    egress: &EgressConfig,
+) -> bool {
+    let ip = canonical_ip(ip);
+    !local.contains(&ip)
+        && match ip {
+            IpAddr::V4(v4) => {
+                !never_allowed_ipv4(v4) && (public_ipv4(v4) || egress.private_allowed(host, v4))
+            }
+            IpAddr::V6(v6) => public_ipv6(v6),
+        }
+}
+
 fn checked_addresses(
     candidates: Vec<Ipv4Addr>,
-    local: &BTreeSet<Ipv4Addr>,
+    local: &BTreeSet<IpAddr>,
     port: u16,
     host: &str,
     egress: &EgressConfig,
 ) -> io::Result<Vec<SocketAddrV4>> {
-    let permitted = |ip: Ipv4Addr| {
-        !local.contains(&ip)
-            && !never_allowed_ipv4(ip)
-            && (public_ipv4(ip) || egress.private_allowed(host, ip))
-    };
     if candidates.is_empty()
         || candidates.len() > MAX_ADDRESSES
-        || candidates.iter().any(|ip| !permitted(*ip))
+        || candidates
+            .iter()
+            .any(|ip| !address_permitted(IpAddr::V4(*ip), Some(host), local, egress))
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1109,6 +1531,20 @@ fn checked_addresses(
         .filter(|ip| seen.insert(*ip))
         .map(|ip| SocketAddrV4::new(ip, port))
         .collect())
+}
+
+fn public_ipv6(ip: Ipv6Addr) -> bool {
+    const DENIED: &[(u128, u8)] = &[
+        (0x2001_0000 << 96, 23),
+        (0x2001_0db8 << 96, 32),
+        (0x2002 << 112, 16),
+        (0x3fff << 112, 20),
+    ];
+    let bits = u128::from(ip);
+    bits >> 125 == 0b001
+        && !DENIED.iter().any(|(network, prefix)| {
+            high_bits(bits, 128, *prefix) == high_bits(*network, 128, *prefix)
+        })
 }
 
 fn public_ipv4(ip: Ipv4Addr) -> bool {
@@ -1412,20 +1848,20 @@ mod tests {
     async fn dial_connects_real_sockets_past_a_refusing_address() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let live = match listener.local_addr().unwrap() {
-            std::net::SocketAddr::V4(address) => address,
-            std::net::SocketAddr::V6(_) => unreachable!(),
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(_) => unreachable!(),
         };
         let closed = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             match probe.local_addr().unwrap() {
-                std::net::SocketAddr::V4(address) => address,
-                std::net::SocketAddr::V6(_) => unreachable!(),
+                SocketAddr::V4(address) => address,
+                SocketAddr::V6(_) => unreachable!(),
             }
         };
         let stream = dial(vec![closed, live], TcpStream::connect::<SocketAddrV4>)
             .await
             .unwrap();
-        assert_eq!(stream.peer_addr().unwrap(), std::net::SocketAddr::V4(live));
+        assert_eq!(stream.peer_addr().unwrap(), SocketAddr::V4(live));
     }
 
     #[tokio::test]
@@ -1633,7 +2069,7 @@ mod tests {
         ] {
             assert_eq!(
                 parse_headers(request.as_bytes()).unwrap(),
-                EgressEndpoint::new("example.org", 443).unwrap(),
+                Target::Name(EgressEndpoint::new("example.org", 443).unwrap()),
                 "{request}"
             );
         }
@@ -1647,11 +2083,49 @@ mod tests {
             "CONNECT example.org:443 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
             "CONNECT example.org:443 HTTP/1.1\r\n Fold: value\r\n\r\n",
             "CONNECT example.org:443 HTTP/1.1\r\nBad : value\r\n\r\n",
-            "CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n",
             "CONNECT example.org:443@other.org HTTP/1.1\r\n\r\n",
+            "CONNECT 2130706433:443 HTTP/1.1\r\n\r\n",
+            "CONNECT 0x7f.1:443 HTTP/1.1\r\n\r\n",
+            "CONNECT 0177.0.0.1:443 HTTP/1.1\r\n\r\n",
+            "CONNECT 127.1:443 HTTP/1.1\r\n\r\n",
+            "CONNECT 127.0.0.1.:443 HTTP/1.1\r\n\r\n",
+            "CONNECT [127.0.0.1]:443 HTTP/1.1\r\n\r\n",
+            "CONNECT ::1:443 HTTP/1.1\r\n\r\n",
+            "CONNECT [::1]443 HTTP/1.1\r\n\r\n",
+            "CONNECT [::1] HTTP/1.1\r\n\r\n",
+            "CONNECT [fe80::1%25eth0]:443 HTTP/1.1\r\n\r\n",
+            "CONNECT [fe80::1%eth0]:443 HTTP/1.1\r\n\r\n",
+            "CONNECT 10.0.0.1:0 HTTP/1.1\r\n\r\n",
+            "CONNECT 10.0.0.1:+443 HTTP/1.1\r\n\r\n",
+            "CONNECT 10.0.0.1:443 HTTP/1.1\r\nHost: 10.0.0.2:443\r\n\r\n",
             "CONNECT example.org:443 HTTP/1.1\nX: y\r\n\r\n",
         ] {
             assert!(parse_headers(request.as_bytes()).is_err(), "{request}");
+        }
+        for (request, expected) in [
+            ("CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n", "127.0.0.1:443"),
+            (
+                "CONNECT 10.20.1.5:7999 HTTP/1.1\r\nHost: 10.20.1.5:7999\r\n\r\n",
+                "10.20.1.5:7999",
+            ),
+            (
+                "CONNECT [2001:db8::1]:443 HTTP/1.1\r\n\r\n",
+                "[2001:db8::1]:443",
+            ),
+            (
+                "CONNECT [::ffff:a9fe:a9fe]:80 HTTP/1.1\r\n\r\n",
+                "169.254.169.254:80",
+            ),
+            (
+                "CONNECT [::FFFF:93.184.216.34]:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n",
+                "93.184.216.34:443",
+            ),
+        ] {
+            assert_eq!(
+                parse_headers(request.as_bytes()).unwrap(),
+                Target::Address(expected.parse().unwrap()),
+                "{request}"
+            );
         }
     }
 
@@ -1695,10 +2169,10 @@ mod tests {
             .is_err()
         );
         let direct = EgressConfig::default();
-        let check = |candidates: Vec<Ipv4Addr>, local: BTreeSet<Ipv4Addr>| {
+        let check = |candidates: Vec<Ipv4Addr>, local: BTreeSet<IpAddr>| {
             checked_addresses(candidates, &local, 443, "example.com", &direct)
         };
-        assert!(check(vec![public], BTreeSet::from([public])).is_err());
+        assert!(check(vec![public], BTreeSet::from([IpAddr::V4(public)])).is_err());
         assert_eq!(
             check(vec![public, public], BTreeSet::new()).unwrap(),
             vec![SocketAddrV4::new(public, 443)]
@@ -2098,6 +2572,618 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    fn address(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    fn name(host: &str, port: u16) -> EgressEndpoint {
+        EgressEndpoint::new(host, port).unwrap()
+    }
+
+    #[test]
+    fn allowlist_entries_name_hosts_wildcards_addresses_and_ranges_with_ports() {
+        let policy = HttpConnectPolicy::allowlist([
+            "10.20.0.0/16",
+            "git.example.com:7999",
+            "203.0.113.7",
+            "*.example.com:8443",
+            "[2001:db8::/32]:443",
+            "2001:db8:1::1",
+            "API.example.net.",
+            "*.example.org",
+            "198.51.100.0/24:8080",
+        ])
+        .unwrap();
+        for (host, port, allowed) in [
+            ("git.example.com", 7999, true),
+            ("git.example.com", 443, false),
+            ("git.example.com", 80, false),
+            ("api.example.net", 80, true),
+            ("api.example.net", 443, true),
+            ("api.example.net", 8080, false),
+            ("a.example.com", 8443, true),
+            ("a.b.example.com", 8443, true),
+            ("a.example.com", 443, false),
+            ("example.com", 8443, false),
+            ("evilexample.com", 8443, false),
+            ("x.example.org", 443, true),
+            ("x.example.org", 8443, false),
+            ("ten-twenty.example", 443, false),
+        ] {
+            assert_eq!(policy.allows(&name(host, port)), allowed, "{host}:{port}");
+        }
+        for (target, allowed) in [
+            ("10.20.0.0:80", true),
+            ("10.20.255.255:443", true),
+            ("10.20.1.5:7999", false),
+            ("10.21.0.1:443", false),
+            ("203.0.113.7:443", true),
+            ("203.0.113.8:443", false),
+            ("198.51.100.9:8080", true),
+            ("198.51.100.9:443", false),
+            ("[2001:db8::5]:443", true),
+            ("[2001:db8::5]:80", false),
+            ("[2001:db8:1::1]:80", true),
+            ("[2001:db8:1::2]:80", false),
+            ("[::ffff:10.20.0.5]:443", true),
+            ("[::a14:5]:443", false),
+        ] {
+            assert_eq!(policy.allows_address(address(target)), allowed, "{target}");
+        }
+        assert!(!HttpConnectPolicy::public_web().allows_address(address("93.184.216.34:443")));
+        assert!(
+            !HttpConnectPolicy::public_web()
+                .allows_target(&Target::Address(address("93.184.216.34:443")))
+        );
+        assert!(
+            HttpConnectPolicy::allowlist(["0.0.0.0/0"])
+                .unwrap()
+                .allows_address(address("8.8.8.8:443"))
+        );
+        assert!(
+            !HttpConnectPolicy::allowlist(["0.0.0.0/0"])
+                .unwrap()
+                .allows_address(address("[2001:db8::1]:443"))
+        );
+        let ipv6_only = HttpConnectPolicy::allowlist(["::/0", "[::ffff:0:0/96]:8443"]).unwrap();
+        assert!(!ipv6_only.allows_address(address("[::ffff:8.8.8.8]:443")));
+        assert!(!ipv6_only.allows_address(address("8.8.8.8:443")));
+        assert!(ipv6_only.allows_address(address("8.8.8.8:8443")));
+        assert!(ipv6_only.allows_address(address("[2606:4700::1111]:80")));
+        assert_eq!(
+            HttpConnectPolicy::allowlist(["::ffff:10.0.0.0/104", "[::ffff:203.0.113.7]:443"])
+                .unwrap(),
+            HttpConnectPolicy::allowlist(["10.0.0.0/8", "203.0.113.7:443"]).unwrap()
+        );
+        assert_eq!(
+            HttpConnectPolicy::allowlist(["pypi.org", "*.github.com"]).unwrap(),
+            HttpConnectPolicy::with_domains(
+                [name("pypi.org", 80), name("pypi.org", 443)],
+                ["github.com".to_string()]
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn allowlist_entries_are_rejected_with_the_entry_named() {
+        for entry in [
+            "",
+            " example.com",
+            "example.com ",
+            "*",
+            "*.",
+            "*.10.0.0.1",
+            "127.1",
+            "0x7f.1",
+            "2130706433",
+            "0177.0.0.1",
+            "10.20.0.1/16",
+            "10.0.0.0/33",
+            "10.0.0.0/",
+            "10.0.0.0/+8",
+            "10.0.0.0/-1",
+            "/8",
+            "2001:db8::1/64",
+            "::/129",
+            "fe80::1%eth0",
+            "[fe80::1%eth0]:443",
+            "example.com:0",
+            "example.com:65536",
+            "example.com:+80",
+            "example.com:",
+            "example.com:80:90",
+            "[10.0.0.1]:443",
+            "[2001:db8::1]:",
+            "[2001:db8::1]443",
+            "[2001:db8::1",
+            "10.0.0.1:0",
+            "*.example.com:0",
+            "user@example.com",
+            "example.com/path",
+        ] {
+            let error = HttpConnectPolicy::allowlist([entry]).unwrap_err();
+            let Error::InvalidInput(message) = error else {
+                panic!("{entry}: {error}");
+            };
+            assert!(
+                message.starts_with(&format!("allowlist entry {entry:?}: ")),
+                "{entry}: {message}"
+            );
+        }
+        assert!(HttpConnectPolicy::allowlist(Vec::<String>::new()).is_err());
+        let many: Vec<String> = (0..65).map(|index| format!("h{index}.example")).collect();
+        assert!(HttpConnectPolicy::allowlist(&many).is_err());
+        assert!(HttpConnectPolicy::allowlist(&many[..64]).is_ok());
+        let ranges: Vec<String> = (0..129)
+            .map(|index| format!("10.0.{index}.0/24:443"))
+            .collect();
+        assert!(HttpConnectPolicy::allowlist(&ranges).is_err());
+        assert!(HttpConnectPolicy::allowlist(&ranges[..128]).is_ok());
+    }
+
+    #[test]
+    fn policies_round_trip_and_older_manifests_load_unchanged() {
+        let policy = HttpConnectPolicy::allowlist([
+            "10.20.0.0/16",
+            "[2001:db8::/32]:443",
+            "*.example.com:8443",
+            "pypi.org",
+        ])
+        .unwrap();
+        let text = serde_json::to_string(&policy).unwrap();
+        assert!(
+            text.contains(r#"{"network":"10.20.0.0/16","port":80}"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"{"network":"2001:db8::/32","port":443}"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""domain_endpoints":[{"host":"example.com","port":8443}]"#),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<HttpConnectPolicy>(&text).unwrap(),
+            policy
+        );
+
+        let older = r#"{"endpoints":[{"host":"pypi.org","port":443}],"domains":["github.com"]}"#;
+        let loaded: HttpConnectPolicy = serde_json::from_str(older).unwrap();
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), older);
+        assert!(loaded.allows(&name("api.github.com", 443)));
+        assert!(!loaded.allows(&name("api.github.com", 8443)));
+        assert!(!loaded.allows_address(address("140.82.112.3:443")));
+        assert_eq!(
+            serde_json::to_string(&HttpConnectPolicy::public_web()).unwrap(),
+            r#"{"endpoints":[],"public_web":true}"#
+        );
+
+        for bad in [
+            r#"{"endpoints":[],"addresses":[{"network":"10.20.0.1/16","port":443}]}"#,
+            r#"{"endpoints":[],"addresses":[{"network":"10.20.0.0/16","port":0}]}"#,
+            r#"{"endpoints":[],"addresses":[{"network":"10.20.0.0/33","port":443}]}"#,
+            r#"{"endpoints":[],"addresses":[{"network":"10.20.0.0/16","port":443,"x":1}]}"#,
+            r#"{"endpoints":[],"domain_endpoints":[{"host":"10.0.0.1","port":443}]}"#,
+            r#"{"endpoints":[],"public_web":true,"addresses":[{"network":"0.0.0.0/0","port":443}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<HttpConnectPolicy>(bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn address_targets_keep_every_host_rule() {
+        let local = BTreeSet::from([
+            "93.184.216.40".parse().unwrap(),
+            "2606:4700::6810:84e5".parse().unwrap(),
+        ]);
+        let open = EgressConfig::default();
+        let permitted = |ip: &str, host: Option<&str>, config: &EgressConfig| {
+            address_permitted(ip.parse().unwrap(), host, &local, config)
+        };
+        for blocked in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "10.20.1.5",
+            "169.254.169.254",
+            "192.168.1.1",
+            "100.64.0.1",
+            "93.184.216.40",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:a9fe:a9fe",
+            "::a9fe:a9fe",
+            "fd00:ec2::254",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "2001::a9fe:a9fe",
+            "2001:db8::1",
+            "3fff::1",
+            "2606:4700::6810:84e5",
+            "::ffff:93.184.216.40",
+        ] {
+            assert!(!permitted(blocked, None, &open), "{blocked}");
+        }
+        for public in [
+            "93.184.216.34",
+            "::ffff:93.184.216.34",
+            "2606:4700::1111",
+            "2a00:1450::1",
+        ] {
+            assert!(permitted(public, None, &open), "{public}");
+        }
+        let intranet = EgressConfig::parse("10.20.0.0/16,gitlab.corp.example", None, "").unwrap();
+        assert!(permitted("10.20.1.5", None, &intranet));
+        assert!(permitted("::ffff:10.20.1.5", None, &intranet));
+        assert!(!permitted("10.21.0.1", None, &intranet));
+        assert!(!permitted("192.168.5.5", None, &intranet));
+        assert!(permitted(
+            "192.168.5.5",
+            Some("gitlab.corp.example"),
+            &intranet
+        ));
+        assert!(!permitted(
+            "169.254.169.254",
+            Some("gitlab.corp.example"),
+            &intranet
+        ));
+        assert!(!permitted("127.0.0.1", None, &intranet));
+        assert!(!permitted(
+            "fd00::1",
+            Some("gitlab.corp.example"),
+            &intranet
+        ));
+    }
+
+    struct TestDial(Vec<SocketAddr>);
+
+    impl TestDial {
+        fn new(routes: &[&str], to: SocketAddr) -> Self {
+            let routes: Vec<SocketAddr> = routes.iter().map(|route| address(route)).collect();
+            let mut table = TEST_DIAL.lock().unwrap();
+            for route in &routes {
+                table.insert(*route, to);
+            }
+            Self(routes)
+        }
+    }
+
+    impl Drop for TestDial {
+        fn drop(&mut self) {
+            let mut table = TEST_DIAL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for route in &self.0 {
+                table.remove(route);
+            }
+        }
+    }
+
+    async fn world_server() -> (SocketAddr, Arc<AtomicU64>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut hello = [0u8; 5];
+                    if socket.read_exact(&mut hello).await.is_ok() && &hello == b"hello" {
+                        let _ = socket.write_all(b"world").await;
+                    }
+                });
+            }
+        });
+        (address, accepted)
+    }
+
+    async fn ask(path: &Path, target: &str) -> u16 {
+        let mut client = UnixStream::connect(path).await.unwrap();
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut status = [0u8; 12];
+        timeout(Duration::from_secs(2), client.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        let status: u16 = std::str::from_utf8(&status[9..]).unwrap().parse().unwrap();
+        if status == 200 {
+            let mut rest = [0u8; 27];
+            client.read_exact(&mut rest).await.unwrap();
+            client.write_all(b"hello").await.unwrap();
+            let mut reply = [0u8; 5];
+            timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&reply, b"world");
+        }
+        status
+    }
+
+    async fn broker_with(
+        policy: HttpConnectPolicy,
+        config: EgressConfig,
+    ) -> (
+        Broker,
+        tempfile::TempDir,
+        Arc<std::sync::Mutex<Vec<AccessRecord>>>,
+    ) {
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink: AccessSink = {
+            let records = records.clone();
+            Arc::new(move |record| records.lock().unwrap().push(record))
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let broker = Broker::bind(
+            &directory.path().join("egress.sock"),
+            policy,
+            None,
+            Some(sink),
+            Arc::new(config),
+        )
+        .await
+        .unwrap();
+        (broker, directory, records)
+    }
+
+    async fn settled(
+        records: &std::sync::Mutex<Vec<AccessRecord>>,
+        count: usize,
+    ) -> Vec<(String, u16, AccessDecision)> {
+        timeout(Duration::from_secs(5), async {
+            while records.lock().unwrap().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut seen: Vec<_> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| (record.host.clone(), record.port, record.decision))
+            .collect();
+        seen.sort_by(|left, right| (&left.0, left.1).cmp(&(&right.0, right.1)));
+        seen
+    }
+
+    #[tokio::test]
+    async fn broker_reaches_a_listed_range_and_a_host_port_and_nothing_else() {
+        let (upstream, accepted) = world_server().await;
+        let _dial = TestDial::new(
+            &[
+                "10.20.1.5:443",
+                "10.20.1.5:22",
+                "10.30.0.1:443",
+                "93.184.216.50:7999",
+                "93.184.216.50:443",
+                "93.184.216.51:443",
+            ],
+            upstream,
+        );
+        let _git = TestDns::new(
+            "git.ranges.example",
+            Some(vec![Ipv4Addr::new(93, 184, 216, 50)]),
+        );
+        let _other = TestDns::new(
+            "other.ranges.example",
+            Some(vec![Ipv4Addr::new(93, 184, 216, 51)]),
+        );
+        let policy =
+            HttpConnectPolicy::allowlist(["10.20.0.0/16", "git.ranges.example:7999"]).unwrap();
+        let (mut broker, directory, records) = broker_with(
+            policy,
+            EgressConfig::parse("10.20.0.0/16", None, "").unwrap(),
+        )
+        .await;
+        let path = directory.path().join("egress.sock");
+        for (target, expected) in [
+            ("10.20.1.5:443", 200),
+            ("git.ranges.example:7999", 200),
+            ("[::ffff:10.20.1.5]:443", 200),
+            ("10.20.1.5:22", 403),
+            ("10.30.0.1:443", 403),
+            ("git.ranges.example:443", 403),
+            ("other.ranges.example:443", 403),
+            ("93.184.216.50:7999", 403),
+        ] {
+            assert_eq!(ask(&path, target).await, expected, "{target}");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        let seen = settled(&records, 8).await;
+        broker.shutdown().await.unwrap();
+        use AccessDecision::{Allowed, Denied};
+        assert_eq!(
+            seen,
+            [
+                ("10.20.1.5".to_string(), 22, Denied),
+                ("10.20.1.5".to_string(), 443, Allowed),
+                ("10.20.1.5".to_string(), 443, Allowed),
+                ("10.30.0.1".to_string(), 443, Denied),
+                ("93.184.216.50".to_string(), 7999, Denied),
+                ("git.ranges.example".to_string(), 443, Denied),
+                ("git.ranges.example".to_string(), 7999, Allowed),
+                ("other.ranges.example".to_string(), 443, Denied),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_ranges_never_widen_the_host_rules_or_admit_names() {
+        let (upstream, accepted) = world_server().await;
+        let _dial = TestDial::new(
+            &[
+                "169.254.169.254:80",
+                "10.20.9.9:443",
+                "93.184.216.60:443",
+                "93.184.216.60:8000",
+                "[2606:4700::1111]:443",
+                "[fd00:ec2::254]:80",
+                "[64:ff9b::a9fe:a9fe]:80",
+                "93.184.216.61:443",
+            ],
+            upstream,
+        );
+        let _stalled = TestDns::new("unlisted.ranges.example", None);
+        let _private = TestDns::new(
+            "private.ranges.example",
+            Some(vec![Ipv4Addr::new(10, 20, 9, 9)]),
+        );
+        let _public = TestDns::new(
+            "public.ranges.example",
+            Some(vec![Ipv4Addr::new(93, 184, 216, 61)]),
+        );
+        let policy = HttpConnectPolicy::allowlist([
+            "0.0.0.0/0",
+            "::/0",
+            "private.ranges.example",
+            "public.ranges.example",
+        ])
+        .unwrap();
+        let (mut broker, directory, records) = broker_with(policy, EgressConfig::default()).await;
+        let path = directory.path().join("egress.sock");
+        let started = Instant::now();
+        for (target, expected) in [
+            ("93.184.216.60:443", 200),
+            ("[2606:4700::1111]:443", 200),
+            ("public.ranges.example:443", 200),
+            ("93.184.216.60:8000", 403),
+            ("169.254.169.254:80", 403),
+            ("[::ffff:a9fe:a9fe]:80", 403),
+            ("[fd00:ec2::254]:80", 403),
+            ("[64:ff9b::a9fe:a9fe]:80", 403),
+            ("10.20.9.9:443", 403),
+            ("private.ranges.example:443", 403),
+            ("unlisted.ranges.example:443", 403),
+        ] {
+            assert_eq!(ask(&path, target).await, expected, "{target}");
+        }
+        assert!(started.elapsed() < SETUP_TIMEOUT, "{:?}", started.elapsed());
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        let seen = settled(&records, 11).await;
+        broker.shutdown().await.unwrap();
+        assert!(seen.contains(&("169.254.169.254".to_string(), 80, AccessDecision::Denied)));
+        assert!(seen.contains(&("fd00:ec2::254".to_string(), 80, AccessDecision::Denied)));
+        assert!(seen.contains(&("2606:4700::1111".to_string(), 443, AccessDecision::Allowed)));
+        assert!(seen.contains(&(
+            "unlisted.ranges.example".to_string(),
+            443,
+            AccessDecision::Denied
+        )));
+        assert_eq!(
+            seen.iter()
+                .filter(|(_, _, decision)| *decision == AccessDecision::Allowed)
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn open_mode_still_refuses_address_targets() {
+        let (upstream, accepted) = world_server().await;
+        let _dial = TestDial::new(&["93.184.216.70:443"], upstream);
+        let (mut broker, directory, records) =
+            broker_with(HttpConnectPolicy::public_web(), EgressConfig::default()).await;
+        assert_eq!(
+            ask(&directory.path().join("egress.sock"), "93.184.216.70:443").await,
+            403
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+        let seen = settled(&records, 1).await;
+        broker.shutdown().await.unwrap();
+        assert_eq!(
+            seen,
+            [("93.184.216.70".to_string(), 443, AccessDecision::Denied)]
+        );
+    }
+
+    #[tokio::test]
+    async fn address_targets_tunnel_through_the_upstream_proxy_by_address() {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_address = proxy.local_addr().unwrap();
+        let heads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let proxy_task = {
+            let heads = heads.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut client, _) = proxy.accept().await.unwrap();
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        client.read_exact(&mut byte).await.unwrap();
+                        head.push(byte[0]);
+                    }
+                    heads.lock().unwrap().push(String::from_utf8(head).unwrap());
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            })
+        };
+        let (upstream, accepted) = world_server().await;
+        let _dial = TestDial::new(&["93.184.216.80:443"], upstream);
+        let config = EgressConfig::parse(
+            "",
+            Some(&format!("http://127.0.0.1:{}", proxy_address.port())),
+            "93.184.216.80",
+        )
+        .unwrap();
+        let by_name = EgressConfig {
+            upstream_proxy: config
+                .upstream_proxy
+                .clone()
+                .map(|proxy| proxy.connect_by_name(true)),
+            ..config.clone()
+        };
+        let egress = Egress::new(Arc::new(by_name));
+        connect_address(address("[2606:4700::2222]:443"), &egress)
+            .await
+            .unwrap();
+        connect_address(address("[::ffff:93.184.216.81]:8443"), &egress)
+            .await
+            .unwrap();
+        let denied = connect_address(address("169.254.169.254:80"), &egress)
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        let mut direct = connect_address(address("93.184.216.80:443"), &egress)
+            .await
+            .unwrap();
+        direct.write_all(b"hello").await.unwrap();
+        let mut reply = [0u8; 5];
+        direct.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"world");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        proxy_task.abort();
+        let heads = heads.lock().unwrap().clone();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(
+            heads[0].starts_with("CONNECT [2606:4700::2222]:443 HTTP/1.1\r\n"),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[1].starts_with("CONNECT 93.184.216.81:8443 HTTP/1.1\r\n"),
+            "{}",
+            heads[1]
+        );
     }
 
     #[tokio::test]
