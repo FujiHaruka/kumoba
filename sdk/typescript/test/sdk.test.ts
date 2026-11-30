@@ -269,6 +269,16 @@ describe("running capacity", () => {
     expect(counted).not.toHaveProperty("memoryMibBudget");
   });
 
+  it("does not retry a sandbox larger than the host's memory budget", async () => {
+    fake.createRefusal = {
+      status: 422,
+      body: { error: "exceeds_host_memory", message: "more than this host's budget of 14336 MiB" },
+    };
+    const refused = await kumoba.create({ memoryMib: 16384 }).catch((error: unknown) => error);
+    expect(refused).toMatchObject({ status: 422, code: "exceeds_host_memory", retryable: false });
+    expect(fake.sandboxes.size).toBe(0);
+  });
+
   it("reads the limit when the daemon reports a derivation it does not know", async () => {
     fake.maxRunning = 5;
     fake.maxRunningSource = { mode: "fleet", hosts: 3 };

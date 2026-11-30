@@ -71,6 +71,7 @@ impl std::fmt::Debug for Reservation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capacity {
     pub running: usize,
     pub max_running: usize,

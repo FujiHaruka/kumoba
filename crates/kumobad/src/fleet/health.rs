@@ -257,6 +257,18 @@ impl Host {
             .collect()
     }
 
+    pub fn memory_budget_mib(&self) -> Option<i64> {
+        let status = self.status();
+        status.capacity.as_ref()?["memoryMibBudget"].as_i64()
+    }
+
+    pub fn free_memory_mib(&self) -> Option<i64> {
+        let status = self.status();
+        let capacity = status.capacity.as_ref()?;
+        let budget = capacity["memoryMibBudget"].as_i64()?;
+        Some(budget - capacity["memoryMibInUse"].as_i64().unwrap_or(0))
+    }
+
     pub fn free_slots(&self) -> i64 {
         let status = self.status();
         let Some(capacity) = status.capacity.as_ref() else {

@@ -374,9 +374,14 @@ Environment, all optional:
                         left after KUMOBAD_RESERVED_MEMORY_MIB divided by
                         KUMOBAD_SANDBOX_MEMORY_MIB, at least 1. On Linux a cgroup memory
                         limit on kumobad (systemd MemoryMax) counts as the host's memory
-  KUMOBAD_RESERVED_MEMORY_MIB  memory auto keeps for the host, in MiB (default 2048)
+  KUMOBAD_RESERVED_MEMORY_MIB  memory auto and KUMOBAD_ADMIT_BY_MEMORY leave to the host,
+                        in MiB (default 2048)
   KUMOBAD_SANDBOX_MEMORY_MIB   sandbox size auto divides by, in MiB (default 4096, the
                         size a create gets when it names none)
+  KUMOBAD_ADMIT_BY_MEMORY  1 also admits sandboxes by the memory they ask for: a start
+                        waits or answers 429 while the running ones' memory plus its own
+                        would pass the host's memory less KUMOBAD_RESERVED_MEMORY_MIB
+                        (default 0)
   KUMOBAD_HOST_LABELS   key=value[,key2=value2] labels GET /v1/info reports for this host, for
                         clients that place sandboxes across hosts. A key follows the sandbox
                         label rules: not empty and no `:`

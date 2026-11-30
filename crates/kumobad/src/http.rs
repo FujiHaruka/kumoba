@@ -2512,24 +2512,25 @@ mod tests {
                 "{path} left a disk behind"
             );
         }
-        let (status, _, body) = reply(
-            &mut sender,
-            json_request(
-                "POST",
-                "/v1/sandboxes",
-                r#"{"image":"default","memoryMib":16384,"start":true,"waitMs":60000,"network":{"mode":"blocked"}}"#,
-            ),
-        )
-        .await;
-        assert_eq!(
-            (status, body["error"].as_str()),
-            (400, Some("invalid_request")),
-            "{body}"
-        );
-        assert!(
-            body["message"].as_str().unwrap().contains("14336 MiB"),
-            "{body}"
-        );
+        for body in [
+            r#"{"image":"default","memoryMib":16384,"start":true,"waitMs":60000,"network":{"mode":"blocked"}}"#,
+            r#"{"image":"default","memoryMib":16384}"#,
+        ] {
+            let begun = std::time::Instant::now();
+            let (status, retry, body) =
+                reply(&mut sender, json_request("POST", "/v1/sandboxes", body)).await;
+            assert!(begun.elapsed() < Duration::from_secs(1));
+            assert_eq!(
+                (status, body["error"].as_str(), retry),
+                (422, Some("exceeds_host_memory"), None),
+                "{body}"
+            );
+            assert!(
+                body["message"].as_str().unwrap().contains("14336 MiB"),
+                "{body}"
+            );
+            assert!(sandbox_dirs(&daemon).is_empty(), "{body}");
+        }
         drop(held);
         let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
         assert_eq!(capacity["memoryMibInUse"], 0);

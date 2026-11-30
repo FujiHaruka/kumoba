@@ -126,9 +126,10 @@ impl Admission {
 
     pub fn check(&self, memory_mib: u64) -> Result<()> {
         match self.budget_mib {
-            Some(budget) if memory_mib > budget => Err(Error::InvalidInput(format!(
-                "the sandbox needs {memory_mib} MiB of memory, more than this host's memory budget of {budget} MiB"
-            ))),
+            Some(budget_mib) if memory_mib > budget_mib => Err(Error::ExceedsHostMemory {
+                memory_mib,
+                budget_mib,
+            }),
             _ => Ok(()),
         }
     }
@@ -313,11 +314,14 @@ mod tests {
     }
 
     #[test]
-    fn a_sandbox_larger_than_the_whole_budget_is_refused_as_invalid() {
+    fn a_sandbox_larger_than_the_whole_budget_is_refused_for_good() {
         let admission = Admission::new(8, 2, Some(14336));
         assert!(matches!(
             admission.try_admit(linux(16384)),
-            Err(Error::InvalidInput(_))
+            Err(Error::ExceedsHostMemory {
+                memory_mib: 16384,
+                budget_mib: 14336
+            })
         ));
         assert!(admission.try_admit(linux(14336)).is_ok());
         assert_eq!(admission.usage().running, 0);

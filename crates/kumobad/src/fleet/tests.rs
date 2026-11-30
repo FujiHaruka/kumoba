@@ -358,6 +358,115 @@ async fn a_host_at_its_limit_sends_a_create_with_start_to_the_next() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_sandbox_goes_to_a_host_whose_memory_budget_can_hold_it() {
+    let small = TestHost::within(8, &[], Some(4096)).await;
+    let large = TestHost::within(1, &[], Some(8192)).await;
+    let mut fleet = TestFleet::new(&[small.new_host(None), large.new_host(None)]).await;
+    for body in [
+        json!({"image": "default", "memoryMib": 6144}),
+        json!({"image": "default", "memoryMib": 6144, "start": true, "network": {"mode": "blocked"}}),
+    ] {
+        let (status, _, created) = fleet.call("POST", "/v1/sandboxes", body).await;
+        assert!(
+            status == 200 || created["error"] == "internal",
+            "{status}: {created}"
+        );
+        assert_eq!(small.sandboxes(), 0, "{created}");
+    }
+    let mut fleet = TestFleet::new(&[small.new_host(None)]).await;
+    let begun = std::time::Instant::now();
+    let (status, retry, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "memoryMib": 6144, "start": true, "waitMs": 60000}),
+        )
+        .await;
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        (status, body["error"].as_str(), retry),
+        (422, Some("exceeds_host_memory"), None),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_refuses_the_memory_passes_the_create_to_the_next_one() {
+    let (socket, _dir) = scripted_host(
+        json!({
+            "hostId": "tiny", "version": super::health::VERSION, "labels": {}, "draining": false,
+            "images": [{"name": "default", "kind": "linux"}]
+        }),
+        json!({"running": 0, "maxRunning": 10}),
+        422,
+        json!({"error": "exceeds_host_memory", "message": "too big"}),
+    )
+    .await;
+    let tiny = || NewHost {
+        host_id: "tiny".into(),
+        url: format!("unix://{}", socket.display()),
+        preview_url: None,
+        labels: BTreeMap::new(),
+        credentials: Credentials {
+            token: "t".into(),
+            ..Credentials::default()
+        },
+    };
+    let roomy = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[tiny(), roomy.new_host(None)]).await;
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    assert!(created["id"].as_str().unwrap().starts_with(&roomy.id));
+    let mut fleet = TestFleet::new(&[tiny()]).await;
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (422, Some("exceeds_host_memory")),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_rank_by_the_smaller_of_free_slots_and_free_memory() {
+    let crowded = TestHost::within(8, &[], Some(8192)).await;
+    let spare = TestHost::within(2, &[], Some(8192)).await;
+    let _held = futures_block(crowded.runtime.reserve(
+        &{
+            let mut config = kumoba::SandboxConfig::new(crowded.daemon.image());
+            config.memory_mib = 6144;
+            config
+        },
+        Duration::ZERO,
+    ))
+    .unwrap();
+    let fleet = TestFleet::new(&[crowded.new_host(None), spare.new_host(None)]).await;
+    let order: Vec<String> = super::place::candidates(
+        &fleet.fleet.registry.hosts(),
+        2,
+        "default",
+        &BTreeMap::new(),
+        4096,
+    )
+    .unwrap()
+    .iter()
+    .map(|host| host.record.host_id.clone())
+    .collect();
+    assert_eq!(order, [spare.id.clone(), crowded.id.clone()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_create_with_start_waits_for_a_slot_on_any_host() {
     let first = TestHost::new(1, &[]).await;
     let second = TestHost::new(1, &[]).await;
@@ -1355,9 +1464,14 @@ async fn a_macos_image_goes_to_the_host_with_a_free_macos_slot() {
         });
     }
     let fleet = TestFleet::new(&hosts).await;
-    let candidates =
-        super::place::candidates(&fleet.fleet.registry.hosts(), 2, "macos", &BTreeMap::new())
-            .unwrap();
+    let candidates = super::place::candidates(
+        &fleet.fleet.registry.hosts(),
+        2,
+        "macos",
+        &BTreeMap::new(),
+        4096,
+    )
+    .unwrap();
     let order: Vec<&str> = candidates
         .iter()
         .map(|host| host.record.host_id.as_str())
@@ -1370,22 +1484,33 @@ async fn a_macos_image_goes_to_the_host_with_a_free_macos_slot() {
 }
 
 async fn macos_host(info: Value, capacity: Value) -> (PathBuf, tempfile::TempDir) {
+    scripted_host(info, capacity, 200, json!({"ok": true})).await
+}
+
+async fn scripted_host(
+    info: Value,
+    capacity: Value,
+    create_status: u16,
+    create: Value,
+) -> (PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("mac.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (info, capacity) = (info.clone(), capacity.clone());
+            let (info, capacity, create) = (info.clone(), capacity.clone(), create.clone());
             tokio::spawn(async move {
                 let service =
                     hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
-                        let body = match request.uri().path() {
-                            "/v1/info" => info.clone(),
-                            "/v1/capacity" => capacity.clone(),
-                            _ => json!({"ok": true}),
+                        let (status, body) = match request.uri().path() {
+                            "/v1/info" => (200, info.clone()),
+                            "/v1/capacity" => (200, capacity.clone()),
+                            "/v1/sandboxes" => (create_status, create.clone()),
+                            _ => (200, json!({"ok": true})),
                         };
                         async move {
                             hyper::Response::builder()
+                                .status(status)
                                 .body(Full::new(Bytes::from(body.to_string())))
                         }
                     });

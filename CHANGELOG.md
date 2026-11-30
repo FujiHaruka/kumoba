@@ -6,11 +6,12 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
-- `KUMOBAD_ADMIT_BY_MEMORY=1` admits sandboxes by the memory they ask for, not only by count. A start, a create with `start` and `/v1/run` are admitted while the memory of the sandboxes that run or boot, plus the new one, stays within the host's memory (or a lower cgroup limit) less `KUMOBAD_RESERVED_MEMORY_MIB`; otherwise they answer 429 `capacity` at once, before any disk is copied. `KUMOBAD_MAX_RUNNING` still caps the count. Waiting requests keep their order, so a large sandbox is not passed over by smaller ones, and a sandbox larger than the whole budget is refused with 400 at once. `GET /v1/capacity` and `kumoba.capacity()` in the TypeScript SDK report `memoryMibInUse` and, with the option on, `memoryMibBudget`; a fleet sums them.
+- `KUMOBAD_ADMIT_BY_MEMORY=1` admits sandboxes by the memory they ask for, not only by count. A start, a create with `start` and `/v1/run` are admitted while the memory of the sandboxes that run or boot, plus the new one, stays within the host's memory (or a lower cgroup limit) less `KUMOBAD_RESERVED_MEMORY_MIB`; otherwise they answer 429 `capacity` at once, before any disk is copied. `KUMOBAD_MAX_RUNNING` still caps the count. Waiting requests keep their order, so a large sandbox is not passed over by smaller ones, and a sandbox larger than the whole budget is refused at once with 422 and the new error code `exceeds_host_memory`, which a fleet treats as a reason to try another host. A fleet also skips hosts whose budget is too small and ranks hosts by the smaller of their free slots and free memory. `GET /v1/capacity` and `kumoba.capacity()` in the TypeScript SDK report `memoryMibInUse` and, with the option on, `memoryMibBudget`; a fleet sums them.
 - Rust crate: `RuntimeConfig::memory_budget_mib` sets that budget, and `Capacity` has `memory_mib_in_use` and `memory_mib_budget`.
 
 ### Changed
 
+- Rust crate: `RuntimeConfig` has a new public field, `memory_budget_mib` (`None` keeps the old behaviour), so struct literals must set it, while `RuntimeConfig::new` sets it for you; `Capacity` is now `#[non_exhaustive]` and has `memory_mib_in_use` and `memory_mib_budget`; `Error` has `ExceedsHostMemory`.
 - Rust crate: `Sandbox::start_reserved` refuses, with `InvalidInput`, a reservation made for the other kind of sandbox (macOS or Linux) or for less memory than the sandbox has, so the memory it holds always covers the sandbox.
 
 ## [0.10.0] - 2026-11-30

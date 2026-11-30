@@ -372,7 +372,10 @@ async fn unexpected_worker_exit_releases_capacity() -> Result<(), Box<dyn std::e
             result => panic!("dead VM retained capacity: {result:?}"),
         }
     }
-    assert_eq!(runtime.capacity().memory_mib_in_use, 512);
+    assert_eq!(
+        runtime.capacity().memory_mib_in_use,
+        u64::from(second.config().memory_mib)
+    );
     assert!(
         second
             .exec(Command::new("/bin/echo").arg("replacement"))

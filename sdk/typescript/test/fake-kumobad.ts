@@ -95,6 +95,7 @@ export type FakeKumobad = {
   maxRunning: number;
   maxRunningSource: unknown;
   memory: { memoryMibInUse: number; memoryMibBudget?: number } | undefined;
+  createRefusal: { status: number; body: unknown } | undefined;
   olderDaemon: boolean;
   draining: { strict: boolean } | undefined;
   createBodies: Record<string, unknown>[];
@@ -196,6 +197,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     maxRunning: Number.POSITIVE_INFINITY,
     maxRunningSource: undefined,
     memory: undefined,
+    createRefusal: undefined,
     olderDaemon: false,
     draining: undefined,
     createBodies: [],
@@ -373,6 +375,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         }
         if (raw.start === true && running(fake) >= fake.maxRunning) {
           capacityExhausted(response);
+          return;
+        }
+        if (fake.createRefusal) {
+          send(response, fake.createRefusal.status, fake.createRefusal.body);
           return;
         }
         counter += 1;

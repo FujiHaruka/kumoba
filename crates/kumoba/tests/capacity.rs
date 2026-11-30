@@ -308,15 +308,20 @@ async fn without_a_budget_memory_is_counted_but_never_refused() {
 async fn a_sandbox_larger_than_the_budget_is_refused_before_any_disk_is_copied() {
     let store = Store::new();
     let runtime = store.runtime_within(8, Some(8192)).await;
+    let begun = Instant::now();
     assert!(matches!(
         runtime
             .reserve(&store.sized(8448), Duration::from_secs(10))
             .await,
-        Err(Error::InvalidInput(_))
+        Err(Error::ExceedsHostMemory {
+            memory_mib: 8448,
+            budget_mib: 8192
+        })
     ));
+    assert!(begun.elapsed() < Duration::from_secs(1));
     assert!(matches!(
         runtime.create(store.sized(8448)).await,
-        Err(Error::InvalidInput(_))
+        Err(Error::ExceedsHostMemory { .. })
     ));
     assert!(runtime.list().await.unwrap().is_empty());
     assert_eq!(runtime.capacity().running, 0);
