@@ -1,0 +1,1093 @@
+use super::{
+    Fleet,
+    health::Registry,
+    hosts::{Credentials, NewHost, Store},
+};
+use crate::{http::Listener, service::Service, testing::Daemon, tokens::Tokens};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use tokio::net::{UnixListener, UnixStream};
+
+const HOST_TOKEN: &[u8] = b"host-token-of-the-test-daemons";
+const FLEET_TOKEN: &str = "fleet-token";
+
+struct TestHost {
+    daemon: Daemon,
+    runtime: kumoba::Runtime,
+    service: Arc<Service>,
+    id: String,
+    socket: PathBuf,
+    serving: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl TestHost {
+    async fn new(max_running: usize, labels: &[(&str, &str)]) -> Self {
+        let daemon = Daemon::new();
+        let runtime = daemon
+            .runtime_with(Duration::from_millis(300), max_running)
+            .await;
+        let labels = labels
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        let service = daemon
+            .service_with(runtime.clone(), labels, crate::service::Drain::Off)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let api = Arc::new(crate::http::Api {
+            service: service.clone(),
+            tokens: Arc::new(Tokens::fixed(HOST_TOKEN)),
+        });
+        let serving = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                crate::listen::serve(
+                    stream,
+                    api.clone(),
+                    Listener::Api,
+                    crate::listen::Limits::default(),
+                );
+            }
+        });
+        Self {
+            id: service.info().host_id,
+            daemon,
+            runtime,
+            service,
+            socket,
+            serving,
+            _dir: dir,
+        }
+    }
+
+    fn new_host(&self, preview_url: Option<String>) -> NewHost {
+        NewHost {
+            host_id: self.id.clone(),
+            url: format!("unix://{}", self.socket.display()),
+            preview_url,
+            labels: BTreeMap::new(),
+            credentials: Credentials {
+                token: String::from_utf8(HOST_TOKEN.to_vec()).unwrap(),
+                ..Credentials::default()
+            },
+        }
+    }
+
+    fn stop(&self) {
+        self.serving.abort();
+        let _ = std::fs::remove_file(&self.socket);
+    }
+
+    fn sandboxes(&self) -> usize {
+        std::fs::read_dir(self.daemon.state_dir().join("sandboxes"))
+            .unwrap()
+            .filter(|entry| {
+                !entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with('.')
+            })
+            .count()
+    }
+}
+
+struct TestFleet {
+    fleet: Arc<Fleet>,
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    _dir: tempfile::TempDir,
+}
+
+impl TestFleet {
+    async fn new(hosts: &[NewHost]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("hosts.json"), &dir.path().join("key")).unwrap();
+        for host in hosts {
+            store
+                .add(NewHost {
+                    host_id: host.host_id.clone(),
+                    url: host.url.clone(),
+                    preview_url: host.preview_url.clone(),
+                    labels: host.labels.clone(),
+                    credentials: host.credentials.clone(),
+                })
+                .unwrap();
+        }
+        let registry = Registry::open(store).unwrap();
+        registry.poll_all().await;
+        let fleet = Arc::new(Fleet::new(
+            registry,
+            Arc::new(Tokens::fixed(FLEET_TOKEN.as_bytes())),
+            2,
+        ));
+        *fleet.public_url.write().unwrap() = Some("https://fleet.example:7799".into());
+        let sender = connect(fleet.clone(), Listener::Api).await;
+        Self {
+            fleet,
+            sender,
+            _dir: dir,
+        }
+    }
+
+    async fn poll(&self) {
+        self.fleet.registry.poll_all().await;
+    }
+
+    async fn call(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (u16, Option<String>, Value) {
+        let body = if body.is_null() {
+            Bytes::new()
+        } else {
+            Bytes::from(body.to_string())
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Full::new(body))
+            .unwrap();
+        reply(&mut self.sender, request).await
+    }
+}
+
+async fn connect(
+    fleet: Arc<Fleet>,
+    listener: Listener,
+) -> hyper::client::conn::http1::SendRequest<Full<Bytes>> {
+    let (server, client) = UnixStream::pair().unwrap();
+    crate::listen::serve(server, fleet, listener, crate::listen::Limits::default());
+    crate::dial::handshake(client).await.unwrap()
+}
+
+async fn reply(
+    sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    request: Request<Full<Bytes>>,
+) -> (u16, Option<String>, Value) {
+    let response = sender.send_request(request).await.unwrap();
+    let status = response.status().as_u16();
+    let retry = response
+        .headers()
+        .get(hyper::header::RETRY_AFTER)
+        .map(|value| value.to_str().unwrap().to_string());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, retry, value)
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn hold(host: &TestHost, slots: usize) -> Vec<kumoba::Reservation> {
+    (0..slots)
+        .map(|_| {
+            futures_block(host.runtime.reserve(
+                &kumoba::SandboxConfig::new(host.daemon.image()),
+                Duration::ZERO,
+            ))
+            .unwrap()
+        })
+        .collect()
+}
+
+fn futures_block<F: Future>(future: F) -> F::Output {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
+}
+
+const STOPPED: &str = r#"{"image":"default"}"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ids_carry_their_host_and_every_call_on_one_goes_there() {
+    let small = TestHost::new(1, &[]).await;
+    let large = TestHost::new(3, &[]).await;
+    let mut fleet = TestFleet::new(&[small.new_host(None), large.new_host(None)]).await;
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let (host_id, sandbox_id) = id.split_once('.').unwrap();
+    assert_eq!(
+        host_id, large.id,
+        "a create without start goes to the most free slots"
+    );
+    assert!(large.service.entry(sandbox_id).await.is_ok());
+    let (status, _, got) = fleet
+        .call("GET", &format!("/v1/sandboxes/{id}"), Value::Null)
+        .await;
+    assert_eq!((status, got["id"].as_str()), (200, Some(id.as_str())));
+    let (status, _, updated) = fleet
+        .call(
+            "PATCH",
+            &format!("/v1/sandboxes/{id}"),
+            json!({"labels": {"team": "qa"}}),
+        )
+        .await;
+    assert_eq!((status, &updated["labels"]), (200, &json!({"team": "qa"})));
+    assert_eq!(updated["id"], id);
+    for missing in [
+        format!("/v1/sandboxes/{sandbox_id}"),
+        format!("/v1/sandboxes/nohost.{sandbox_id}"),
+        format!("/v1/sandboxes/{}.{sandbox_id}", small.id),
+    ] {
+        let (status, _, body) = fleet.call("GET", &missing, Value::Null).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (404, Some("not_found")),
+            "{missing}"
+        );
+    }
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            &format!("/v1/sandboxes/{id}/exec"),
+            json!({"argv": ["true"]}),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("conflict")),
+        "{body}"
+    );
+    let (status, _, _) = fleet
+        .call("DELETE", &format!("/v1/sandboxes/{id}"), Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(large.sandboxes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fleet_takes_its_own_token_and_not_a_hosts() {
+    let host = TestHost::new(1, &[]).await;
+    let fleet = TestFleet::new(&[host.new_host(None)]).await;
+    for token in [None, Some(String::from_utf8(HOST_TOKEN.to_vec()).unwrap())] {
+        let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
+        let mut request = Request::get("/v1/sandboxes");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let (status, _, _) =
+            reply(&mut sender, request.body(Full::new(Bytes::new())).unwrap()).await;
+        assert_eq!(status, 401);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_at_its_limit_sends_a_create_with_start_to_the_next() {
+    let first = TestHost::new(2, &[]).await;
+    let second = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let _full = hold(&first, 2);
+    let gate = second.service.copy_gate.write().await;
+    let fleet_call = {
+        let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
+        tokio::spawn(async move {
+            let request = Request::post("/v1/sandboxes")
+                .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+                .body(Full::new(Bytes::from(
+                    r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
+                )))
+                .unwrap();
+            let begun = std::time::Instant::now();
+            let answer = reply(&mut sender, request).await;
+            (answer, begun.elapsed())
+        })
+    };
+    until("the create never reached the second host", || {
+        second.runtime.capacity().running == 1
+    })
+    .await;
+    assert_eq!(first.sandboxes(), 0, "the full host copied a disk");
+    drop(gate);
+    let ((status, _, body), _) = fleet_call.await.unwrap();
+    assert_eq!(
+        status, 500,
+        "the test worker never boots, so the boot fails: {body}"
+    );
+    let _second_full = hold(&second, 1);
+    let begun = std::time::Instant::now();
+    let (status, retry, body) = fleet
+        .call(
+            "POST",
+            "/v1/run",
+            json!({"argv": ["true"], "network": {"mode": "blocked"}}),
+        )
+        .await;
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (429, Some("capacity")),
+        "{body}"
+    );
+    assert_eq!(retry.as_deref(), Some("5"));
+    assert_eq!(first.sandboxes() + second.sandboxes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_with_start_waits_for_a_slot_on_any_host() {
+    let first = TestHost::new(1, &[]).await;
+    let second = TestHost::new(1, &[]).await;
+    let fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let _first_full = hold(&first, 1);
+    let second_full = hold(&second, 1);
+    let gate = second.service.copy_gate.write().await;
+    let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
+    let waiting = tokio::spawn(async move {
+        let request = Request::post("/v1/sandboxes")
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .body(Full::new(Bytes::from(
+                r#"{"image":"default","start":true,"waitMs":10000,"network":{"mode":"blocked"}}"#,
+            )))
+            .unwrap();
+        reply(&mut sender, request).await
+    });
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!waiting.is_finished());
+    drop(second_full);
+    until("the waiting create never took the freed slot", || {
+        second.runtime.capacity().running == 1
+    })
+    .await;
+    drop(gate);
+    let (status, _, body) = waiting.await.unwrap();
+    assert_eq!(status, 500, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn placement_follows_labels_images_and_drains() {
+    let zone_a = TestHost::new(1, &[("zone", "a")]).await;
+    let zone_b = TestHost::new(4, &[("zone", "b")]).await;
+    let mut fleet = TestFleet::new(&[zone_a.new_host(None), zone_b.new_host(None)]).await;
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "placement": {"zone": "a"}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    assert!(created["id"].as_str().unwrap().starts_with(&zone_a.id));
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "placement": {"zone": "c"}}),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("conflict")),
+        "{body}"
+    );
+    let (status, _, body) = fleet
+        .call("POST", "/v1/sandboxes", json!({"image": "missing"}))
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_request")),
+        "{body}"
+    );
+    zone_b
+        .service
+        .set_drain(crate::service::Drain::On { strict: false });
+    fleet.poll().await;
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(
+        created["id"].as_str().unwrap().starts_with(&zone_a.id),
+        "a draining host took a new sandbox"
+    );
+    zone_a
+        .service
+        .set_drain(crate::service::Drain::On { strict: false });
+    fleet.poll().await;
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("draining")),
+        "{body}"
+    );
+    let (_, _, hosts) = fleet.call("GET", "/v1/fleet/hosts", Value::Null).await;
+    let states: Vec<&str> = hosts["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|host| host["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["draining", "draining"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_stops_answering_is_host_unavailable_while_the_other_works() {
+    let lost = TestHost::new(4, &[]).await;
+    let kept = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[lost.new_host(None), kept.new_host(None)]).await;
+    let (_, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    let id = created["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with(&lost.id));
+    lost.stop();
+    let (status, _, body) = fleet
+        .call("GET", &format!("/v1/sandboxes/{id}"), Value::Null)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable")),
+        "{body}"
+    );
+    fleet.poll().await;
+    fleet.poll().await;
+    let (_, _, hosts) = fleet.call("GET", "/v1/fleet/hosts", Value::Null).await;
+    let lost_entry = hosts["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|host| host["hostId"] == lost.id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(lost_entry["state"], "unhealthy");
+    assert!(lost_entry["lastError"].is_string());
+    let (status, _, body) = fleet
+        .call("GET", &format!("/v1/sandboxes/{id}"), Value::Null)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable"))
+    );
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(created["id"].as_str().unwrap().starts_with(&kept.id));
+    let (status, _, list) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(list["truncated"], true);
+    assert_eq!(list["unavailableHosts"], json!([lost.id]));
+    assert_eq!(list["sandboxes"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_merge_across_hosts() {
+    let first = TestHost::new(2, &[]).await;
+    let second = TestHost::new(3, &[]).await;
+    let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let mut ids = Vec::new();
+    for host in [&first, &second, &first] {
+        let summary = host
+            .service
+            .create(serde_json::from_str(STOPPED).unwrap(), false)
+            .await
+            .unwrap();
+        ids.push(format!("{}.{}", host.id, summary.meta.id));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (status, _, list) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
+    assert_eq!(status, 200);
+    let listed: Vec<&str> = list["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|sandbox| sandbox["id"].as_str().unwrap())
+        .collect();
+    let newest_first: Vec<&str> = ids.iter().rev().map(String::as_str).collect();
+    assert_eq!(listed, newest_first);
+    assert_eq!(list["truncated"], false);
+    let (_, _, page) = fleet
+        .call("GET", "/v1/sandboxes?limit=2", Value::Null)
+        .await;
+    assert_eq!(page["sandboxes"].as_array().unwrap().len(), 2);
+    assert_eq!(page["truncated"], true);
+    let _held = hold(&second, 1);
+    let (_, _, capacity) = fleet.call("GET", "/v1/capacity", Value::Null).await;
+    assert_eq!(
+        (capacity["running"].clone(), capacity["maxRunning"].clone()),
+        (1.into(), 5.into())
+    );
+    assert_eq!(capacity["draining"], false);
+    assert_eq!(capacity["hosts"].as_array().unwrap().len(), 2);
+    let (_, _, images) = fleet.call("GET", "/v1/images", Value::Null).await;
+    assert_eq!(images, json!({"images": ["default"]}));
+    let (status, _, log) = fleet.call("GET", "/v1/access-log", Value::Null).await;
+    assert_eq!(status, 200, "{log}");
+    assert_eq!(
+        (log["truncated"].clone(), log["nextCursor"].clone()),
+        (false.into(), Value::Null)
+    );
+    let (status, _, body) = fleet
+        .call("GET", "/v1/access-log?cursor=nope", Value::Null)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_request"))
+    );
+    let (status, _, body) = fleet.call("POST", "/v1/drain", Value::Null).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_request"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_whose_state_was_replaced_is_refused() {
+    let host = TestHost::new(1, &[]).await;
+    let mut impostor = host.new_host(None);
+    impostor.host_id = "someone-else".into();
+    let mut fleet = TestFleet::new(&[impostor]).await;
+    let (_, _, hosts) = fleet.call("GET", "/v1/fleet/hosts", Value::Null).await;
+    let entry = &hosts["hosts"][0];
+    assert_eq!(entry["state"], "refused");
+    assert!(
+        entry["lastError"].as_str().unwrap().contains(&host.id),
+        "{entry}"
+    );
+    let (status, _, body) = fleet
+        .call("GET", "/v1/sandboxes/someone-else.x", Value::Null)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable"))
+    );
+    let (status, _, _) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 503);
+}
+
+async fn fake_preview() -> (String, tokio::sync::mpsc::UnboundedReceiver<(String, bool)>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(
+                    move |mut request: Request<hyper::body::Incoming>| {
+                        let seen = seen.clone();
+                        async move {
+                            let _ = seen.send((
+                                request.uri().to_string(),
+                                request.headers().contains_key("authorization"),
+                            ));
+                            if request.headers().contains_key("upgrade") {
+                                let upgrade = hyper::upgrade::on(&mut request);
+                                tokio::spawn(async move {
+                                    let upgraded = upgrade.await.unwrap();
+                                    let mut io = hyper_util::rt::TokioIo::new(upgraded);
+                                    let (mut read, mut write) = tokio::io::split(&mut io);
+                                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                                });
+                                return hyper::Response::builder()
+                                    .status(101)
+                                    .header("connection", "upgrade")
+                                    .header("upgrade", "websocket")
+                                    .body(Full::new(Bytes::new()));
+                            }
+                            hyper::Response::builder()
+                                .status(302)
+                                .header("location", "/v1/preview/tok/next?x=1")
+                                .body(Full::new(Bytes::from_static(b"moved")))
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    (format!("http://{address}"), requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn previews_go_to_their_host_with_websockets_and_redirects() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let host = TestHost::new(1, &[]).await;
+    let (preview_url, mut requests) = fake_preview().await;
+    let mut fleet = TestFleet::new(&[host.new_host(Some(preview_url))]).await;
+    let mut browser = connect(fleet.fleet.clone(), Listener::Browser).await;
+    let request = Request::get(format!("/v1/preview/{}/tok/page?q=2", host.id))
+        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = browser.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 302);
+    assert_eq!(
+        response.headers()["location"],
+        format!("/v1/preview/{}/tok/next?x=1", host.id).as_str()
+    );
+    assert_eq!(
+        requests.recv().await.unwrap(),
+        ("/v1/preview/tok/page?q=2".to_string(), false),
+        "the host saw another path, or the fleet token"
+    );
+    let (server, client) = UnixStream::pair().unwrap();
+    crate::listen::serve(
+        server,
+        fleet.fleet.clone(),
+        Listener::Browser,
+        crate::listen::Limits::default(),
+    );
+    let mut client = client;
+    client
+        .write_all(
+            format!(
+                "GET /v1/preview/{}/tok/stream HTTP/1.1\r\nhost: fleet\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                host.id
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    client.write_all(b"frame").await.unwrap();
+    let mut echoed = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed, b"frame");
+    let (status, _, body) = fleet
+        .call("GET", "/v1/preview/nohost/tok/", Value::Null)
+        .await;
+    assert_eq!(status, 404, "{body}");
+
+    let summary = host
+        .service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    let id = format!("{}.{}", host.id, summary.meta.id);
+    let (status, _, link) = fleet
+        .call(
+            "POST",
+            &format!("/v1/sandboxes/{id}/preview"),
+            json!({"port": 3000, "ttlSeconds": 60}),
+        )
+        .await;
+    assert_eq!(status, 200, "{link}");
+    let path = link["path"].as_str().unwrap();
+    assert!(
+        path.starts_with(&format!("/v1/preview/{}/", host.id)),
+        "{path}"
+    );
+    assert_eq!(link["url"], format!("https://fleet.example:7799{path}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_file_changes_reach_a_running_fleet() {
+    let first = TestHost::new(1, &[]).await;
+    let second = TestHost::new(1, &[]).await;
+    let fleet = TestFleet::new(&[first.new_host(None)]).await;
+    let store = Store::open(
+        fleet._dir.path().join("hosts.json"),
+        &fleet._dir.path().join("key"),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    store.add(second.new_host(None)).unwrap();
+    fleet.poll().await;
+    let ids: Vec<String> = fleet
+        .fleet
+        .registry
+        .hosts()
+        .iter()
+        .map(|host| host.record.host_id.clone())
+        .collect();
+    assert_eq!(ids, [first.id.clone(), second.id.clone()]);
+    store.remove(&first.id).unwrap();
+    fleet.poll().await;
+    assert_eq!(fleet.fleet.registry.hosts().len(), 1);
+}
+
+struct TlsHost {
+    service: Arc<Service>,
+    id: String,
+    url: String,
+    server: crate::tls::testing::Leaf,
+    _serving: crate::listen::Serving,
+    _daemon: Daemon,
+    _dir: tempfile::TempDir,
+}
+
+impl TlsHost {
+    async fn new(authority: &crate::tls::testing::Authority, mutual: bool) -> Self {
+        use crate::tls::testing::write;
+        let daemon = Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = authority.server();
+        let network = crate::listen::Network {
+            socket: None,
+            listen: Some("127.0.0.1:0".into()),
+            listen_is_default: false,
+            preview_listen: None,
+            preview_url: None,
+            tls: Some(crate::tls::TlsFiles {
+                prefix: "KUMOBAD",
+                cert: write(dir.path(), "cert.pem", &server.pem),
+                key: write(dir.path(), "key.pem", &server.key_pem),
+                client_ca: mutual.then(|| write(dir.path(), "ca.pem", &authority.pem())),
+            }),
+        };
+        let listening = crate::listen::prepare(network)
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let [api, _] = listening.addresses();
+        let serving = listening.serve(
+            Arc::new(crate::http::Api {
+                service: service.clone(),
+                tokens: Arc::new(Tokens::fixed(HOST_TOKEN)),
+            }),
+            crate::listen::Limits::default(),
+        );
+        Self {
+            id: service.info().host_id,
+            url: format!("https://127.0.0.1:{}", api.unwrap().port()),
+            service,
+            server,
+            _serving: serving,
+            _daemon: daemon,
+            _dir: dir,
+        }
+    }
+
+    fn fingerprint(&self) -> String {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        use sha2::Digest;
+        let der = CertificateDer::from_pem_slice(self.server.pem.as_bytes()).unwrap();
+        sha2::Sha256::digest(der.as_ref())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn new_host(&self, credentials: Credentials) -> NewHost {
+        NewHost {
+            host_id: self.id.clone(),
+            url: self.url.clone(),
+            preview_url: None,
+            labels: BTreeMap::new(),
+            credentials: Credentials {
+                token: String::from_utf8(HOST_TOKEN.to_vec()).unwrap(),
+                ..credentials
+            },
+        }
+    }
+}
+
+async fn host_state(fleet: &mut TestFleet) -> (String, Value) {
+    let (_, _, hosts) = fleet.call("GET", "/v1/fleet/hosts", Value::Null).await;
+    let host = hosts["hosts"][0].clone();
+    (
+        host["state"].as_str().unwrap().to_string(),
+        host["lastError"].clone(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_over_tls_are_pinned_by_fingerprint_or_verified_by_their_ca() {
+    let authority = crate::tls::testing::Authority::new("kumoba host CA");
+    let host = TlsHost::new(&authority, false).await;
+    let pinned = Credentials {
+        fingerprint: Some(host.fingerprint()),
+        ..Credentials::default()
+    };
+    let mut fleet = TestFleet::new(&[host.new_host(pinned)]).await;
+    assert_eq!(host_state(&mut fleet).await.0, "active");
+    let summary = host
+        .service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    let id = format!("{}.{}", host.id, summary.meta.id);
+    let (status, _, got) = fleet
+        .call("GET", &format!("/v1/sandboxes/{id}"), Value::Null)
+        .await;
+    assert_eq!((status, got["id"].as_str()), (200, Some(id.as_str())));
+
+    let wrong = Credentials {
+        fingerprint: Some("ab".repeat(32)),
+        ..Credentials::default()
+    };
+    let mut fleet = TestFleet::new(&[host.new_host(wrong)]).await;
+    let (state, error) = host_state(&mut fleet).await;
+    assert_eq!(state, "unhealthy");
+    assert!(error.as_str().unwrap().contains("fingerprint"), "{error}");
+    let (status, _, body) = fleet
+        .call("GET", &format!("/v1/sandboxes/{id}"), Value::Null)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable"))
+    );
+
+    let other = crate::tls::testing::Authority::new("someone else's CA");
+    let stranger = Credentials {
+        ca_pem: Some(other.pem()),
+        ..Credentials::default()
+    };
+    let mut fleet = TestFleet::new(&[host.new_host(stranger)]).await;
+    assert_eq!(host_state(&mut fleet).await.0, "unhealthy");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mutual_tls_host_takes_the_fleets_client_certificate() {
+    let authority = crate::tls::testing::Authority::new("kumoba host CA");
+    let host = TlsHost::new(&authority, true).await;
+    let client = authority.client();
+    let paired = Credentials {
+        ca_pem: Some(authority.pem()),
+        cert_pem: Some(client.pem.clone()),
+        key_pem: Some(client.key_pem.clone()),
+        ..Credentials::default()
+    };
+    let mut fleet = TestFleet::new(&[host.new_host(paired)]).await;
+    assert_eq!(host_state(&mut fleet).await.0, "active");
+    let unpaired = Credentials {
+        ca_pem: Some(authority.pem()),
+        ..Credentials::default()
+    };
+    let mut fleet = TestFleet::new(&[host.new_host(unpaired)]).await;
+    assert_eq!(host_state(&mut fleet).await.0, "unhealthy");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_access_log_pages_through_every_host_with_one_cursor() {
+    let first = TestHost::new(1, &[]).await;
+    let second = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let now = crate::service::now_ms();
+    for host in [&first, &second] {
+        for index in 0..2 {
+            host.service
+                .access_log
+                .append(&crate::access_log::AccessEntry::dropped_marker(
+                    format!("sandbox-{index}"),
+                    BTreeMap::new(),
+                    now,
+                    1,
+                ))
+                .unwrap();
+        }
+    }
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..5 {
+        let path = match &cursor {
+            Some(cursor) => format!("/v1/access-log?limit=1&cursor={cursor}"),
+            None => "/v1/access-log?limit=1".into(),
+        };
+        let (status, _, page) = fleet.call("GET", &path, Value::Null).await;
+        assert_eq!(status, 200, "{page}");
+        for entry in page["entries"].as_array().unwrap() {
+            seen.push(entry["sandboxId"].as_str().unwrap().to_string());
+        }
+        cursor = page["nextCursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            assert_eq!(page["truncated"], false);
+            break;
+        }
+    }
+    assert!(cursor.is_none(), "paging did not end");
+    seen.sort();
+    let mut expected: Vec<String> = [&first, &second]
+        .iter()
+        .flat_map(|host| (0..2).map(|index| format!("{}.sandbox-{index}", host.id)))
+        .collect();
+    expected.sort();
+    assert_eq!(seen, expected);
+
+    first.stop();
+    let (status, _, page) = fleet
+        .call("GET", "/v1/access-log?limit=1", Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(page["unavailableHosts"], json!([first.id]));
+    let next = page["nextCursor"].as_str().unwrap().to_string();
+    let (_, _, last) = fleet
+        .call(
+            "GET",
+            &format!("/v1/access-log?limit=1&cursor={next}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        last["nextCursor"],
+        Value::Null,
+        "a lost host kept paging alive"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_is_forwarded_as_an_upgrade() {
+    let host = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[host.new_host(None)]).await;
+    let summary = host
+        .service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    let id = format!("{}.{}", host.id, summary.meta.id);
+    let request = Request::post(format!("/v1/sandboxes/{id}/shell"))
+        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+        .header("connection", "upgrade")
+        .header("upgrade", crate::terminal::PROTOCOL)
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .unwrap();
+    let (status, _, body) = reply(&mut fleet.sender, request).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (422, Some("guest_error")),
+        "the host answers 426 when the upgrade does not reach it: {body}"
+    );
+}
+
+async fn old_host(info: Option<Value>) -> (PathBuf, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("old.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let info = info.clone();
+            tokio::spawn(async move {
+                let service =
+                    hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+                        let info = info.clone();
+                        async move {
+                            let (status, body) = match (request.uri().path(), &info) {
+                                ("/healthz", _) => (200, json!({"ok": true})),
+                                ("/v1/capacity", _) => {
+                                    (200, json!({"running": 0, "maxRunning": 4}))
+                                }
+                                ("/v1/info", Some(info)) => (200, info.clone()),
+                                _ => (
+                                    404,
+                                    json!({"error": "not_found", "message": "route not found"}),
+                                ),
+                            };
+                            hyper::Response::builder()
+                                .status(status)
+                                .body(Full::new(Bytes::from(body.to_string())))
+                        }
+                    });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (socket, dir)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_outside_the_version_window_are_refused_with_the_versions() {
+    let (socket, _dir) = old_host(None).await;
+    let credentials = Credentials {
+        token: "t".into(),
+        ..Credentials::default()
+    };
+    let url = format!("unix://{}", socket.display());
+    let error = super::identify(&url, None, &credentials).await.unwrap_err();
+    assert!(error.contains("404 for GET /v1/info"), "{error}");
+    let mut fleet = TestFleet::new(&[NewHost {
+        host_id: "old".into(),
+        url: url.clone(),
+        preview_url: None,
+        labels: BTreeMap::new(),
+        credentials: credentials.clone(),
+    }])
+    .await;
+    let (state, error) = host_state(&mut fleet).await;
+    assert_eq!(state, "refused");
+    assert!(
+        error.as_str().unwrap().contains(super::health::VERSION),
+        "{error}"
+    );
+
+    let (socket, _dir) = old_host(Some(json!({
+        "hostId": "ancient", "version": "0.1.0", "images": [{"name": "default"}], "labels": {}
+    })))
+    .await;
+    let url = format!("unix://{}", socket.display());
+    let error = super::identify(&url, None, &credentials).await.unwrap_err();
+    assert!(
+        error.starts_with("host runs kumoba 0.1.0; this fleet"),
+        "{error}"
+    );
+    let mut fleet = TestFleet::new(&[NewHost {
+        host_id: "ancient".into(),
+        url,
+        preview_url: None,
+        labels: BTreeMap::new(),
+        credentials,
+    }])
+    .await;
+    assert_eq!(host_state(&mut fleet).await.0, "refused");
+    let (status, _, _) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 503, "a refused host took a placement");
+}

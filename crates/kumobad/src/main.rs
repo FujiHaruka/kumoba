@@ -1,5 +1,7 @@
 mod access_log;
 mod catalog;
+mod dial;
+mod fleet;
 mod host;
 mod http;
 mod listen;
@@ -213,6 +215,8 @@ kumobad.sock. The SDKs find that socket and token by themselves.
                         guest agent, and checks it boots (about 30 minutes). Over a
                         finished image it updates the guest agent and settings and
                         compacts the disk; run it after upgrading kumoba
+  kumobad fleet         serves one kumobad API in front of many kumobad hosts, and
+                        adds, lists, checks, drains and removes them (kumobad fleet --help)
 
 Environment, all optional:
   KUMOBA_HOME           base directory for the defaults below (default ~/.kumoba)
@@ -267,6 +271,9 @@ Environment, all optional:
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("fleet") {
+        std::process::exit(fleet::main(&args[1..]).await);
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print!("{USAGE}");
         return;

@@ -24,13 +24,13 @@ use tokio_util::sync::PollSender;
 pub type Body = BoxBody<Bytes, std::io::Error>;
 const JSON_LIMIT: usize = 1024 * 1024;
 
-fn full(bytes: impl Into<Bytes>) -> Body {
+pub(crate) fn full(bytes: impl Into<Bytes>) -> Body {
     Full::new(bytes.into())
         .map_err(|never| match never {})
         .boxed()
 }
 
-fn json_response(status: u16, value: Value) -> Response<Body> {
+pub(crate) fn json_response(status: u16, value: Value) -> Response<Body> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
@@ -41,7 +41,7 @@ fn json_response(status: u16, value: Value) -> Response<Body> {
 
 const CAPACITY_RETRY_SECONDS: &str = "5";
 
-fn error_response(error: ApiError) -> Response<Body> {
+pub(crate) fn error_response(error: ApiError) -> Response<Body> {
     let mut response = json_response(
         error.status(),
         json!({"error": error.code(), "message": error.to_string()}),
@@ -66,7 +66,7 @@ fn stream_response(content_type: &str, receiver: mpsc::Receiver<Bytes>) -> Respo
         .expect("static response headers")
 }
 
-async fn read_json<T: DeserializeOwned>(body: Incoming) -> ApiResult<T> {
+pub(crate) async fn read_json<T: DeserializeOwned>(body: Incoming) -> ApiResult<T> {
     let bytes = tokio::time::timeout(
         Duration::from_secs(30),
         Limited::new(body, JSON_LIMIT).collect(),
@@ -83,7 +83,7 @@ async fn read_json<T: DeserializeOwned>(body: Incoming) -> ApiResult<T> {
     serde_json::from_slice(&bytes).map_err(|error| ApiError::bad_request(error.to_string()))
 }
 
-fn query(request: &Request<Incoming>) -> Vec<(String, String)> {
+pub(crate) fn query(request: &Request<Incoming>) -> Vec<(String, String)> {
     request
         .uri()
         .query()
@@ -103,7 +103,10 @@ fn required_param(params: &[(String, String)], name: &str) -> ApiResult<String> 
         .ok_or_else(|| ApiError::bad_request(format!("missing {name}")))
 }
 
-fn known_params(params: &[(String, String)], allowed: &[crate::catalog::Param]) -> ApiResult<()> {
+pub(crate) fn known_params(
+    params: &[(String, String)],
+    allowed: &[crate::catalog::Param],
+) -> ApiResult<()> {
     let Some((unknown, _)) = params
         .iter()
         .find(|(key, _)| !allowed.iter().any(|param| param.name == key))
@@ -121,7 +124,7 @@ fn known_params(params: &[(String, String)], allowed: &[crate::catalog::Param]) 
     }))
 }
 
-fn optional_param(params: &[(String, String)], name: &str) -> Option<String> {
+pub(crate) fn optional_param(params: &[(String, String)], name: &str) -> Option<String> {
     params
         .iter()
         .find(|(key, _)| key == name)
@@ -143,7 +146,7 @@ pub enum Listener {
     Browser,
 }
 
-fn closing(mut response: Response<Body>) -> Response<Body> {
+pub(crate) fn closing(mut response: Response<Body>) -> Response<Body> {
     response.headers_mut().insert(
         hyper::header::CONNECTION,
         hyper::header::HeaderValue::from_static("close"),

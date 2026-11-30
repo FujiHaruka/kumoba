@@ -1,0 +1,230 @@
+use super::{Fleet, health::Host, health::State, route};
+use crate::{
+    http::Body,
+    model::MAX_WAIT_MS,
+    service::{ApiError, ApiResult},
+};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, Response, body::Incoming};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const RETRY_EVERY: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    NoHost,
+    NoImage(String),
+    NoMatch(BTreeMap<String, String>),
+    AllDraining,
+}
+
+impl Refusal {
+    fn error(self) -> ApiError {
+        match self {
+            Refusal::NoHost => ApiError::Coded {
+                status: 503,
+                code: "host_unavailable",
+                message: "no host in this fleet is available".into(),
+            },
+            Refusal::NoImage(image) => ApiError::bad_request(format!(
+                "unknown image {image}: no available host in this fleet serves it"
+            )),
+            Refusal::NoMatch(labels) => ApiError::Status(
+                409,
+                format!("no available host serving the image matches placement {labels:?}"),
+            ),
+            Refusal::AllDraining => ApiError::draining(
+                "every host in this fleet that could take the sandbox is draining",
+            ),
+        }
+    }
+}
+
+pub fn candidates(
+    hosts: &[Arc<Host>],
+    unhealthy_after: u32,
+    image: &str,
+    placement: &BTreeMap<String, String>,
+) -> Result<Vec<Arc<Host>>, Refusal> {
+    let healthy: Vec<&Arc<Host>> = hosts
+        .iter()
+        .filter(|host| matches!(host.state(unhealthy_after), State::Active | State::Draining))
+        .collect();
+    if healthy.is_empty() {
+        return Err(Refusal::NoHost);
+    }
+    let serving: Vec<&Arc<Host>> = healthy
+        .into_iter()
+        .filter(|host| host.images().iter().any(|each| each == image))
+        .collect();
+    if serving.is_empty() {
+        return Err(Refusal::NoImage(image.to_string()));
+    }
+    let matching: Vec<&Arc<Host>> = serving
+        .into_iter()
+        .filter(|host| {
+            let labels = host.labels();
+            placement
+                .iter()
+                .all(|(key, value)| labels.get(key) == Some(value))
+        })
+        .collect();
+    if matching.is_empty() {
+        return Err(Refusal::NoMatch(placement.clone()));
+    }
+    let mut active: Vec<Arc<Host>> = matching
+        .into_iter()
+        .filter(|host| host.state(unhealthy_after) == State::Active)
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return Err(Refusal::AllDraining);
+    }
+    active.sort_by(|left, right| {
+        right
+            .free_slots()
+            .cmp(&left.free_slots())
+            .then_with(|| left.record.host_id.cmp(&right.record.host_id))
+    });
+    Ok(active)
+}
+
+fn placement(body: &mut Value) -> ApiResult<BTreeMap<String, String>> {
+    match body
+        .as_object_mut()
+        .and_then(|body| body.remove("placement"))
+    {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(value) => serde_json::from_value(value).map_err(|_| {
+            ApiError::bad_request(
+                "placement must be an object of string labels, such as {\"zone\": \"a\"}",
+            )
+        }),
+    }
+}
+
+enum Tried {
+    Placed(Response<Body>),
+    Full,
+    Draining,
+    Unavailable(ApiError),
+}
+
+async fn try_host(
+    host: &Host,
+    unhealthy_after: u32,
+    path: &str,
+    body: &Value,
+    run: bool,
+    start: bool,
+) -> ApiResult<Tried> {
+    let upstream = match host.upstream(unhealthy_after) {
+        Ok(upstream) => upstream,
+        Err(error) => return Ok(Tried::Unavailable(error)),
+    };
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .map_err(|error| ApiError::Status(500, error.to_string()))?;
+    let response = match upstream.send(request).await {
+        Ok(response) => response,
+        Err(error) => return Ok(Tried::Unavailable(error)),
+    };
+    let status = response.status().as_u16();
+    if status == 429 || status == 409 {
+        let (parts, body) = response.into_parts();
+        let bytes = body
+            .collect()
+            .await
+            .map(http_body_util::Collected::to_bytes)
+            .unwrap_or_default();
+        let code = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| value["error"].as_str().map(str::to_string));
+        if status == 429 {
+            return Ok(Tried::Full);
+        }
+        if code.as_deref() == Some("draining") {
+            return Ok(Tried::Draining);
+        }
+        return Ok(Tried::Placed(Response::from_parts(
+            parts,
+            crate::http::full(bytes),
+        )));
+    }
+    if start && response.status().is_success() {
+        host.note_placed();
+    }
+    let host_id = &host.record.host_id;
+    Ok(Tried::Placed(if run {
+        route::tag_events(host_id, response)
+    } else {
+        route::rewrite_json(response, |value| route::tag(host_id, value, "id")).await?
+    }))
+}
+
+pub async fn create(
+    fleet: &Arc<Fleet>,
+    request: Request<Incoming>,
+    run: bool,
+) -> ApiResult<Response<Body>> {
+    let mut body: Value = crate::http::read_json(request.into_body()).await?;
+    let placement = placement(&mut body)?;
+    let image = body["image"].as_str().unwrap_or("default").to_string();
+    let start = run || body["start"] == true;
+    let wait_ms = match &body["waitMs"] {
+        Value::Null => 0,
+        value => value.as_u64().ok_or_else(|| {
+            ApiError::bad_request("waitMs must be a whole number of milliseconds")
+        })?,
+    };
+    if wait_ms > MAX_WAIT_MS {
+        return Err(ApiError::bad_request(format!(
+            "waitMs is at most {MAX_WAIT_MS}"
+        )));
+    }
+    let path = if run { "/v1/run" } else { "/v1/sandboxes" };
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        let hosts = fleet.registry.hosts();
+        let candidates = candidates(&hosts, fleet.unhealthy_after, &image, &placement)
+            .map_err(Refusal::error)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if start && let Some(object) = body.as_object_mut() {
+            let wait = if candidates.len() == 1 {
+                remaining.as_millis()
+            } else {
+                0
+            };
+            object.insert("waitMs".into(), u64::try_from(wait).unwrap_or(0).into());
+        }
+        let mut outcome = Refusal::AllDraining.error();
+        let mut full = false;
+        for host in &candidates {
+            match try_host(host, fleet.unhealthy_after, path, &body, run, start).await? {
+                Tried::Placed(response) => return Ok(response),
+                Tried::Full => full = true,
+                Tried::Draining => {}
+                Tried::Unavailable(error) => outcome = error,
+            }
+        }
+        if full {
+            outcome = ApiError::Status(
+                429,
+                "every host in this fleet that could take the sandbox is at its running limit"
+                    .into(),
+            );
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !start || remaining.is_zero() {
+            return Err(outcome);
+        }
+        tokio::time::sleep(remaining.min(RETRY_EVERY)).await;
+    }
+}

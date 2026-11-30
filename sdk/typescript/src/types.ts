@@ -188,7 +188,7 @@ export type ExposeOptions = CallOptions & {
 };
 
 export type Exposed = {
-  /** Path on the daemon, `/v1/preview/<token>/`. */
+  /** Path on the daemon, `/v1/preview/<token>/` (`/v1/preview/<hostId>/<token>/` from a fleet). */
   path: string;
   /** Full URL for a browser: under `publicUrl` when set, otherwise kumobad's link, or `null` when it has none. */
   url: string | null;

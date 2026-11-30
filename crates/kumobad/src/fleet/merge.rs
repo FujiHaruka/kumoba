@@ -1,0 +1,301 @@
+use super::{Fleet, health::Host, health::State, route};
+use crate::{
+    http::{Body, json_response, optional_param, query},
+    service::{ApiError, ApiResult},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hyper::{Method, Request, Response, body::Incoming};
+use serde_json::{Map, Value, json};
+use std::{collections::BTreeMap, sync::Arc};
+
+fn reachable(fleet: &Fleet) -> Vec<Arc<Host>> {
+    fleet
+        .registry
+        .hosts()
+        .iter()
+        .filter(|host| {
+            matches!(
+                host.state(fleet.unhealthy_after),
+                State::Active | State::Draining
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+async fn each<T: Send + 'static>(
+    fleet: &Fleet,
+    hosts: Vec<Arc<Host>>,
+    call: impl Fn(Arc<Host>, u32) -> std::pin::Pin<Box<dyn Future<Output = T> + Send>>,
+) -> Vec<(Arc<Host>, T)> {
+    let mut calls = tokio::task::JoinSet::new();
+    for (index, host) in hosts.iter().cloned().enumerate() {
+        let future = call(host, fleet.unhealthy_after);
+        calls.spawn(async move { (index, future.await) });
+    }
+    let mut results: Vec<Option<T>> = (0..hosts.len()).map(|_| None).collect();
+    while let Some(Ok((index, result))) = calls.join_next().await {
+        results[index] = Some(result);
+    }
+    hosts
+        .into_iter()
+        .zip(results)
+        .filter_map(|(host, result)| result.map(|result| (host, result)))
+        .collect()
+}
+
+async fn get(host: &Host, unhealthy_after: u32, path: &str) -> ApiResult<Value> {
+    let (status, value) = host
+        .upstream(unhealthy_after)?
+        .json(Method::GET, path, None)
+        .await?;
+    if status == 200 {
+        Ok(value)
+    } else {
+        Err(ApiError::Status(
+            status,
+            value["message"]
+                .as_str()
+                .unwrap_or("the host refused")
+                .to_string(),
+        ))
+    }
+}
+
+pub fn images(fleet: &Fleet) -> Response<Body> {
+    let mut names: Vec<String> = reachable(fleet)
+        .iter()
+        .flat_map(|host| host.images())
+        .collect();
+    names.sort();
+    names.dedup();
+    json_response(200, json!({"images": names}))
+}
+
+pub async fn capacity(fleet: &Fleet) -> Response<Body> {
+    let hosts = fleet.registry.hosts().to_vec();
+    let answers = each(fleet, hosts, |host, after| {
+        Box::pin(async move { get(&host, after, "/v1/capacity").await })
+    })
+    .await;
+    let mut total = Map::new();
+    let mut listed = Vec::new();
+    let mut any_active = false;
+    for (host, answer) in answers {
+        let state = host.state(fleet.unhealthy_after);
+        let mut entry = json!({"hostId": host.record.host_id, "state": state});
+        if let Ok(capacity) = answer
+            && matches!(state, State::Active | State::Draining)
+        {
+            any_active |= state == State::Active;
+            for field in ["running", "maxRunning", "macosRunning", "macosMaxRunning"] {
+                if let Some(number) = capacity[field].as_u64() {
+                    let sum = total.get(field).and_then(Value::as_u64).unwrap_or(0) + number;
+                    total.insert(field.into(), sum.into());
+                }
+            }
+            for (key, value) in capacity.as_object().into_iter().flatten() {
+                entry[key] = value.clone();
+            }
+        }
+        listed.push(entry);
+    }
+    for field in ["running", "maxRunning"] {
+        total.entry(field).or_insert(0.into());
+    }
+    total.insert("draining".into(), (!any_active).into());
+    total.insert("hosts".into(), listed.into());
+    json_response(200, Value::Object(total))
+}
+
+pub async fn list(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Response<Body>> {
+    let params = query(request);
+    let limit = match optional_param(&params, "limit") {
+        Some(value) => value.parse::<usize>().map_err(|_| {
+            ApiError::bad_request(format!(
+                "invalid limit {value:?}: expected a whole number of 0 or more"
+            ))
+        })?,
+        None => 1000,
+    };
+    crate::model::label_filter(
+        params
+            .iter()
+            .filter(|(key, _)| key == "label")
+            .map(|(_, value)| value.as_str()),
+    )
+    .map_err(ApiError::bad_request)?;
+    let path = format!(
+        "/v1/sandboxes?{}",
+        request.uri().query().unwrap_or_default()
+    );
+    let answers = each(
+        fleet,
+        fleet.registry.hosts().to_vec(),
+        move |host, after| {
+            let path = path.clone();
+            Box::pin(async move { get(&host, after, &path).await })
+        },
+    )
+    .await;
+    let mut sandboxes = Vec::new();
+    let mut truncated = false;
+    let mut unavailable = Vec::new();
+    for (host, answer) in answers {
+        match answer {
+            Ok(page) => {
+                truncated |= page["truncated"].as_bool().unwrap_or(false);
+                for mut sandbox in page["sandboxes"].as_array().cloned().unwrap_or_default() {
+                    route::tag(&host.record.host_id, &mut sandbox, "id");
+                    sandboxes.push(sandbox);
+                }
+            }
+            Err(_) => unavailable.push(host.record.host_id.clone()),
+        }
+    }
+    sandboxes.sort_by(|left, right| {
+        right["createdAtMs"]
+            .as_u64()
+            .cmp(&left["createdAtMs"].as_u64())
+            .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+    });
+    if sandboxes.len() > limit {
+        sandboxes.truncate(limit);
+        truncated = true;
+    }
+    let mut reply =
+        json!({"sandboxes": sandboxes, "truncated": truncated || !unavailable.is_empty()});
+    if !unavailable.is_empty() {
+        reply["unavailableHosts"] = unavailable.into();
+    }
+    Ok(json_response(200, reply))
+}
+
+type Positions = BTreeMap<String, Option<String>>;
+
+fn read_cursor(text: &str) -> ApiResult<Positions> {
+    URL_SAFE_NO_PAD
+        .decode(text)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| ApiError::bad_request("invalid cursor"))
+}
+
+fn write_cursor(positions: &Positions) -> String {
+    URL_SAFE_NO_PAD.encode(serde_json::to_vec(positions).expect("cursor serializes"))
+}
+
+pub async fn access_log(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Response<Body>> {
+    let params = query(request);
+    let mut positions = optional_param(&params, "cursor")
+        .map(|text| read_cursor(&text))
+        .transpose()?;
+    let shared: Vec<(String, String)> = params
+        .iter()
+        .filter(|(key, _)| key != "cursor")
+        .cloned()
+        .collect();
+    let hosts: Vec<Arc<Host>> = fleet
+        .registry
+        .hosts()
+        .iter()
+        .filter(|host| {
+            positions.as_ref().is_none_or(|positions| {
+                positions
+                    .get(&host.record.host_id)
+                    .is_none_or(Option::is_some)
+            })
+        })
+        .cloned()
+        .collect();
+    let starting = positions.clone();
+    let answers = each(fleet, hosts, move |host, after| {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in &shared {
+            query.append_pair(key, value);
+        }
+        if let Some(Some(cursor)) = starting
+            .as_ref()
+            .and_then(|positions| positions.get(&host.record.host_id))
+        {
+            query.append_pair("cursor", cursor);
+        }
+        let path = format!("/v1/access-log?{}", query.finish());
+        Box::pin(async move { get(&host, after, &path).await })
+    })
+    .await;
+    let positions = positions.get_or_insert_with(BTreeMap::new);
+    let mut entries = Vec::new();
+    let mut more = false;
+    let mut unavailable = Vec::new();
+    for (host, answer) in answers {
+        let host_id = host.record.host_id.clone();
+        match answer {
+            Ok(page) => {
+                for mut entry in page["entries"].as_array().cloned().unwrap_or_default() {
+                    route::tag(&host_id, &mut entry, "sandboxId");
+                    entries.push(entry);
+                }
+                let next = page["nextCursor"].as_str().map(str::to_string);
+                if page["truncated"].as_bool().unwrap_or(false) && next.is_some() {
+                    more = true;
+                    positions.insert(host_id, next);
+                } else {
+                    positions.insert(host_id, None);
+                }
+            }
+            Err(_) => {
+                positions.insert(host_id.clone(), None);
+                unavailable.push(host_id);
+            }
+        }
+    }
+    let mut reply = json!({
+        "entries": entries,
+        "truncated": more,
+        "nextCursor": more.then(|| write_cursor(positions)),
+    });
+    if !unavailable.is_empty() {
+        reply["unavailableHosts"] = unavailable.into();
+    }
+    Ok(json_response(200, reply))
+}
+
+pub async fn delete_secrets(
+    fleet: &Fleet,
+    request: Request<Incoming>,
+) -> ApiResult<Response<Body>> {
+    let body: Value = crate::http::read_json(request.into_body()).await?;
+    let answers = each(
+        fleet,
+        fleet.registry.hosts().to_vec(),
+        move |host, after| {
+            let body = body.clone();
+            Box::pin(async move {
+                let (status, value) = host
+                    .upstream(after)?
+                    .json(Method::POST, "/v1/secrets/delete", Some(&body))
+                    .await?;
+                if status == 200 {
+                    Ok(value)
+                } else {
+                    Err(ApiError::Status(
+                        status,
+                        value["message"].as_str().unwrap_or("").to_string(),
+                    ))
+                }
+            })
+        },
+    )
+    .await;
+    let mut deleted = std::collections::BTreeSet::new();
+    for (_, answer) in answers {
+        let value = answer?;
+        for name in value["deletedNames"].as_array().into_iter().flatten() {
+            if let Some(name) = name.as_str() {
+                deleted.insert(name.to_string());
+            }
+        }
+    }
+    Ok(json_response(200, json!({"deletedNames": deleted})))
+}

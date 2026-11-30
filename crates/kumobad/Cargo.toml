@@ -50,6 +50,8 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 socket2 = "0.6"
+fs2.workspace = true
+ring.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

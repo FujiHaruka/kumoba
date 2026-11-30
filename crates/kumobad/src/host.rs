@@ -10,7 +10,7 @@ const HOST_ID_FILE: &str = "host-id";
 const DIGEST_CACHE_FILE: &str = "image-digests.json";
 const HOST_ID_LENGTH: usize = 16;
 
-fn valid_host_id(id: &str) -> bool {
+pub fn valid_host_id(id: &str) -> bool {
     (1..=63).contains(&id.len())
         && id
             .bytes()
@@ -321,7 +321,7 @@ impl ImageDigests {
     }
 }
 
-fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let directory = path.parent().unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     std::io::Write::write_all(&mut file, bytes)?;
