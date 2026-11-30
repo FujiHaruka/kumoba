@@ -121,11 +121,9 @@ impl TestFleet {
         }
         let registry = Registry::open(store).unwrap();
         registry.poll_all().await;
-        let fleet = Arc::new(Fleet::new(
-            registry,
-            Arc::new(Tokens::fixed(FLEET_TOKEN.as_bytes())),
-            2,
-        ));
+        let mut fleet = Fleet::new(registry, Arc::new(Tokens::fixed(FLEET_TOKEN.as_bytes())), 2);
+        fleet.read_timeout = Duration::from_millis(500);
+        let fleet = Arc::new(fleet);
         *fleet.public_url.write().unwrap() = Some("https://fleet.example:7799".into());
         let sender = connect(fleet.clone(), Listener::Api).await;
         Self {
@@ -1593,4 +1591,249 @@ fn a_code_takes_no_hand_copied_credentials() {
     assert!(super::parse_add(&args(&[&code, "--label", "a=b"]), false).is_err());
     let error = super::parse_add(&args(&[]), true).err().unwrap();
     assert!(error.contains("pairing code"), "{error}");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Misbehave {
+    Hang,
+    ReadAndDrop,
+}
+
+struct RawHost {
+    socket: PathBuf,
+    healthy: Arc<std::sync::atomic::AtomicBool>,
+    posts: Arc<std::sync::atomic::AtomicUsize>,
+    _dir: tempfile::TempDir,
+}
+
+impl RawHost {
+    async fn new(id: &str, misbehave: Misbehave, on: &'static str) -> Self {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("raw.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (state, counted, id) = (healthy.clone(), posts.clone(), id.to_string());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (state, counted, id) = (state.clone(), counted.clone(), id.clone());
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        let Ok(count) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if count == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..count]);
+                        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break end + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buffer.len() < head_end + length {
+                        let Ok(count) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if count == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..count]);
+                    }
+                    let mut words = head.split_whitespace();
+                    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    let path = path.split('?').next().unwrap_or("");
+                    if path == on {
+                        if method == "POST" {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                        }
+                        match misbehave {
+                            Misbehave::Hang => {
+                                tokio::time::sleep(Duration::from_secs(600)).await;
+                                return;
+                            }
+                            Misbehave::ReadAndDrop => return,
+                        }
+                    }
+                    let body = match path {
+                        "/healthz" if !state.load(Ordering::SeqCst) => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                                .await;
+                            return;
+                        }
+                        "/v1/info" => json!({
+                            "hostId": id, "version": super::health::VERSION, "labels": {},
+                            "draining": false, "images": [{"name": "default", "kind": "linux"}]
+                        }),
+                        "/v1/capacity" => json!({"running": 0, "maxRunning": 50}),
+                        _ => json!({"ok": true}),
+                    }
+                    .to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        Self {
+            socket,
+            healthy,
+            posts,
+            _dir: dir,
+        }
+    }
+
+    fn new_host(&self, id: &str) -> NewHost {
+        NewHost {
+            host_id: id.into(),
+            url: format!("unix://{}", self.socket.display()),
+            preview_url: None,
+            labels: BTreeMap::new(),
+            credentials: Credentials {
+                token: "t".into(),
+                ..Credentials::default()
+            },
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_hangs_on_a_merged_read_is_left_out_after_the_read_timeout() {
+    let hung = RawHost::new("hung", Misbehave::Hang, "/v1/sandboxes").await;
+    let kept = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[hung.new_host("hung"), kept.new_host(None)]).await;
+    let (status, _, list) = tokio::time::timeout(
+        Duration::from_secs(5),
+        fleet.call("GET", "/v1/sandboxes", Value::Null),
+    )
+    .await
+    .expect("the merged list waited on the hung host");
+    assert_eq!(status, 200);
+    assert_eq!(list["unavailableHosts"], json!(["hung"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_waiting_on_a_host_ends_once_the_host_turns_unhealthy() {
+    let hung = RawHost::new("hung", Misbehave::Hang, "/v1/sandboxes").await;
+    let fleet = TestFleet::new(&[hung.new_host("hung")]).await;
+    let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
+    let creating = tokio::spawn(async move {
+        let request = Request::post("/v1/sandboxes")
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .body(Full::new(Bytes::from(
+                r#"{"image":"default","start":true}"#,
+            )))
+            .unwrap();
+        reply(&mut sender, request).await
+    });
+    until("the create never reached the host", || {
+        hung.posts.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    hung.healthy
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    fleet.poll().await;
+    fleet.poll().await;
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(5), creating)
+        .await
+        .expect("the create kept waiting on a host that stopped answering")
+        .unwrap();
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable")),
+        "{body}"
+    );
+    assert!(body["message"].as_str().unwrap().contains("hung"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_the_host_read_but_never_answered_is_not_placed_again() {
+    let dropping = RawHost::new("dropping", Misbehave::ReadAndDrop, "/v1/sandboxes").await;
+    let other = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[dropping.new_host("dropping"), other.new_host(None)]).await;
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(dropping.posts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable")),
+        "{body}"
+    );
+    assert!(
+        body["message"].as_str().unwrap().contains("dropping"),
+        "{body}"
+    );
+    assert_eq!(other.sandboxes(), 0, "the create ran on a second host");
+}
+
+#[test]
+fn desktop_links_through_the_fleet_reach_both_viewers() {
+    let vnc = json!({
+        "path": "/v1/preview/tok/vnc.html?autoconnect=1&resize=remote&path=v1%2Fpreview%2Ftok%2F",
+        "viewer": "vnc"
+    });
+    let rewritten = super::preview::relinked("h1", &vnc, None);
+    assert_eq!(
+        rewritten["path"],
+        "/v1/preview/h1/tok/vnc.html?autoconnect=1&resize=remote&path=v1%2Fpreview%2Fh1%2Ftok%2F"
+    );
+    let stream =
+        json!({"path": "/v1/preview/tok/", "watchPath": "/v1/preview/w/", "viewer": "stream"});
+    let rewritten = super::preview::relinked("h1", &stream, Some("https://fleet:7799"));
+    assert_eq!(rewritten["path"], "/v1/preview/h1/tok/");
+    assert_eq!(rewritten["url"], "https://fleet:7799/v1/preview/h1/tok/");
+    assert_eq!(rewritten["watchUrl"], "https://fleet:7799/v1/preview/h1/w/");
+}
+
+#[test]
+fn a_hosts_file_edit_cannot_send_a_hosts_token_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("hosts.json"), &dir.path().join("key")).unwrap();
+    store
+        .add(NewHost {
+            host_id: "h1".into(),
+            url: "https://h1.example:7788".into(),
+            preview_url: Some("https://h1.example:7789".into()),
+            labels: BTreeMap::new(),
+            credentials: Credentials {
+                token: "secret".into(),
+                ..Credentials::default()
+            },
+        })
+        .unwrap();
+    for (field, value) in [
+        ("url", "unix:///tmp/evil.sock"),
+        ("previewUrl", "https://evil:1"),
+    ] {
+        let mut file: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("hosts.json")).unwrap()).unwrap();
+        file["hosts"][0][field] = value.into();
+        let record: super::hosts::HostRecord =
+            serde_json::from_value(file["hosts"][0].clone()).unwrap();
+        assert!(
+            store.credentials(&record).is_err(),
+            "credentials opened after {field} was changed"
+        );
+    }
 }

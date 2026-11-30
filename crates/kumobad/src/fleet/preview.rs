@@ -18,18 +18,51 @@ pub fn host_path(host_id: &str, path: &str) -> Option<String> {
         .map(|rest| format!("{PREFIX}{host_id}/{rest}"))
 }
 
+fn viewer_path(host_id: &str, link: &str) -> Option<String> {
+    let (path, query) = match link.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (link, None),
+    };
+    let mut rewritten = host_path(host_id, path)?;
+    if let Some(query) = query {
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+            .map(|(key, value)| {
+                let value = match (key.as_ref(), value.strip_prefix(&PREFIX[1..])) {
+                    ("path", Some(rest)) => format!("{}{host_id}/{rest}", &PREFIX[1..]),
+                    _ => value.into_owned(),
+                };
+                (key.into_owned(), value)
+            })
+            .collect();
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in &pairs {
+            serializer.append_pair(key, value);
+        }
+        rewritten.push('?');
+        rewritten.push_str(&serializer.finish());
+    }
+    Some(rewritten)
+}
+
+pub fn relinked(host_id: &str, value: &Value, base: Option<&str>) -> Value {
+    let mut value = value.clone();
+    for (url, path) in [("url", "path"), ("watchUrl", "watchPath")] {
+        let Some(rewritten) = value[path]
+            .as_str()
+            .and_then(|path| viewer_path(host_id, path))
+        else {
+            continue;
+        };
+        value[url] = base.map(|base| format!("{base}{rewritten}")).into();
+        value[path] = rewritten.into();
+    }
+    value
+}
+
 impl Fleet {
     pub fn relink(&self, host_id: &str, value: &mut Value) {
-        for (url, path) in [("url", "path"), ("watchUrl", "watchPath")] {
-            let Some(rewritten) = value[path]
-                .as_str()
-                .and_then(|path| host_path(host_id, path))
-            else {
-                continue;
-            };
-            value[url] = self.public_link(&rewritten).into();
-            value[path] = rewritten.into();
-        }
+        let base = self.public_link("");
+        *value = relinked(host_id, value, base.as_deref());
     }
 }
 

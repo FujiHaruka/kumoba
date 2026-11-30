@@ -130,12 +130,13 @@ async fn forward(
     request
         .headers_mut()
         .remove(hyper::header::TRANSFER_ENCODING);
+    let after = fleet.unhealthy_after;
     if operation == Operation::Shell {
         let client = hyper::upgrade::on(&mut request);
-        let response = upstream.send(request).await?;
+        let response = host.guard(after, upstream.send(request)).await?;
         return Ok(upstream::splice(response, client));
     }
-    let response = upstream.send(request).await?;
+    let response = host.guard(after, upstream.send(request)).await?;
     match operation {
         Operation::Get | Operation::Update | Operation::Start | Operation::Stop => {
             rewrite_json(response, |value| tag(host_id, value, "id")).await

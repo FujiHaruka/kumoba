@@ -14,11 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RETRY_EVERY: Duration = Duration::from_millis(250);
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+const LAST_RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     NoHost,
+    ImageUnavailable(String),
     NoImage(String),
     NoMatch(BTreeMap<String, String>),
     AllDraining,
@@ -31,6 +33,13 @@ impl Refusal {
                 status: 503,
                 code: "host_unavailable",
                 message: "no host in this fleet is available".into(),
+            },
+            Refusal::ImageUnavailable(image) => ApiError::Coded {
+                status: 503,
+                code: "host_unavailable",
+                message: format!(
+                    "every host in this fleet that serves image {image} is unavailable"
+                ),
             },
             Refusal::NoImage(image) => ApiError::bad_request(format!(
                 "unknown image {image}: no available host in this fleet serves it"
@@ -56,14 +65,15 @@ pub fn candidates(
         .iter()
         .filter(|host| matches!(host.state(unhealthy_after), State::Active | State::Draining))
         .collect();
-    if healthy.is_empty() {
-        return Err(Refusal::NoHost);
-    }
-    let serving: Vec<&Arc<Host>> = healthy
-        .into_iter()
-        .filter(|host| host.images().iter().any(|each| each == image))
-        .collect();
+    let serves = |host: &&Arc<Host>| host.images().iter().any(|each| each == image);
+    let serving: Vec<&Arc<Host>> = healthy.iter().copied().filter(serves).collect();
     if serving.is_empty() {
+        if hosts.iter().any(|host| serves(&host)) {
+            return Err(Refusal::ImageUnavailable(image.to_string()));
+        }
+        if healthy.is_empty() {
+            return Err(Refusal::NoHost);
+        }
         return Err(Refusal::NoImage(image.to_string()));
     }
     let matching: Vec<&Arc<Host>> = serving
@@ -138,9 +148,15 @@ async fn try_host(
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
         .map_err(|error| ApiError::Status(500, error.to_string()))?;
-    let response = match upstream.send(request).await {
+    let sent = host
+        .guard(unhealthy_after, async {
+            Ok(upstream.send_tracked(request).await)
+        })
+        .await?;
+    let response = match sent {
         Ok(response) => response,
-        Err(error) => return Ok(Tried::Unavailable(error)),
+        Err(failure) if !failure.reached => return Ok(Tried::Unavailable(failure.error)),
+        Err(failure) => return Err(failure.error),
     };
     let status = response.status().as_u16();
     if status == 503 {
@@ -213,6 +229,7 @@ pub async fn create(
     }
     let path = if run { "/v1/run" } else { "/v1/sandboxes" };
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut retry = FIRST_RETRY;
     loop {
         let hosts = fleet.registry.hosts();
         let candidates = candidates(&hosts, fleet.unhealthy_after, &image, &placement)
@@ -247,6 +264,7 @@ pub async fn create(
         if !start || remaining.is_zero() {
             return Err(outcome);
         }
-        tokio::time::sleep(remaining.min(RETRY_EVERY)).await;
+        tokio::time::sleep(remaining.min(retry)).await;
+        retry = (retry * 2).min(LAST_RETRY);
     }
 }

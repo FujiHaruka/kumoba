@@ -23,14 +23,26 @@ fn reachable(fleet: &Fleet) -> Vec<Arc<Host>> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct Reach {
+    after: u32,
+    timeout: std::time::Duration,
+}
+
 async fn each<T: Send + 'static>(
     fleet: &Fleet,
     hosts: Vec<Arc<Host>>,
-    call: impl Fn(Arc<Host>, u32) -> std::pin::Pin<Box<dyn Future<Output = T> + Send>>,
+    call: impl Fn(Arc<Host>, Reach) -> std::pin::Pin<Box<dyn Future<Output = T> + Send>>,
 ) -> Vec<(Arc<Host>, T)> {
     let mut calls = tokio::task::JoinSet::new();
     for (index, host) in hosts.iter().cloned().enumerate() {
-        let future = call(host, fleet.unhealthy_after);
+        let future = call(
+            host,
+            Reach {
+                after: fleet.unhealthy_after,
+                timeout: fleet.read_timeout,
+            },
+        );
         calls.spawn(async move { (index, future.await) });
     }
     let mut results: Vec<Option<T>> = (0..hosts.len()).map(|_| None).collect();
@@ -44,11 +56,23 @@ async fn each<T: Send + 'static>(
         .collect()
 }
 
-async fn get(host: &Host, unhealthy_after: u32, path: &str) -> ApiResult<Value> {
-    let (status, value) = host
-        .upstream(unhealthy_after)?
-        .json(Method::GET, path, None)
-        .await?;
+async fn call(
+    host: &Host,
+    reach: Reach,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> ApiResult<(u16, Value)> {
+    let upstream = host.upstream(reach.after)?;
+    host.guard(
+        reach.after,
+        upstream.json(method, path, body, reach.timeout),
+    )
+    .await
+}
+
+async fn get(host: &Host, reach: Reach, path: &str) -> ApiResult<Value> {
+    let (status, value) = call(host, reach, Method::GET, path, None).await?;
     if status == 200 {
         Ok(value)
     } else {
@@ -361,10 +385,14 @@ pub async fn delete_secrets(
         move |host, after| {
             let body = body.clone();
             Box::pin(async move {
-                let (status, value) = host
-                    .upstream(after)?
-                    .json(Method::POST, "/v1/secrets/delete", Some(&body))
-                    .await?;
+                let (status, value) = call(
+                    &host,
+                    after,
+                    Method::POST,
+                    "/v1/secrets/delete",
+                    Some(&body),
+                )
+                .await?;
                 if status == 200 {
                     Ok(value)
                 } else {
@@ -378,13 +406,38 @@ pub async fn delete_secrets(
     )
     .await;
     let mut deleted = std::collections::BTreeSet::new();
-    for (_, answer) in answers {
-        let value = answer?;
-        for name in value["deletedNames"].as_array().into_iter().flatten() {
-            if let Some(name) = name.as_str() {
-                deleted.insert(name.to_string());
+    let mut failed = Vec::new();
+    let mut done = Vec::new();
+    for (host, answer) in answers {
+        match answer {
+            Ok(value) => {
+                for name in value["deletedNames"].as_array().into_iter().flatten() {
+                    if let Some(name) = name.as_str() {
+                        deleted.insert(name.to_string());
+                    }
+                }
+                done.push(host.record.host_id.clone());
+            }
+            Err(error) => {
+                failed.push(json!({"hostId": host.record.host_id, "message": error.to_string()}));
             }
         }
     }
-    Ok(json_response(200, json!({"deletedNames": deleted})))
+    if failed.is_empty() {
+        return Ok(json_response(200, json!({"deletedNames": deleted})));
+    }
+    Ok(json_response(
+        503,
+        json!({
+            "error": "host_unavailable",
+            "message": format!(
+                "the secrets were deleted on {} of {} hosts; repeat the call to delete them on the rest",
+                done.len(),
+                done.len() + failed.len()
+            ),
+            "deletedNames": deleted,
+            "deletedOnHosts": done,
+            "failedHosts": failed,
+        }),
+    ))
 }

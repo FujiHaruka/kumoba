@@ -92,9 +92,44 @@ fn read_or_create_key(path: &Path) -> Result<[u8; KEY_LEN], String> {
     }
 }
 
+fn bound(record: &HostRecord) -> Vec<u8> {
+    serde_json::json!([
+        record.host_id,
+        record.url,
+        record.preview_url,
+        record.labels,
+        record.added_at_ms
+    ])
+    .to_string()
+    .into_bytes()
+}
+
 impl Store {
     pub fn open(path: PathBuf, key_path: &Path) -> Result<Self, String> {
+        if !key_path.exists() {
+            let saved = Self::read_records(&path)?;
+            if !saved.is_empty() {
+                return Err(format!(
+                    "the fleet key {} is missing, so the credentials of the {} hosts in {} cannot be read: restore the key, or move {} aside and add the hosts again",
+                    key_path.display(),
+                    saved.len(),
+                    path.display(),
+                    path.display()
+                ));
+            }
+        }
         let key = read_or_create_key(key_path)?;
+        if let Ok(meta) = std::fs::metadata(key_path) {
+            let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
+            if mode & 0o077 != 0 {
+                crate::stderr::line(serde_json::json!({
+                    "type": "kumobad",
+                    "event": "fleet_key_readable",
+                    "path": key_path,
+                    "mode": format!("{mode:04o}"),
+                }));
+            }
+        }
         let key = LessSafeKey::new(
             UnboundKey::new(&CHACHA20_POLY1305, &key).map_err(|_| "invalid fleet key")?,
         );
@@ -105,14 +140,14 @@ impl Store {
         &self.path
     }
 
-    fn seal(&self, host_id: &str, credentials: &Credentials) -> Result<String, String> {
+    fn seal(&self, record: &HostRecord, credentials: &Credentials) -> Result<String, String> {
         let mut nonce = [0u8; NONCE_LEN];
         crate::preview::getrandom(&mut nonce).map_err(|error| error.to_string())?;
         let mut data = serde_json::to_vec(credentials).map_err(|error| error.to_string())?;
         self.key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from(host_id.as_bytes()),
+                Aad::from(bound(record)),
                 &mut data,
             )
             .map_err(|_| "cannot encrypt the host credentials".to_string())?;
@@ -138,19 +173,23 @@ impl Store {
         let mut data = data.to_vec();
         let plain = self
             .key
-            .open_in_place(nonce, Aad::from(record.host_id.as_bytes()), &mut data)
+            .open_in_place(nonce, Aad::from(bound(record)), &mut data)
             .map_err(|_| unreadable())?;
         serde_json::from_slice(plain).map_err(|_| unreadable())
     }
 
-    pub fn load(&self) -> Result<Vec<HostRecord>, String> {
-        match std::fs::read(&self.path) {
+    fn read_records(path: &Path) -> Result<Vec<HostRecord>, String> {
+        match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice::<HostsFile>(&bytes)
                 .map(|file| file.hosts)
-                .map_err(|error| format!("cannot read {}: {error}", self.path.display())),
+                .map_err(|error| format!("cannot read {}: {error}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(format!("cannot read {}: {error}", self.path.display())),
+            Err(error) => Err(format!("cannot read {}: {error}", path.display())),
         }
+    }
+
+    pub fn load(&self) -> Result<Vec<HostRecord>, String> {
+        Self::read_records(&self.path)
     }
 
     fn edit<T>(
@@ -183,14 +222,15 @@ impl Store {
             return Err(format!("{:?} is not a valid host id", host.host_id));
         }
         crate::model::check_label_keys(&host.labels)?;
-        let record = HostRecord {
-            sealed: self.seal(&host.host_id, &host.credentials)?,
+        let mut record = HostRecord {
+            sealed: String::new(),
             host_id: host.host_id,
             url: host.url,
             preview_url: host.preview_url,
             labels: host.labels,
             added_at_ms: crate::service::now_ms(),
         };
+        record.sealed = self.seal(&record, &host.credentials)?;
         self.edit(|hosts| {
             if let Some(existing) = hosts.iter().find(|each| each.host_id == record.host_id) {
                 return Err(format!(
@@ -210,7 +250,6 @@ impl Store {
         preview_url: Option<String>,
         credentials: &Credentials,
     ) -> Result<HostRecord, String> {
-        let sealed = self.seal(host_id, credentials)?;
         self.edit(|hosts| {
             let record = hosts
                 .iter_mut()
@@ -218,7 +257,7 @@ impl Store {
                 .ok_or_else(|| format!("no host {host_id} in this fleet"))?;
             record.url = url.to_string();
             record.preview_url = preview_url;
-            record.sealed = sealed;
+            record.sealed = self.seal(record, credentials)?;
             Ok(record.clone())
         })
     }
@@ -279,6 +318,7 @@ mod tests {
             hosts.credentials(&swapped).is_err(),
             "a blob moved to another host opens"
         );
+        std::fs::write(dir.path().join("other"), [7u8; KEY_LEN]).unwrap();
         let other_key =
             Store::open(dir.path().join("hosts.json"), &dir.path().join("other")).unwrap();
         let error = other_key.credentials(&records[0]).unwrap_err();
@@ -289,6 +329,24 @@ mod tests {
                 .permissions(),
         );
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_missing_key_is_refused_while_hosts_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        store(dir.path()).add(host("alpha")).unwrap();
+        std::fs::remove_file(dir.path().join("key")).unwrap();
+        let error = Store::open(dir.path().join("hosts.json"), &dir.path().join("key"))
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("is missing") && error.contains("1 hosts"),
+            "{error}"
+        );
+        assert!(
+            !dir.path().join("key").exists(),
+            "a new key replaced the lost one"
+        );
     }
 
     #[test]

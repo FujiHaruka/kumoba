@@ -33,6 +33,7 @@ pub struct Fleet {
     registry: Registry,
     tokens: Arc<Tokens>,
     unhealthy_after: u32,
+    read_timeout: Duration,
     public_url: RwLock<Option<String>>,
 }
 
@@ -42,6 +43,7 @@ impl Fleet {
             registry,
             tokens,
             unhealthy_after,
+            read_timeout: upstream::READ_TIMEOUT,
             public_url: RwLock::new(None),
         }
     }
@@ -277,7 +279,7 @@ async fn drain(
         (hyper::Method::DELETE, "/v1/drain")
     };
     let (status, reply) = upstream
-        .json(method, path, None)
+        .json(method, path, None, upstream::READ_TIMEOUT)
         .await
         .map_err(|error| error.to_string())?;
     if status != 200 {
@@ -505,7 +507,7 @@ pub async fn identify(
 ) -> Result<Value, String> {
     let upstream = upstream::Upstream::new("new-host", url, preview_url, credentials)?;
     let (status, info) = upstream
-        .json(hyper::Method::GET, "/v1/info", None)
+        .json(hyper::Method::GET, "/v1/info", None, upstream::READ_TIMEOUT)
         .await
         .map_err(|error| error.to_string())?;
     if status == 404 {

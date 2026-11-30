@@ -87,6 +87,7 @@ pub struct Host {
     pub record: HostRecord,
     pub upstream: Result<Upstream, String>,
     status: Mutex<Status>,
+    failures: tokio::sync::watch::Sender<u32>,
 }
 
 impl Host {
@@ -103,6 +104,7 @@ impl Host {
             record,
             upstream,
             status: Mutex::new(Status::default()),
+            failures: tokio::sync::watch::Sender::new(0),
         }
     }
 
@@ -114,12 +116,29 @@ impl Host {
     }
 
     fn update(&self, change: impl FnOnce(&mut Status)) {
-        change(
-            &mut self
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut status);
+        self.failures.send_replace(status.failures);
+    }
+
+    pub async fn guard<T>(
+        &self,
+        unhealthy_after: u32,
+        call: impl Future<Output = Result<T, ApiError>>,
+    ) -> Result<T, ApiError> {
+        let mut failures = self.failures.subscribe();
+        tokio::select! {
+            result = call => result,
+            _ = failures.wait_for(|failures| *failures >= unhealthy_after) => Err(
+                super::upstream::unavailable(
+                    &self.record.host_id,
+                    "it stopped answering health checks while the call waited",
+                ),
+            ),
+        }
     }
 
     pub fn note_placed(&self) {
@@ -228,7 +247,8 @@ impl Host {
             return;
         };
         let checked = tokio::time::timeout(POLL_TIMEOUT, async {
-            let get = |path: &'static str| upstream.json(hyper::Method::GET, path, None);
+            let get =
+                |path: &'static str| upstream.json(hyper::Method::GET, path, None, POLL_TIMEOUT);
             let answered = |(status, value): (u16, Value), path: &str| {
                 if status == 200 {
                     Ok(value)

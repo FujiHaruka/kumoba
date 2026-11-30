@@ -13,6 +13,18 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio_rustls::TlsConnector;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub struct Failure {
+    pub reached: bool,
+    pub error: ApiError,
+}
+
+impl From<Failure> for ApiError {
+    fn from(failure: Failure) -> Self {
+        failure.error
+    }
+}
 
 #[derive(Debug)]
 struct Pinned {
@@ -217,6 +229,7 @@ impl Target {
                     let stream = tokio::net::TcpStream::connect(address)
                         .await
                         .map_err(|error| error.to_string())?;
+                    let _ = crate::listen::keep_alive(&stream);
                     crate::dial::handshake(stream)
                         .await
                         .map_err(|e| e.to_string())
@@ -229,6 +242,7 @@ impl Target {
                     let stream = tokio::net::TcpStream::connect(address)
                         .await
                         .map_err(|error| error.to_string())?;
+                    let _ = crate::listen::keep_alive(&stream);
                     let stream = connector
                         .connect(name.clone(), stream)
                         .await
@@ -313,36 +327,69 @@ impl Upstream {
         })
     }
 
-    pub async fn send<B>(&self, mut request: Request<B>) -> Result<Response<Incoming>, ApiError>
+    pub async fn send<B>(&self, request: Request<B>) -> Result<Response<Incoming>, ApiError>
     where
         B: hyper::body::Body + Send + 'static,
         B::Data: Send,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
+        self.send_tracked(request).await.map_err(ApiError::from)
+    }
+
+    pub async fn send_tracked<B>(
+        &self,
+        mut request: Request<B>,
+    ) -> Result<Response<Incoming>, Failure>
+    where
+        B: hyper::body::Body + Send + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let unreached = |error: ApiError| Failure {
+            reached: false,
+            error,
+        };
+        let header = |value: &str| {
+            hyper::header::HeaderValue::from_str(value)
+                .map_err(|error| unreached(ApiError::Status(500, error.to_string())))
+        };
+        let host = header(self.api.authority())?;
+        let authorization = header(&format!("Bearer {}", self.token))?;
         let headers = request.headers_mut();
-        headers.remove(hyper::header::HOST);
-        headers.insert(
-            hyper::header::HOST,
-            hyper::header::HeaderValue::from_str(self.api.authority())
-                .map_err(|error| ApiError::Status(500, error.to_string()))?,
-        );
-        headers.insert(
-            hyper::header::AUTHORIZATION,
-            hyper::header::HeaderValue::from_str(&format!("Bearer {}", self.token))
-                .map_err(|error| ApiError::Status(500, error.to_string()))?,
-        );
+        headers.insert(hyper::header::HOST, host);
+        headers.insert(hyper::header::AUTHORIZATION, authorization);
         let mut sender = self
             .api
             .connect()
             .await
-            .map_err(|why| unavailable(&self.host_id, &why))?;
-        sender
-            .send_request(request)
-            .await
-            .map_err(|error| unavailable(&self.host_id, &error.to_string()))
+            .map_err(|why| unreached(unavailable(&self.host_id, &why)))?;
+        sender.send_request(request).await.map_err(|error| Failure {
+            reached: true,
+            error: unavailable(
+                &self.host_id,
+                &format!("the request was sent but no answer came: {error}"),
+            ),
+        })
     }
 
     pub async fn json(
+        &self,
+        method: hyper::Method,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<(u16, Value), ApiError> {
+        tokio::time::timeout(timeout, self.json_now(method, path, body))
+            .await
+            .map_err(|_| {
+                unavailable(
+                    &self.host_id,
+                    &format!("{path} did not answer within {} s", timeout.as_secs_f32()),
+                )
+            })?
+    }
+
+    async fn json_now(
         &self,
         method: hyper::Method,
         path: &str,
@@ -357,9 +404,10 @@ impl Upstream {
             .map_err(|error| ApiError::Status(500, error.to_string()))?;
         let response = self.send(request).await?;
         let status = response.status().as_u16();
-        let bytes = tokio::time::timeout(Duration::from_secs(30), response.into_body().collect())
+        let bytes = response
+            .into_body()
+            .collect()
             .await
-            .map_err(|_| unavailable(&self.host_id, "the reply timed out"))?
             .map_err(|error| unavailable(&self.host_id, &error.to_string()))?
             .to_bytes();
         let value = serde_json::from_slice(&bytes).map_err(|_| {
