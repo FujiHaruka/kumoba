@@ -79,7 +79,11 @@ export type Capacity = {
   maxRunningSource?: MaxRunningSource | undefined;
   macosRunning?: number | undefined;
   macosMaxRunning?: number | undefined;
+  draining?: boolean | undefined;
+  drainStrict?: boolean | undefined;
 };
+
+export type DrainOptions = CallOptions & { strict?: boolean };
 
 export type SandboxShape = { cpu: number; memoryMib: number };
 
@@ -105,6 +109,8 @@ export type HostInfo = {
     max: SandboxShape;
   };
   labels: Record<string, string>;
+  draining?: boolean | undefined;
+  drainStrict?: boolean | undefined;
 };
 
 export type ListOptions = CallOptions & {

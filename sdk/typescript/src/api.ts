@@ -42,7 +42,10 @@ const capacitySchema = z.object({
   maxRunningSource: maxRunningSourceSchema.optional().catch(undefined),
   macosRunning: z.number().optional(),
   macosMaxRunning: z.number().optional(),
+  draining: z.boolean().optional(),
+  drainStrict: z.boolean().optional(),
 });
+const drainSchema = z.object({ draining: z.boolean(), strict: z.boolean().optional() });
 const shapeSchema = z.object({ cpu: z.number(), memoryMib: z.number() });
 const hostInfoSchema = z.object({
   hostId: z.string(),
@@ -65,6 +68,8 @@ const hostInfoSchema = z.object({
     max: shapeSchema,
   }),
   labels: z.record(z.string(), z.string()),
+  draining: z.boolean().optional(),
+  drainStrict: z.boolean().optional(),
 });
 
 const execEventSchema = z.discriminatedUnion("type", [
@@ -124,6 +129,7 @@ const anySchema = z.unknown();
 export type Summary = z.infer<typeof summarySchema>;
 export type CapacitySummary = z.infer<typeof capacitySchema>;
 export type HostInfoSummary = z.infer<typeof hostInfoSchema>;
+export type DrainSummary = z.infer<typeof drainSchema>;
 export type AccessEntrySummary = z.infer<typeof accessEntrySchema>;
 export type ExecEvent = z.infer<typeof execEventSchema>;
 
@@ -193,6 +199,15 @@ export class Api {
 
   async info(signal?: AbortSignal): Promise<HostInfoSummary> {
     return this.http.json(hostInfoSchema, { method: "GET", path: "/v1/info", signal });
+  }
+
+  async drain(strict: boolean, signal?: AbortSignal): Promise<DrainSummary> {
+    const path = strict ? "/v1/drain?strict=true" : "/v1/drain";
+    return this.http.json(drainSchema, { method: "POST", path, signal });
+  }
+
+  async undrain(signal?: AbortSignal): Promise<DrainSummary> {
+    return this.http.json(drainSchema, { method: "DELETE", path: "/v1/drain", signal });
   }
 
   async create(request: CreateRequest, signal?: AbortSignal): Promise<Summary> {

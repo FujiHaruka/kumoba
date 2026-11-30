@@ -39,6 +39,7 @@ struct Options {
     token_file_next: Option<PathBuf>,
     max_running: max_running::MaxRunning,
     labels: BTreeMap<String, String>,
+    drain: service::Drain,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -256,7 +257,19 @@ fn options() -> Result<Options, String> {
         token_file_next,
         max_running: max_running::resolve(|name| std::env::var_os(name), max_running::host_memory)?,
         labels: host::host_labels(std::env::var_os("KUMOBAD_HOST_LABELS"))?,
+        drain: drain_on_start(std::env::var("KUMOBAD_DRAIN_ON_START").ok().as_deref())?,
     })
+}
+
+fn drain_on_start(value: Option<&str>) -> Result<service::Drain, String> {
+    match value.map(str::trim) {
+        None | Some("" | "0") => Ok(service::Drain::Off),
+        Some("1") => Ok(service::Drain::On { strict: false }),
+        Some("strict") => Ok(service::Drain::On { strict: true }),
+        Some(other) => Err(format!(
+            "KUMOBAD_DRAIN_ON_START must be 0, 1 or strict, not {other:?}"
+        )),
+    }
 }
 
 const USAGE: &str = "\
@@ -309,6 +322,9 @@ Environment, all optional:
   KUMOBAD_HOST_LABELS   key=value[,key2=value2] labels GET /v1/info reports for this host, for
                         clients that place sandboxes across hosts. A key follows the sandbox
                         label rules: not empty and no `:`
+  KUMOBAD_DRAIN_ON_START  1 starts kumobad draining: it creates no sandboxes until
+                        DELETE /v1/drain (kumoba undrain); strict also refuses to start
+                        stopped ones
   KUMOBAD_ALLOW_PRIVATE_HOSTS  intranet destinations sandboxes may reach: host names (with
                         subdomains) and IPv4 CIDRs, comma separated. Loopback, link-local
                         and this host's own addresses stay blocked
@@ -430,6 +446,7 @@ async fn run() -> Result<(), String> {
             view: options.view,
             max_running_source: options.max_running.source,
             labels: options.labels,
+            drain: options.drain,
         },
         access_rx,
         dropped,
@@ -503,7 +520,7 @@ async fn run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Network, discover_images, network};
+    use super::{Network, discover_images, drain_on_start, network};
     use crate::tls::testing::*;
     use bytes::Bytes;
     use http_body_util::Empty;
@@ -526,6 +543,23 @@ mod tests {
         ("KUMOBAD_TLS_CERT", "/c.pem"),
         ("KUMOBAD_TLS_KEY", "/k.pem"),
     ];
+
+    #[test]
+    fn drain_on_start_takes_zero_one_or_strict() {
+        use crate::service::Drain;
+        assert_eq!(drain_on_start(None), Ok(Drain::Off));
+        assert_eq!(drain_on_start(Some("")), Ok(Drain::Off));
+        assert_eq!(drain_on_start(Some("0")), Ok(Drain::Off));
+        assert_eq!(drain_on_start(Some("1")), Ok(Drain::On { strict: false }));
+        assert_eq!(
+            drain_on_start(Some("strict")),
+            Ok(Drain::On { strict: true })
+        );
+        for value in ["true", "yes", "2", "Strict"] {
+            let error = drain_on_start(Some(value)).unwrap_err();
+            assert!(error.contains("must be 0, 1 or strict"), "{value}: {error}");
+        }
+    }
 
     #[test]
     fn with_nothing_set_the_socket_and_loopback_listeners_are_the_defaults() {

@@ -9,6 +9,7 @@ export type KumobaErrorCode =
   | "conflict"
   | "upgrade_required"
   | "capacity"
+  | "draining"
   | "guest_error"
   | "internal"
   | "bad_gateway"

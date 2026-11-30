@@ -365,6 +365,8 @@ pub struct Info {
     pub platform: Platform,
     pub limits: Limits,
     pub labels: BTreeMap<String, String>,
+    pub draining: bool,
+    pub drain_strict: bool,
 }
 
 #[cfg(test)]

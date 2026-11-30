@@ -1,4 +1,4 @@
-use crate::service::{DroppedRecords, Service, ServiceConfig};
+use crate::service::{Drain, DroppedRecords, Service, ServiceConfig};
 use kumoba::{Runtime, RuntimeConfig, SecretStore};
 use std::{
     collections::BTreeMap, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration,
@@ -51,8 +51,13 @@ impl Daemon {
     }
 
     pub async fn service(&self, runtime: Runtime) -> Arc<Service> {
-        self.open_service(runtime, crate::max_running::Source::Fixed, BTreeMap::new())
-            .await
+        self.open_service(
+            runtime,
+            crate::max_running::Source::Fixed,
+            BTreeMap::new(),
+            Drain::Off,
+        )
+        .await
     }
 
     pub async fn service_limited_by(
@@ -60,16 +65,17 @@ impl Daemon {
         runtime: Runtime,
         max_running_source: crate::max_running::Source,
     ) -> Arc<Service> {
-        self.open_service(runtime, max_running_source, BTreeMap::new())
+        self.open_service(runtime, max_running_source, BTreeMap::new(), Drain::Off)
             .await
     }
 
-    pub async fn service_labelled(
+    pub async fn service_with(
         &self,
         runtime: Runtime,
         labels: BTreeMap<String, String>,
+        drain: Drain,
     ) -> Arc<Service> {
-        self.open_service(runtime, crate::max_running::Source::Fixed, labels)
+        self.open_service(runtime, crate::max_running::Source::Fixed, labels, drain)
             .await
     }
 
@@ -78,6 +84,7 @@ impl Daemon {
         runtime: Runtime,
         max_running_source: crate::max_running::Source,
         labels: BTreeMap<String, String>,
+        drain: Drain,
     ) -> Arc<Service> {
         let (_, access) = tokio::sync::mpsc::channel(1);
         Service::open(
@@ -89,6 +96,7 @@ impl Daemon {
                 view: self.root.path().join("kumoba-view"),
                 max_running_source,
                 labels,
+                drain,
             },
             access,
             DroppedRecords::default(),

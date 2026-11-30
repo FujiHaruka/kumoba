@@ -13,6 +13,8 @@
 3. Start kumobad again.
 4. Update the SDK in your projects with `npm install kumoba@latest`.
 
+Stopping kumobad stops its sandboxes. On a host other clients use, run `kumoba drain` first so no new sandboxes arrive, and wait until `kumoba capacity` shows `"running": 0`. A restart ends the drain; start kumobad with `KUMOBAD_DRAIN_ON_START=1` to check the host before `kumoba undrain` puts it back in service.
+
 Read the [changelog](/changelog) first. While kumoba is alpha, a minor version (0.2 to 0.3) may change the API, and a protocol change needs new images.
 
 ## Install a specific version

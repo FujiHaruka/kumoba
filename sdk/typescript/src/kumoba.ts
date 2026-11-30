@@ -19,6 +19,7 @@ import type {
   CallOptions,
   Capacity,
   CreateOptions,
+  DrainOptions,
   HostInfo,
   ListOptions,
   RunOptions,
@@ -216,6 +217,19 @@ export class Kumoba {
    */
   async info(options: CallOptions = {}): Promise<HostInfo> {
     return withDeadline(options, (signal) => this.api.info(signal));
+  }
+
+  /**
+   * Take this host out of service: creates and one-shot runs fail with code `draining` while
+   * running sandboxes carry on. `strict: true` also refuses to start stopped sandboxes.
+   */
+  async drain(options: DrainOptions = {}): Promise<void> {
+    await withDeadline(options, (signal) => this.api.drain(options.strict ?? false, signal));
+  }
+
+  /** Put a draining host back in service. */
+  async undrain(options: CallOptions = {}): Promise<void> {
+    await withDeadline(options, (signal) => this.api.undrain(signal));
   }
 
   /** Create a sandbox and, unless `start: false`, boot it. */

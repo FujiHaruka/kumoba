@@ -81,6 +81,7 @@ export type FakeKumobad = {
   maxRunning: number;
   maxRunningSource: unknown;
   olderDaemon: boolean;
+  draining: { strict: boolean } | undefined;
   createBodies: Record<string, unknown>[];
   onExec: (call: FakeExecCall) => FakeExecReply;
   close(): Promise<void>;
@@ -121,6 +122,13 @@ function cutStream(
 function link(fake: FakeKumobad, path: string) {
   if (fake.previewUrl === undefined) return { path };
   return { url: fake.previewUrl === null ? null : `${fake.previewUrl}${path}`, path };
+}
+
+function refuseDraining(response: ServerResponse): void {
+  send(response, 409, {
+    error: "draining",
+    message: "kumobad is draining and creates no sandboxes",
+  });
 }
 
 function running(fake: FakeKumobad): number {
@@ -170,6 +178,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     maxRunning: Number.POSITIVE_INFINITY,
     maxRunningSource: undefined,
     olderDaemon: false,
+    draining: undefined,
     createBodies: [],
     onExec: () => ({ stdout: "", exitCode: 0 }),
     close: async () => {
@@ -224,6 +233,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         return;
       }
       if (method === "POST" && url.pathname === "/v1/run") {
+        if (fake.draining) {
+          refuseDraining(response);
+          return;
+        }
         const call = JSON.parse((await body(request)).toString()) as Omit<
           FakeExecCall,
           "sandboxId"
@@ -283,6 +296,17 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
             max: { cpu: 8, memoryMib: 16384 },
           },
           labels: { zone: "a" },
+          draining: fake.draining !== undefined,
+          drainStrict: fake.draining?.strict === true,
+        });
+        return;
+      }
+      if (url.pathname === "/v1/drain" && (method === "POST" || method === "DELETE")) {
+        fake.draining =
+          method === "POST" ? { strict: url.searchParams.get("strict") === "true" } : undefined;
+        send(response, 200, {
+          draining: method === "POST",
+          ...(fake.draining ? { strict: fake.draining.strict } : {}),
         });
         return;
       }
@@ -291,6 +315,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           running: running(fake),
           maxRunning: fake.maxRunning,
           maxRunningSource: fake.maxRunningSource,
+          draining: fake.draining !== undefined,
+          drainStrict: fake.draining?.strict === true,
         });
         return;
       }
@@ -304,6 +330,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
             error: "invalid_request",
             message: `unknown field \`${unknown}\`, expected one of \`image\`, \`labels\` at line 1 column 9`,
           });
+          return;
+        }
+        if (fake.draining) {
+          refuseDraining(response);
           return;
         }
         if (raw.start === true && running(fake) >= fake.maxRunning) {
@@ -396,6 +426,16 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       } else if (method === "DELETE" && action === undefined) {
         fake.sandboxes.delete(sandbox.id);
         send(response, 200, { deleted: true });
+      } else if (
+        method === "POST" &&
+        action === "start" &&
+        sandbox.state !== "started" &&
+        fake.draining?.strict
+      ) {
+        send(response, 409, {
+          error: "draining",
+          message: "kumobad is draining strictly and starts no stopped sandboxes",
+        });
       } else if (
         method === "POST" &&
         action === "start" &&
