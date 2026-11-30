@@ -336,6 +336,8 @@ pub struct ImageInfo {
     pub name: String,
     pub kind: ImageKind,
     pub digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_ready: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -388,6 +390,7 @@ pub struct Info {
     pub hostname: String,
     pub version: &'static str,
     pub guest_protocol_version: u32,
+    pub disk_mode: kumoba::DiskMode,
     pub images: Vec<ImageInfo>,
     pub platform: Platform,
     pub limits: Limits,

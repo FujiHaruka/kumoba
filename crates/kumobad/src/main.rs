@@ -20,6 +20,7 @@ mod terminal;
 mod testing;
 mod tls;
 mod tokens;
+mod warm;
 
 use kumoba::{AccessSink, ExitSink, Runtime, RuntimeConfig};
 use service::{Service, ServiceConfig};
@@ -47,6 +48,7 @@ struct Options {
     min_free_disk_bytes: u64,
     labels: BTreeMap<String, String>,
     drain: service::Drain,
+    disk_mode: Option<kumoba::DiskMode>,
 }
 
 fn home() -> Result<PathBuf, String> {
@@ -310,7 +312,18 @@ fn options() -> Result<Options, String> {
         min_free_disk_bytes: max_running::min_free_disk_bytes(|name| std::env::var_os(name))?,
         labels: host::host_labels(std::env::var_os("KUMOBAD_HOST_LABELS"))?,
         drain: drain_on_start(std::env::var("KUMOBAD_DRAIN_ON_START").ok().as_deref())?,
+        disk_mode: disk_mode(std::env::var("KUMOBAD_DISK_MODE").ok().as_deref())?,
     })
+}
+
+fn disk_mode(value: Option<&str>) -> Result<Option<kumoba::DiskMode>, String> {
+    match value.map(str::trim) {
+        None | Some("" | "auto") => Ok(None),
+        Some("copy") => Ok(Some(kumoba::DiskMode::Copy)),
+        Some(other) => Err(format!(
+            "KUMOBAD_DISK_MODE must be auto or copy, not {other:?}"
+        )),
+    }
 }
 
 fn drain_on_start(value: Option<&str>) -> Result<service::Drain, String> {
@@ -404,6 +417,10 @@ Environment, all optional:
                         directly instead of through the upstream proxy
   KUMOBAD_UPSTREAM_PROXY_CONNECT  what the proxy CONNECT names: address (the checked IP,
                         default) or host (the name, for proxies with domain rules)
+  KUMOBAD_DISK_MODE     auto (default) gives each sandbox a clone of its image where the
+                        filesystem can clone files, and otherwise, on Linux, a copy-on-write
+                        layer over one shared copy of the image; copy makes a full copy for
+                        every sandbox, as kumobad 0.10 did
   KUMOBAD_LIBKRUN       libkrun to load (default: ../lib next to kumobad, then the system)
   KUMOBAD_LIBKRUNFW     libkrunfw to load (default: ../lib next to kumobad, then the system)
 ";
@@ -520,6 +537,7 @@ async fn run() -> Result<(), String> {
     let store = kumoba::SecretStore::new();
     runtime_config.secret_store = Some(store.clone());
     runtime_config.egress = Arc::new(options.egress.clone());
+    runtime_config.disk_mode = options.disk_mode;
     let (access_tx, access_rx) = tokio::sync::mpsc::channel(65_536);
     let dropped = service::DroppedRecords::default();
     let overflow = dropped.clone();
@@ -545,6 +563,7 @@ async fn run() -> Result<(), String> {
             max_running_source: options.max_running.source,
             labels: options.labels,
             drain: options.drain,
+            warm_spare_bytes: warm::SPARE_BYTES,
         },
         access_rx,
         exit_rx,
@@ -634,7 +653,7 @@ async fn run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{discover_images, drain_on_start, fatal, log_reload};
+    use super::{discover_images, disk_mode, drain_on_start, fatal, log_reload};
 
     #[test]
     fn a_reload_is_routine_unless_it_failed_and_a_fatal_line_is_an_error() {
@@ -686,6 +705,18 @@ mod tests {
         ("KUMOBAD_TLS_CERT", "/c.pem"),
         ("KUMOBAD_TLS_KEY", "/k.pem"),
     ];
+
+    #[test]
+    fn disk_mode_takes_auto_or_copy() {
+        assert_eq!(disk_mode(None), Ok(None));
+        assert_eq!(disk_mode(Some(" auto ")), Ok(None));
+        assert_eq!(disk_mode(Some("copy")), Ok(Some(kumoba::DiskMode::Copy)));
+        assert!(
+            disk_mode(Some("layer"))
+                .unwrap_err()
+                .contains("auto or copy")
+        );
+    }
 
     #[test]
     fn drain_on_start_takes_zero_one_or_strict() {

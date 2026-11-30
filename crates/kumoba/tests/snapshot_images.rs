@@ -3,7 +3,7 @@ use kumoba::{
     SecretStore, SecretValue, SnapshotImage,
 };
 use std::{
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::Path,
 };
 
@@ -82,16 +82,25 @@ async fn image_survives_source_deletion_and_restores_without_grants()
     assert_eq!(restored.config().memory_mib, 1024);
     assert!(matches!(restored.config().network, Network::Disabled));
     assert!(restored.config().secrets.is_empty());
-    let disk = destination
+    let directory = destination
         .path()
         .join("sandboxes")
-        .join(restored.id().to_string())
-        .join("root.raw");
+        .join(restored.id().to_string());
+    let disk = ["root.raw", "base.raw"]
+        .map(|name| directory.join(name))
+        .into_iter()
+        .find(|path| path.exists())
+        .unwrap();
+    assert_ne!(
+        std::fs::metadata(&disk)?.ino(),
+        std::fs::metadata(image.path().join("root.raw"))?.ino()
+    );
+    let check = restored.snapshot().await?;
     assert_eq!(
-        std::fs::read(&disk)?,
+        std::fs::read(check.path().join("root.raw"))?,
         b"saved project and installed toolchain"
     );
-    std::fs::write(disk, b"independent mutation")?;
+    runtime.delete_snapshot(&check).await?;
     assert_eq!(
         std::fs::read(image.path().join("root.raw"))?,
         b"saved project and installed toolchain"

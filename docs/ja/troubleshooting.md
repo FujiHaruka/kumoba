@@ -86,6 +86,10 @@ macOS サンドボックスで `kumoba desktop` を実行すると、`the live v
 
 ページが開いて macOS のログイン画面が表示される場合、それがサンドボックスの画面です。まだ誰もログインしていません。`~/.kumoba/images/macos/password` のパスワードで `kumoba` としてログインしてください。
 
+## サンドボックスの作成に数分かかる
+
+kumobad がイメージをコピーしています。`kumoba info` で `diskMode` と、イメージごとの `baseReady` を確認してください。`diskMode` が `layer` か `reflink` で `baseReady` が `false` のときは、イメージの現在の版の共有コピーがまだありません。kumobad は起動後とイメージが変わった後にバックグラウンドで作り、それより先に来た作成はその場で作ります。以降の作成はミリ秒で終わります。共有コピーがいつまでもできないときは、kumobad のログに理由が出ます。`neededMib`、`freeMib`、`minFreeMib` を含む `base_skipped` の行は、コピーすると空きが `minFreeMib`（`KUMOBAD_MIN_FREE_DISK_MIB` に、作成と動作中のサンドボックスのための 2 GiB を足した値）を下回ることを示すので、ディスクの空きを増やしてください（次の項目を参照）。`base_failed` の行にはエラーが入ります。`diskMode` が `copy` のときは、作成のたびにイメージ全体をコピーします。レイヤーを使うには `KUMOBAD_DISK_MODE=copy` を外してください。
+
 ## `not enough free disk`（507 `disk_full`）になる
 
 作成、起動つきの作成、`kumoba run` のいずれかが、`KUMOBAD_STATE_DIR` の空き容量を `KUMOBAD_MIN_FREE_DISK_MIB` より少なくするか、イメージのコピーがそもそも入りきりません。kumobad は何もコピーする前に断るので、途中まで書かれたものは残りません。429 と違って時間がたっても解消しないため、TypeScript SDK は再試行できないエラーとして扱います。`kumoba capacity` の `disk.freeBytes` で空き容量を、`disk.stoppedSandboxBytes` で停止中のサンドボックスが使っている容量を確認できます。不要なサンドボックスを削除するか、`kumoba prune-stopped --older-than-ms 86400000 --dry-run` で 1 日以上前に止まったサンドボックスとその容量を確認し、`--dry-run` を外して削除してください。Linux では、状態ディレクトリを reflink に対応したファイルシステム（Btrfs、または `reflink=1` で作った XFS）に置くと、コピーにほとんど容量を使いません。

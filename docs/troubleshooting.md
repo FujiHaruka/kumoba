@@ -86,6 +86,10 @@ The command left a process running in the background that still holds its output
 
 The reader of `kumoba exec` or `kumoba run` output closed early, as in `kumoba exec <id> -- cat big.log | head`. That's the normal status for a closed pipe.
 
+## Creating a sandbox takes minutes
+
+kumobad is copying the image. `kumoba info` shows `diskMode` and, for each image, `baseReady`. With `diskMode` `layer` or `reflink` and `baseReady: false`, kumobad has no shared copy of the image's current version yet: it makes one in the background after it starts and after the image changes, and a create that comes first makes it instead. Later creates take milliseconds. If the copy never appears, the kumobad log says why: a `base_skipped` line with `neededMib`, `freeMib` and `minFreeMib` means the copy would leave less free disk than `minFreeMib` (`KUMOBAD_MIN_FREE_DISK_MIB` plus 2 GiB kept for creates and running sandboxes), so free some space (see the next section); a `base_failed` line carries the error. With `diskMode` `copy`, every create copies the whole image; remove `KUMOBAD_DISK_MODE=copy` to use layers.
+
 ## `running sandbox capacity exhausted` (429 `capacity`)
 
 `KUMOBAD_MAX_RUNNING` sandboxes are already running or booting. A create that starts, `kumoba run` and the TypeScript SDK's `create()` refuse at once, before any disk is copied, so retrying costs little; the reply carries `Retry-After: 5`. Stop or delete a sandbox, raise `KUMOBAD_MAX_RUNNING` (with `auto`, lower `KUMOBAD_SANDBOX_MEMORY_MIB` or `KUMOBAD_RESERVED_MEMORY_MIB`), or pass `waitMs` (`--wait-ms` in the CLI) to wait for a free slot. `kumoba capacity` shows how many slots are in use. With `KUMOBAD_ADMIT_BY_MEMORY=1` the same 429 also means the new sandbox's `memoryMib` does not fit in what is left of the memory budget: `memoryMibInUse` and `memoryMibBudget` in `kumoba capacity` show how much is taken. Ask for less memory, stop a large sandbox, or lower `KUMOBAD_RESERVED_MEMORY_MIB`.

@@ -116,8 +116,14 @@ export type HostInfo = {
   hostname: string;
   version: string;
   guestProtocolVersion: number;
+  diskMode?: "reflink" | "layer" | "copy" | undefined;
   /** `digest` is `sha256:<hex>` of the image's content, or `null` while it is being hashed. */
-  images: { name: string; kind?: "linux" | "macos" | undefined; digest: string | null }[];
+  images: {
+    name: string;
+    kind?: "linux" | "macos" | undefined;
+    digest: string | null;
+    baseReady?: boolean | undefined;
+  }[];
   platform: {
     os: string;
     arch: string;

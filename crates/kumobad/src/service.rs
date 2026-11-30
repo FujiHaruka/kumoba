@@ -362,6 +362,7 @@ pub struct ServiceConfig {
     pub max_running_source: crate::max_running::Source,
     pub labels: BTreeMap<String, String>,
     pub drain: Drain,
+    pub warm_spare_bytes: u64,
 }
 
 const LIVE_SOCKET: &str = "live.sock";
@@ -429,6 +430,7 @@ pub struct Service {
     disk_unreadable: AtomicBool,
     host_id: String,
     digests: crate::host::ImageDigests,
+    warmer: Arc<crate::warm::Warmer>,
     drain: tokio::sync::watch::Sender<Drain>,
     pub metrics: crate::metrics::Metrics,
     #[cfg(test)]
@@ -472,8 +474,17 @@ impl Service {
         let host_id = crate::host::load_or_create_host_id(&config.state_dir)
             .map_err(|error| ApiError::Status(500, error))?;
         let digests = crate::host::ImageDigests::open(&config.state_dir);
+        if let Err(error) = runtime.collect_bases() {
+            crate::stderr::event(
+                Level::Warn,
+                "bases_cleanup_failed",
+                serde_json::json!({"error": error.to_string()}),
+            );
+        }
+        let warmer = crate::warm::Warmer::start(runtime.clone(), config.warm_spare_bytes);
         for path in config.images.values() {
             digests.digest(path);
+            warmer.request(path);
         }
         if config.drain.is_on() {
             config.drain.log("startup");
@@ -494,6 +505,7 @@ impl Service {
             disk_unreadable: AtomicBool::new(false),
             host_id,
             digests,
+            warmer,
             drain,
             metrics: crate::metrics::Metrics::default(),
             #[cfg(test)]
@@ -860,14 +872,22 @@ impl Service {
             hostname: crate::host::hostname(),
             version: env!("CARGO_PKG_VERSION"),
             guest_protocol_version: kumoba_protocol::VERSION,
+            disk_mode: self.runtime.disk_mode(),
             images: self
                 .config
                 .images
                 .iter()
-                .map(|(name, path)| ImageInfo {
-                    name: name.clone(),
-                    kind: crate::host::ImageKind::of(path),
-                    digest: self.digests.digest(path),
+                .map(|(name, path)| {
+                    let base_ready = self.runtime.base_ready(path);
+                    if base_ready == Some(false) {
+                        self.warmer.request(path);
+                    }
+                    ImageInfo {
+                        name: name.clone(),
+                        kind: crate::host::ImageKind::of(path),
+                        digest: self.digests.digest(path),
+                        base_ready,
+                    }
                 })
                 .collect(),
             platform: crate::host::platform(),
@@ -1875,6 +1895,7 @@ mod tests {
                 max_running_source: crate::max_running::Source::Fixed,
                 labels: BTreeMap::new(),
                 drain: Drain::Off,
+                warm_spare_bytes: 0,
             },
             receiver,
             tokio::sync::mpsc::unbounded_channel().1,

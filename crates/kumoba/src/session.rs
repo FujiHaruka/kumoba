@@ -278,12 +278,19 @@ impl Sandbox {
                 (Some(path), Some(broker))
             }
         };
+        let (disk, disk_format) = self.manifest.disk.worker(&self.directory);
+        if let kumoba_protocol::DiskFormat::Qcow2 { backing } = &disk_format
+            && !self.manifest.clean
+        {
+            let (layer, base) = (disk.clone(), backing.clone());
+            tokio::task::spawn_blocking(move || crate::layer::repair(&layer, &base)).await??;
+        }
         let egress = broker.as_ref().map(crate::egress::Broker::policy);
         let worker = WorkerConfig {
             version: VERSION,
             library: self.inner.config.library.clone(),
             firmware: self.inner.config.firmware.clone(),
-            disk: self.directory.join("root.raw"),
+            disk,
             socket: socket.clone(),
             egress_socket,
             console: "/dev/null".into(),
@@ -292,6 +299,7 @@ impl Sandbox {
             lock_fd: self.lock.as_raw_fd(),
             mounts: self.manifest.config.mounts.clone(),
             machine,
+            disk_format,
         };
         self.manifest.clean = false;
         save_manifest(&self.directory, &self.manifest)?;
@@ -933,12 +941,13 @@ impl Sandbox {
         let guard = CopyGuard(self.copying.clone());
         let lock = self.lock.try_clone()?;
         let inner = self.inner.clone();
-        let source = self.directory.join("root.raw");
+        let directory = self.directory.clone();
+        let disk = self.manifest.disk;
         let config = self.manifest.config.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let _lock = lock;
-            crate::runtime::snapshot(inner, &source, config)
+            crate::runtime::snapshot(inner, &directory, disk, config)
         })
         .await?
     }

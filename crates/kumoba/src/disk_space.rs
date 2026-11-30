@@ -38,7 +38,7 @@ pub(crate) fn directory_bytes(directory: &Path) -> io::Result<u64> {
         let metadata = std::fs::symlink_metadata(entry.path())?;
         if metadata.is_dir() {
             total = total.saturating_add(directory_bytes(&entry.path())?);
-        } else if metadata.is_file() {
+        } else if metadata.is_file() && metadata.nlink() == 1 {
             total = total.saturating_add(metadata.blocks().saturating_mul(512));
         }
     }
@@ -80,7 +80,7 @@ impl DiskClaim {
             return Ok(());
         }
         let mut pending = self.guard.pending();
-        self.guard.check(&pending.1, bytes)?;
+        self.guard.check(&pending.1, bytes, 0)?;
         if let Some(own) = pending.1.get_mut(&self.id) {
             own.bytes = own.bytes.saturating_add(bytes);
         }
@@ -136,7 +136,7 @@ impl DiskGuard {
         (self.measure)(&self.directory)
     }
 
-    fn check(&self, pending: &HashMap<u64, Pending>, bytes: u64) -> Result<()> {
+    fn check(&self, pending: &HashMap<u64, Pending>, bytes: u64, spare: u64) -> Result<()> {
         let space = match self.space() {
             Ok(space) => space,
             Err(_) if self.min_free_bytes == 0 => return Ok(()),
@@ -144,19 +144,24 @@ impl DiskGuard {
         };
         let still_to_write: u64 = pending.values().map(Pending::remaining).sum();
         let free_bytes = space.free_bytes.saturating_sub(still_to_write);
-        if free_bytes < bytes.saturating_add(self.min_free_bytes) {
+        let min_free_bytes = self.min_free_bytes.saturating_add(spare);
+        if free_bytes < bytes.saturating_add(min_free_bytes) {
             return Err(Error::DiskFull {
                 needed_bytes: bytes,
                 free_bytes,
-                min_free_bytes: self.min_free_bytes,
+                min_free_bytes,
             });
         }
         Ok(())
     }
 
     pub fn claim(self: &Arc<Self>, bytes: u64) -> Result<DiskClaim> {
+        self.claim_leaving(bytes, 0)
+    }
+
+    pub fn claim_leaving(self: &Arc<Self>, bytes: u64, spare: u64) -> Result<DiskClaim> {
         let mut pending = self.pending();
-        self.check(&pending.1, bytes)?;
+        self.check(&pending.1, bytes, spare)?;
         let id = pending.0;
         pending.0 += 1;
         pending.1.insert(
@@ -203,6 +208,19 @@ mod tests {
         drop((first, second));
         assert!(guard.claim(8 * GIB).is_ok());
         assert!(guard.claim(8 * GIB + 1).is_err());
+    }
+
+    #[test]
+    fn a_claim_that_leaves_spare_room_counts_only_its_own_bytes() {
+        let guard = DiskGuard::measured_by(PathBuf::from("/"), 2 * GIB, ten_gib_free);
+        assert!(matches!(
+            guard.claim_leaving(6 * GIB, 3 * GIB),
+            Err(Error::DiskFull { min_free_bytes, .. }) if min_free_bytes == 5 * GIB
+        ));
+        let warming = guard.claim_leaving(5 * GIB, 3 * GIB).unwrap();
+        assert!(guard.claim(3 * GIB).is_ok());
+        assert!(guard.claim(3 * GIB + 1).is_err());
+        drop(warming);
     }
 
     #[test]
@@ -276,5 +294,9 @@ mod tests {
         let bytes = directory_bytes(dir.path()).unwrap();
         assert!(bytes >= 3 << 20, "{bytes}");
         assert!(bytes < 64 << 20, "{bytes}");
+        let shared = tempfile::tempdir().unwrap();
+        std::fs::write(shared.path().join("base"), vec![7u8; 8 << 20]).unwrap();
+        std::fs::hard_link(shared.path().join("base"), dir.path().join("base.raw")).unwrap();
+        assert_eq!(directory_bytes(dir.path()).unwrap(), bytes);
     }
 }
