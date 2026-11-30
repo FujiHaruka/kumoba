@@ -35,6 +35,8 @@ pub struct PreviewClaims {
     pub exp_ms: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_view: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view: bool,
     #[serde(default, skip_serializing_if = "Access::is_control")]
     pub access: Access,
 }
@@ -141,6 +143,7 @@ mod tests {
             port: 6081,
             exp_ms,
             host_view: false,
+            view: false,
             access: Access::Control,
         }
     }
