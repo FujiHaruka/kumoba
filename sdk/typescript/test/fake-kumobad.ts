@@ -259,6 +259,33 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         send(response, 200, { images: ["default", "test"] });
         return;
       }
+      if (method === "GET" && url.pathname === "/v1/info" && !fake.olderDaemon) {
+        send(response, 200, {
+          hostId: "3f9a0c2e7b1d4e65",
+          hostname: "kumoba-1",
+          version: "0.9.0",
+          guestProtocolVersion: 3,
+          images: [
+            { name: "default", digest: `sha256:${"a".repeat(64)}` },
+            { name: "test", digest: null },
+          ],
+          platform: {
+            os: "linux",
+            arch: "x86_64",
+            hypervisor: "kvm",
+            hypervisorAvailable: true,
+            cpus: 16,
+            memoryMib: 65536,
+          },
+          limits: {
+            maxRunning: fake.maxRunning,
+            defaults: { cpu: 2, memoryMib: 4096 },
+            max: { cpu: 8, memoryMib: 16384 },
+          },
+          labels: { zone: "a" },
+        });
+        return;
+      }
       if (method === "GET" && url.pathname === "/v1/capacity" && !fake.olderDaemon) {
         send(response, 200, {
           running: running(fake),

@@ -48,6 +48,7 @@ The commands the daemon serves:
 | `set-secrets`, `delete-secrets` | Secrets that never enter the guest |
 | `images`, `access-log` | Bootable images, and every proxied network connection |
 | `capacity` | Running slots in use and the `KUMOBAD_MAX_RUNNING` limit |
+| `info` | This host's id, versions, image digests, platform, limits and labels |
 | `commands` | Every command the daemon serves, with its JSON Schema |
 
 ## Arguments

@@ -199,6 +199,10 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             200,
             capacity(service.runtime.capacity(), service.max_running_source()),
         )),
+        Operation::Info => Ok(json_response(
+            200,
+            serde_json::to_value(service.info()).expect("info serializes"),
+        )),
         Operation::AccessLog => {
             let params = query(&request);
             let now = crate::service::now_ms();
@@ -2331,6 +2335,100 @@ mod tests {
         assert!(service.entry(&lost).await.is_err());
         assert!(!daemon.meta_dir().join(format!("{lost}.json")).exists());
         assert_eq!(runtime.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn info_reports_the_host_its_images_limits_and_labels() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_with(Duration::from_secs(60), 3).await;
+        let labels = std::collections::BTreeMap::from([("zone".to_string(), "a".to_string())]);
+        let service = daemon.service_labelled(runtime, labels).await;
+        let (mut sender, _connection) = connect(service).await;
+        let mut body = serde_json::Value::Null;
+        for _ in 0..200 {
+            let (status, _, reply) = reply(&mut sender, json_request("GET", "/v1/info", "")).await;
+            assert_eq!(status, 200, "{reply}");
+            body = reply;
+            if !body["images"][0]["digest"].is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let host_id = std::fs::read_to_string(daemon.meta_dir().with_file_name("host-id")).unwrap();
+        assert_eq!(body["hostId"], host_id.trim());
+        assert!(!host_id.contains('.'));
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["guestProtocolVersion"], kumoba_protocol::VERSION);
+        assert_eq!(
+            body["images"],
+            serde_json::json!([{
+                "name": "default",
+                "digest": "sha256:1044dec7206e8d7c9fbb4ae8f766668406d2567fc7fc1a160a9d4700fcf8f8e9"
+            }])
+        );
+        assert_eq!(body["platform"]["os"], std::env::consts::OS);
+        assert_eq!(body["platform"]["arch"], std::env::consts::ARCH);
+        assert!(body["platform"]["cpus"].as_u64().unwrap() > 0);
+        assert!(body["platform"]["memoryMib"].as_u64().unwrap() > 0);
+        assert!(body["platform"]["hypervisorAvailable"].is_boolean());
+        assert_eq!(body["limits"]["maxRunning"], 3);
+        assert_eq!(
+            body["limits"].get("macosMaxRunning").is_some(),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            body["limits"]["defaults"],
+            serde_json::json!({"cpu": crate::model::DEFAULT_CPU, "memoryMib": crate::model::DEFAULT_MEMORY_MIB})
+        );
+        assert_eq!(
+            body["limits"]["max"],
+            serde_json::json!({
+                "cpu": kumoba::SANDBOX_VCPUS.end(),
+                "memoryMib": kumoba::SANDBOX_MEMORY_MIB.end(),
+            })
+        );
+        assert_eq!(body["labels"], serde_json::json!({"zone": "a"}));
+    }
+
+    #[tokio::test]
+    async fn info_needs_the_token_and_takes_no_query() {
+        let unauthorized = Request::get("/v1/info")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        assert_eq!(api_error(unauthorized).await.0, 401);
+        let (status, body) = api_error(get("/v1/info?verbose=1")).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (400, Some("invalid_request"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_create_defaults_and_maximums_info_reports_are_the_ones_enforced() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let limits = service.info().limits;
+        let defaults: crate::model::CreateRequest =
+            serde_json::from_str(r#"{"image":"default"}"#).unwrap();
+        assert_eq!(
+            (defaults.cpu, defaults.memory_mib),
+            (limits.defaults.cpu, limits.defaults.memory_mib)
+        );
+        let mut config = kumoba::SandboxConfig::new(daemon.image());
+        config.vcpus = limits.max.cpu;
+        config.memory_mib = limits.max.memory_mib;
+        assert!(service.runtime.create(config.clone()).await.is_ok());
+        for (cpu, memory_mib) in [
+            (limits.max.cpu + 1, limits.max.memory_mib),
+            (limits.max.cpu, limits.max.memory_mib + 1),
+        ] {
+            config.vcpus = cpu;
+            config.memory_mib = memory_mib;
+            assert!(matches!(
+                service.runtime.create(config.clone()).await,
+                Err(kumoba::Error::InvalidInput(_))
+            ));
+        }
     }
 
     #[tokio::test]

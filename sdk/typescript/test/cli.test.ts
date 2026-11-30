@@ -176,6 +176,11 @@ describe("kumoba CLI", () => {
     expect(fake.sandboxes.size).toBe(1);
   });
 
+  it("prints the host's info", async () => {
+    expect(await main(["info"], io())).toBe(0);
+    expect(JSON.parse(text())).toMatchObject({ hostId: "3f9a0c2e7b1d4e65", labels: { zone: "a" } });
+  });
+
   it("runs a one-shot command through /v1/run", async () => {
     fake.onExec = () => ({ stdout: "aarch64\n", exitCode: 0 });
     expect(await main(["run", "--image", "test", "--", "uname", "-m"], io())).toBe(0);

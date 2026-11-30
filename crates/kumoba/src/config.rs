@@ -2,6 +2,7 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
+pub const SANDBOX_VCPUS: std::ops::RangeInclusive<u8> = 1..=8;
 pub const SANDBOX_MEMORY_MIB: std::ops::RangeInclusive<u32> = 256..=16384;
 
 #[derive(Debug, Clone)]
@@ -96,11 +97,9 @@ impl SandboxConfig {
                 "network secrets require an HTTPS proxy policy".into(),
             ));
         }
-        if !(1..=8).contains(&self.vcpus) || !SANDBOX_MEMORY_MIB.contains(&self.memory_mib) {
+        if !SANDBOX_VCPUS.contains(&self.vcpus) || !SANDBOX_MEMORY_MIB.contains(&self.memory_mib) {
             return Err(Error::InvalidInput(format!(
-                "vcpus must be 1..=8 and memory_mib {}..={}",
-                SANDBOX_MEMORY_MIB.start(),
-                SANDBOX_MEMORY_MIB.end()
+                "vcpus must be {SANDBOX_VCPUS:?} and memory_mib {SANDBOX_MEMORY_MIB:?}"
             )));
         }
         Ok(())

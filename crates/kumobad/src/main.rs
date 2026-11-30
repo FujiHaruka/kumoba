@@ -1,5 +1,6 @@
 mod access_log;
 mod catalog;
+mod host;
 mod http;
 mod listen;
 mod max_running;
@@ -35,6 +36,7 @@ struct Options {
     token: Vec<u8>,
     token_file: PathBuf,
     max_running: max_running::MaxRunning,
+    labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -276,6 +278,7 @@ fn options() -> Result<Options, String> {
         token,
         token_file: token_file.unwrap_or_else(|| home.join("token")),
         max_running: max_running::resolve(|name| std::env::var_os(name), max_running::host_memory)?,
+        labels: host::host_labels(std::env::var_os("KUMOBAD_HOST_LABELS"))?,
     })
 }
 
@@ -323,6 +326,9 @@ Environment, all optional:
   KUMOBAD_RESERVED_MEMORY_MIB  memory auto keeps for the host, in MiB (default 2048)
   KUMOBAD_SANDBOX_MEMORY_MIB   sandbox size auto divides by, in MiB (default 4096, the
                         size a create gets when it names none)
+  KUMOBAD_HOST_LABELS   key=value[,key2=value2] labels GET /v1/info reports for this host, for
+                        clients that place sandboxes across hosts. A key follows the sandbox
+                        label rules: not empty and no `:`
   KUMOBAD_ALLOW_PRIVATE_HOSTS  intranet destinations sandboxes may reach: host names (with
                         subdomains) and IPv4 CIDRs, comma separated. Loopback, link-local
                         and this host's own addresses stay blocked
@@ -396,6 +402,7 @@ async fn run() -> Result<(), String> {
             images: options.images,
             view: options.view,
             max_running_source: options.max_running.source,
+            labels: options.labels,
         },
         access_rx,
         dropped,
