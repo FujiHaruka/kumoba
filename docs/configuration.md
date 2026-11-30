@@ -35,11 +35,11 @@ Each listener (the Unix socket, the API and the preview listener) serves at most
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock` | The daemon: `unix:///path`, `http://127.0.0.1:port`, or `https://host:port` for one on another machine |
+| `KUMOBA_URL` | `unix://$KUMOBA_HOME/kumobad.sock` | The daemon: `unix:///path`, `http://127.0.0.1:port` (loopback or `localhost` only), or `https://host:port` for one on another machine |
 | `KUMOBA_TOKEN` | contents of `KUMOBA_TOKEN_FILE` | Bearer token |
 | `KUMOBA_TOKEN_FILE` | `$KUMOBA_HOME/token` | File holding the token |
 | `KUMOBA_CA_FILE` | the public CAs | PEM CA certificates to trust for an `https://` daemon instead of the public ones |
-| `KUMOBA_CERT_FILE`, `KUMOBA_KEY_FILE` | none | PEM client certificate and key, for a daemon that requires mutual TLS |
+| `KUMOBA_CERT_FILE`, `KUMOBA_KEY_FILE` | none | PEM client certificate and key, for a daemon that requires mutual TLS. These three apply only to an `https://` URL; with another URL the client stops with an error |
 | `KUMOBA_PUBLIC_URL` | none | SDK only: base URL browsers reach the preview listener at, used for `expose()` and `liveView()` links instead of the daemon's own |
 | `KUMOBA_USER` | the image's default user | SDK only: guest user for commands and files |
 

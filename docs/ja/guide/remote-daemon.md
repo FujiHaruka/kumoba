@@ -43,7 +43,7 @@ export KUMOBA_CA_FILE=$HOME/.kumoba/ca.pem
 kumoba run -- uname -a
 ```
 
-`KUMOBA_CA_FILE`はプライベートCAのときだけ必要です。指定すると、クライアントは公開CAの代わりにそのCAを信頼します。TypeScript SDKも同じ環境変数を読みます。オプションで渡すこともできます:
+`KUMOBA_CA_FILE`はプライベートCAのときだけ必要です。指定すると、クライアントは公開CAの代わりにそのCAを信頼します。この変数と下のクライアント証明書の変数は`https://`のURLでだけ使えます。クライアントは`127.0.0.1`と`localhost`以外への`http://`を拒否するので、トークンが暗号化されずにネットワークを通ることはありません。TypeScript SDKも同じ環境変数を読みます。オプションで渡すこともできます:
 
 ```ts
 import { readFileSync } from "node:fs";

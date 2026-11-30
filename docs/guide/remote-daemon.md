@@ -43,7 +43,7 @@ export KUMOBA_CA_FILE=$HOME/.kumoba/ca.pem
 kumoba run -- uname -a
 ```
 
-`KUMOBA_CA_FILE` is needed only for a private CA. When it is set, the client trusts that CA instead of the public ones. The TypeScript SDK reads the same variables, or takes the values as options:
+`KUMOBA_CA_FILE` is needed only for a private CA. When it is set, the client trusts that CA instead of the public ones. It and the client certificate variables below apply only to an `https://` URL, and the clients refuse `http://` to any host but `127.0.0.1` or `localhost`, so the token never crosses the network unencrypted. The TypeScript SDK reads the same variables, or takes the values as options:
 
 ```ts
 import { readFileSync } from "node:fs";

@@ -230,16 +230,48 @@ describe("over TLS", () => {
     );
   });
 
-  it("ignores the TLS files for a daemon on a socket or plain http", async () => {
+  it("refuses TLS files and options for a daemon on a socket or plain http", () => {
     for (const url of [fake.url, fake.httpUrl]) {
-      const client = Kumoba.fromEnv({
-        KUMOBA_URL: url,
-        KUMOBA_TOKEN: fake.token,
-        KUMOBA_CA_FILE: fixture("missing.pem"),
-        KUMOBA_CERT_FILE: fixture("client.pem"),
-      });
-      expect(await client.images()).toEqual(await kumoba.images());
+      for (const variable of ["KUMOBA_CA_FILE", "KUMOBA_CERT_FILE", "KUMOBA_KEY_FILE"]) {
+        expect(() =>
+          Kumoba.fromEnv({
+            KUMOBA_URL: url,
+            KUMOBA_TOKEN: fake.token,
+            [variable]: fixture("ca.pem"),
+          })
+        ).toThrow(new RegExp(`^${variable} is set, but it applies only to an https://`));
+      }
+      for (const option of ["ca", "cert", "key"] as const) {
+        expect(
+          () =>
+            new Kumoba({
+              url,
+              token: fake.token,
+              cert: pem("client.pem"),
+              key: pem("client-key.pem"),
+              [option]: pem("ca.pem"),
+            })
+        ).toThrow(/applies only to an https:\/\/ kumobad URL/);
+      }
     }
+  });
+
+  it("refuses plain http to another machine, which would send the token unencrypted", async () => {
+    for (const url of ["http://192.0.2.10:7788", "http://sandboxes.example.com:7788"]) {
+      expect(() => new Kumoba({ url, token: fake.token })).toThrow(/unencrypted/);
+    }
+    for (const url of ["http://localhost:1", "http://127.0.0.2:1", "http://[::1]:1"]) {
+      expect(() => new Kumoba({ url, token: fake.token })).not.toThrow();
+    }
+    expect(await new Kumoba({ url: fake.httpUrl, token: fake.token }).images()).toEqual(
+      await kumoba.images()
+    );
+  });
+
+  it("reads the scheme case-insensitively, as URLs are", async () => {
+    const upper = fake.httpsUrl.replace("https://", "HTTPS://");
+    const client = new Kumoba({ url: upper, token: fake.token, ca: pem("ca.pem") });
+    expect(await client.images()).toEqual(await kumoba.images());
   });
 
   it("reads https URLs with the default port and bracketed IPv6 hosts", () => {
