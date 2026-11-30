@@ -11,6 +11,7 @@ export type KumobaErrorCode =
   | "capacity"
   | "host_unavailable"
   | "draining"
+  | "not_idle"
   | "guest_error"
   | "internal"
   | "bad_gateway"

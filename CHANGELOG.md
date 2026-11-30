@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `POST /v1/sandboxes/{id}/stop?ifIdleForMs=n` (`kumoba stop <id> --if-idle-for-ms n`) stops a sandbox only if it has no open operation and no activity for `n` ms when the stop takes it, the test of `?idle=true` and auto-stop, and otherwise answers 409 with the new error code `not_idle` and leaves it running. A client freeing a slot no longer cuts off a command, transfer or preview that began after it listed the idle sandboxes.
+
 ## [0.10.0] - 2026-11-30
 
 Upgrade notes: kumobad now refuses to start when `KUMOBAD_MAX_RUNNING` is neither a whole number from 1 to 1024 nor `auto` (it used to fall back to 4); `SIGHUP` reloads TLS files and tokens instead of stopping kumobad, sandbox VMs run in their own process group, so Ctrl-C stops them cleanly and closing the terminal of a foreground kumobad leaves it and its sandboxes running; add `KillMode=mixed` and `TimeoutStopSec=90` to a systemd unit so `systemctl stop` records `shutdown` rather than `crash` (see the service guide); while shutting down, kumobad answers create and start with 503 `unavailable`; and in the Rust crate `RuntimeConfig` has a new public field, `exit_sink`, so struct literals need `..Default::default()` or the field.

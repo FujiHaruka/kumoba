@@ -213,6 +213,20 @@ pub struct OperationGuard {
     preview: bool,
 }
 
+impl OperationGuard {
+    pub fn entry(&self) -> &Arc<Entry> {
+        &self.entry
+    }
+
+    pub fn into_preview(mut self) -> OperationGuard {
+        if !self.preview {
+            self.entry.previews.fetch_add(1, Ordering::SeqCst);
+            self.preview = true;
+        }
+        self
+    }
+}
+
 impl Drop for OperationGuard {
     fn drop(&mut self) {
         if self.preview {
@@ -293,24 +307,13 @@ impl Entry {
         self.activity_ms.store(now_ms(), Ordering::SeqCst);
     }
 
-    fn operation(self: &Arc<Self>, preview: bool) -> OperationGuard {
-        if preview {
-            self.previews.fetch_add(1, Ordering::SeqCst);
-        }
+    fn begin(self: &Arc<Self>) -> OperationGuard {
         self.operations.fetch_add(1, Ordering::SeqCst);
         self.touch();
         OperationGuard {
             entry: self.clone(),
-            preview,
+            preview: false,
         }
-    }
-
-    pub fn begin(self: &Arc<Self>) -> OperationGuard {
-        self.operation(false)
-    }
-
-    pub fn begin_preview(self: &Arc<Self>) -> OperationGuard {
-        self.operation(true)
     }
 
     fn admit(&self, state: State) -> ApiResult<()> {
@@ -1069,10 +1072,30 @@ impl Service {
     }
 
     pub async fn stop(&self, id: &str) -> ApiResult<Summary> {
+        self.stop_when(id, None).await
+    }
+
+    pub async fn stop_if_idle(&self, id: &str, idle_ms: u64) -> ApiResult<Summary> {
+        self.stop_when(id, Some(idle_ms)).await
+    }
+
+    async fn stop_when(&self, id: &str, idle_ms: Option<u64>) -> ApiResult<Summary> {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            self.observe(&entry, &mut sandbox)?;
+            let state = self.observe(&entry, &mut sandbox)?;
+            if let Some(idle_ms) = idle_ms
+                && state == State::Running
+                && !idle_for(entry.snapshot(), now_ms(), idle_ms)
+            {
+                return Err(ApiError::Coded {
+                    status: 409,
+                    code: "not_idle",
+                    message: format!(
+                        "the sandbox has open operations or was active in the last {idle_ms} ms, so it was left running"
+                    ),
+                });
+            }
             self.halt(&entry, &mut sandbox, StopReason::Api).await?;
         }
         self.summary(&entry)
@@ -1207,7 +1230,7 @@ impl Service {
         &self,
         id: &str,
         start: bool,
-    ) -> ApiResult<Option<(Arc<Entry>, PathBuf)>> {
+    ) -> ApiResult<Option<(OperationGuard, PathBuf)>> {
         let entry = self.entry(id).await?;
         let sandbox = entry.sandbox.lock().await;
         let Some(screen) = sandbox.screen_socket() else {
@@ -1255,15 +1278,16 @@ impl Service {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+        let operation = entry.begin();
         drop(sandbox);
-        Ok(Some((entry, live)))
+        Ok(Some((operation, live)))
     }
 
     pub async fn running_agent(
         &self,
         id: &str,
         command: Option<kumoba::Command>,
-    ) -> ApiResult<(Arc<Entry>, kumoba::Agent, Option<kumoba::Command>)> {
+    ) -> ApiResult<(OperationGuard, kumoba::Agent, Option<kumoba::Command>)> {
         let entry = self.entry(id).await?;
         let mut sandbox = entry.sandbox.lock().await;
         entry.admit(sandbox.state()?)?;
@@ -1271,8 +1295,9 @@ impl Service {
             .map(|command| sandbox.prepare_command(command))
             .transpose()?;
         let agent = sandbox.agent()?;
+        let operation = entry.begin();
         drop(sandbox);
-        Ok((entry, agent, prepared))
+        Ok((operation, agent, prepared))
     }
 
     pub async fn reap(&self) {

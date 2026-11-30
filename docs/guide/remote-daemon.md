@@ -156,6 +156,12 @@ kumoba list --idle --idle-for-ms 600000
 
 It applies the test auto-stop uses: no open command, shell, transfer, preview or live view, and no activity for 10 minutes. A sandbox with a live view open counts as in use however quiet it is; its `activeOperations` and `openPreviews` say so.
 
+Someone can start using a sandbox between the listing and your stop. Stop it only if it is still idle, and a stop that comes too late fails with `not_idle` instead of cutting off their work:
+
+```sh
+kumoba stop "$id" --if-idle-for-ms 600000
+```
+
 ## What kumobad refuses
 
 - A `KUMOBAD_LISTEN` or `KUMOBAD_PREVIEW_LISTEN` that is not a loopback address while TLS is off. kumobad stops at startup and names `KUMOBAD_TLS_CERT` and `KUMOBAD_TLS_KEY`.

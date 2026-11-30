@@ -538,7 +538,8 @@
     },
     {
       "in": {
-        "id": "path"
+        "id": "path",
+        "ifIdleForMs": "query"
       },
       "input": "none",
       "inputSchema": {
@@ -546,6 +547,10 @@
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "ifIdleForMs": {
+            "description": "Stop only if the sandbox has no open operations and no activity for at least this many milliseconds, checked when the stop takes the sandbox; otherwise answer 409 not_idle and leave it running",
+            "type": "integer"
           }
         },
         "required": ["id"],
