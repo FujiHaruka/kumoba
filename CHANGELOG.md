@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- HTTP API: creating, updating or running a sandbox with a label key that is empty or contains `:` is answered with 400 `invalid_request`. Such a label could never be matched by a `label` filter, and the SDK refuses those keys in `list()`. Sandboxes that already have such a label keep it.
+
 ## [0.7.1] - 2026-11-26
 
 ### Changed
