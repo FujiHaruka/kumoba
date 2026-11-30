@@ -1241,3 +1241,78 @@ async fn the_event_feed_reads_every_host_with_one_cursor() {
         "the lost host's position was dropped, so its events would replay from the start"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_macos_image_goes_to_the_host_with_a_free_macos_slot() {
+    let info = |id: &str, macos_running: u64| {
+        (
+            json!({
+                "hostId": id, "version": super::health::VERSION, "labels": {}, "draining": false,
+                "images": [{"name": "macos", "kind": "macos"}]
+            }),
+            macos_running,
+        )
+    };
+    let mut hosts = Vec::new();
+    let mut dirs = Vec::new();
+    for (id, (info, macos_running)) in [("busy", info("busy", 2)), ("idle", info("idle", 0))] {
+        let (socket, dir) = macos_host(info, macos_running).await;
+        dirs.push(dir);
+        hosts.push(NewHost {
+            host_id: id.into(),
+            url: format!("unix://{}", socket.display()),
+            preview_url: None,
+            labels: BTreeMap::new(),
+            credentials: Credentials {
+                token: "t".into(),
+                ..Credentials::default()
+            },
+        });
+    }
+    let fleet = TestFleet::new(&hosts).await;
+    let candidates =
+        super::place::candidates(&fleet.fleet.registry.hosts(), 2, "macos", &BTreeMap::new())
+            .unwrap();
+    let order: Vec<&str> = candidates
+        .iter()
+        .map(|host| host.record.host_id.as_str())
+        .collect();
+    assert_eq!(
+        order,
+        ["idle", "busy"],
+        "the host with more Linux slots but no macOS slot came first"
+    );
+}
+
+async fn macos_host(info: Value, macos_running: u64) -> (PathBuf, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("mac.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let capacity = json!({
+        "running": macos_running, "maxRunning": if macos_running > 0 { 10 } else { 3 },
+        "macosRunning": macos_running, "macosMaxRunning": 2
+    });
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (info, capacity) = (info.clone(), capacity.clone());
+            tokio::spawn(async move {
+                let service =
+                    hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+                        let body = match request.uri().path() {
+                            "/v1/info" => info.clone(),
+                            "/v1/capacity" => capacity.clone(),
+                            _ => json!({"ok": true}),
+                        };
+                        async move {
+                            hyper::Response::builder()
+                                .body(Full::new(Bytes::from(body.to_string())))
+                        }
+                    });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (socket, dir)
+}

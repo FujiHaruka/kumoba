@@ -86,10 +86,16 @@ pub fn candidates(
     if active.is_empty() {
         return Err(Refusal::AllDraining);
     }
+    let free = |host: &Arc<Host>| {
+        if host.image_kind(image).as_deref() == Some("macos") {
+            host.free_slots().min(host.free_macos_slots())
+        } else {
+            host.free_slots()
+        }
+    };
     active.sort_by(|left, right| {
-        right
-            .free_slots()
-            .cmp(&left.free_slots())
+        free(right)
+            .cmp(&free(left))
             .then_with(|| left.record.host_id.cmp(&right.record.host_id))
     });
     Ok(active)

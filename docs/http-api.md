@@ -58,7 +58,7 @@ where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` 
   "hostname": "kumoba-1",
   "version": "0.9.0",
   "guestProtocolVersion": 3,
-  "images": [{"name": "default", "digest": "sha256:50eb0be2..."}],
+  "images": [{"name": "default", "kind": "linux", "digest": "sha256:50eb0be2..."}],
   "platform": {"os": "linux", "arch": "x86_64", "hypervisor": "kvm", "hypervisorAvailable": true, "cpus": 16, "memoryMib": 64000},
   "limits": {
     "maxRunning": 4,
@@ -73,6 +73,7 @@ where `hostMemoryMib` is the memory counted, `memoryFrom` is `host` or `cgroup` 
 
 - `hostId` is made once and kept in `KUMOBAD_STATE_DIR/host-id`, beside the sandboxes it names, so it survives restarts and upgrades and changes only with the state directory. It is lowercase letters, digits and `-`, never `.`. An admin may write their own id into that file; kumobad refuses to start if the file holds anything else. A copy of the state directory carries the id with it, so two hosts made from one VM or machine image that already ran kumobad, or from an rsync of the directory, report the same `hostId`. Leave `KUMOBAD_STATE_DIR` out of images you clone, or delete `host-id` before imaging, and each host makes its own on first start.
 - `version` is the kumoba version and `guestProtocolVersion` the guest agent protocol it speaks, so a client can refuse a host it does not support.
+- Each image's `kind` is `linux` for a disk file and `macos` for a macOS image directory; a sandbox of a `macos` image takes one of the host's macOS slots too.
 - Each image's `digest` is `sha256:` of its disk file, or for a macOS image directory of the lines `<file> <sha256>` for `root.raw`, `aux.img` and `machine.json` in that order. kumobad hashes images one at a time in the background: every image when it starts, and an image whose files changed (size, modification or change time) on the next `/v1/info` after the change. It keeps the results in `KUMOBAD_STATE_DIR/image-digests.json`, so a restart does not hash again. `digest` is `null` while the image is being hashed or waits behind other images, and while its files are missing.
 - `platform.hypervisor` is `kvm` on Linux and `hvf` (Hypervisor.framework) on a Mac; `hypervisorAvailable` says whether kumobad can use it right now (`/dev/kvm` opens for reading and writing, or `kern.hv_support` is 1). `cpus` counts the CPUs kumobad may run on and `memoryMib` the memory it may use: the host's, or on Linux a lower cgroup limit, as `KUMOBAD_MAX_RUNNING=auto` counts it.
 - `limits.maxRunning` is `KUMOBAD_MAX_RUNNING`; on a Mac `limits.macosMaxRunning` is the two-VM limit for macOS sandboxes. `defaults` is what a create without `cpu` or `memoryMib` gets, and `max` the most a create accepts. A macOS image ignores both: its sandboxes get the CPUs and memory its `machine.json` sets.

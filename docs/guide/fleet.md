@@ -64,7 +64,7 @@ A create with `"start": true` and `POST /v1/run` go to a host that:
 - serves the image;
 - carries every label in the request's `placement`, such as `"placement": {"zone": "a"}`.
 
-Among those it takes the one with the most free running slots. When that host answers 429 because it filled up meanwhile, the fleet tries the next one at once. When all are full it answers 429 `capacity` with `Retry-After: 5`, or, with `waitMs`, keeps trying every 250 ms until then (with a single matching host it hands `waitMs` to that host, which serves waiting requests in order). A create without `start` goes to the host with the most free slots. macOS images are placed the same way; a host whose two macOS slots are taken answers 429 and the fleet moves on.
+Among those it takes the one with the most free running slots. When that host answers 429 because it filled up meanwhile, the fleet tries the next one at once. When all are full it answers 429 `capacity` with `Retry-After: 5`, or, with `waitMs`, keeps trying every 250 ms until then (with a single matching host it hands `waitMs` to that host, which serves waiting requests in order). A create without `start` goes to the host with the most free slots. For a macOS image the fleet counts the host's free macOS slots too, from the image's `kind` in `/v1/info`; a host whose macOS slots are taken answers 429 and the fleet moves on.
 
 ## Health, drain and versions
 

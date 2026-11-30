@@ -183,6 +183,26 @@ impl Host {
         labels
     }
 
+    pub fn image_kind(&self, image: &str) -> Option<String> {
+        self.status()
+            .info
+            .as_ref()
+            .and_then(|info| info["images"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .find(|each| each["name"] == image)
+            .and_then(|each| each["kind"].as_str().map(str::to_string))
+    }
+
+    pub fn free_macos_slots(&self) -> i64 {
+        let status = self.status();
+        let Some(capacity) = status.capacity.as_ref() else {
+            return 0;
+        };
+        let number = |name: &str| capacity[name].as_i64().unwrap_or(0);
+        number("macosMaxRunning") - number("macosRunning")
+    }
+
     pub fn images(&self) -> Vec<String> {
         self.status()
             .info

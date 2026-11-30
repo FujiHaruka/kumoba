@@ -2550,6 +2550,7 @@ mod tests {
             body["images"],
             serde_json::json!([{
                 "name": "default",
+                "kind": "linux",
                 "digest": "sha256:1044dec7206e8d7c9fbb4ae8f766668406d2567fc7fc1a160a9d4700fcf8f8e9"
             }])
         );

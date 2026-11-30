@@ -97,7 +97,7 @@ export type HostInfo = {
   version: string;
   guestProtocolVersion: number;
   /** `digest` is `sha256:<hex>` of the image's content, or `null` while it is being hashed. */
-  images: { name: string; digest: string | null }[];
+  images: { name: string; kind?: "linux" | "macos" | undefined; digest: string | null }[];
   platform: {
     os: string;
     arch: string;

@@ -734,6 +734,7 @@ impl Service {
                 .iter()
                 .map(|(name, path)| ImageInfo {
                     name: name.clone(),
+                    kind: crate::host::ImageKind::of(path),
                     digest: self.digests.digest(path),
                 })
                 .collect(),
