@@ -76,7 +76,7 @@ check network-live-update "$(api -X PATCH "http://d/v1/sandboxes/$open_id" -H 'c
 check network-live-enforced "$(api -X POST "http://d/v1/sandboxes/$open_id/exec" -H 'content-type: application/json' \
   -d '{"argv":["/bin/sh","-c","printf '"'"'CONNECT example.com:443 HTTP/1.1\\r\\n\\r\\n'"'"' | nc -w 3 127.0.0.1 3128"],"timeoutMs":15000}')" "$(printf 'HTTP/1.1 403' | base64)"
 sleep 0.5
-check network-live-logged "$(api "http://d/v1/access-log?sinceMs=0&untilMs=9999999999999")" '"host":"example.com","port":443,"decision":"denied"'
+check network-live-logged "$(api "http://d/v1/access-log?sinceMs=0&untilMs=9999999999999" | python3 -c 'import json,sys; print(any(e["host"] == "example.com" and e["port"] == 443 and e["decision"] == "denied" for e in json.load(sys.stdin)["entries"]))')" True
 api -X DELETE "http://d/v1/sandboxes/$open_id" >/dev/null
 
 keep_id=$(api -X POST http://d/v1/sandboxes -H 'content-type: application/json' \
