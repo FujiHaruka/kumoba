@@ -34,6 +34,10 @@ kumobadは初回の起動時に`~/.kumoba/token`を作ります。一度起動�
 
 ポート7789を別のプログラムが使っているため、ブラウザ用のリンクを提供できません。ポートを空けるか、別のポートを指定します: `KUMOBAD_PREVIEW_LISTEN=127.0.0.1:7790 kumobad`。ポート7788が使われているときは`listen_skipped`が記録されますが、CLIとSDKはソケット経由で動作し続けます。
 
+## kumobadが応答しなくなり、`connections_full`を記録する
+
+そのリスナーの接続枠がすべて使われています。クライアントが多いか、開いたままのシェル、ライブビュー、WebSocketが枠を使っています。新しい接続は、どれかが閉じるまで待ちます。使っていないものを閉じるか、kumobadのオープンファイル数のハード上限(`ulimit -Hn`、systemdでは`LimitNOFILE=`)を上げてください。各リスナーはその8分の1を使います。
+
 ## `is not a loopback address, so kumobad serves it only over TLS`と表示される
 
 kumobadがループバック以外のアドレスで待ち受けるのはTLSのときだけです。`KUMOBAD_TLS_CERT`と`KUMOBAD_TLS_KEY`を指定するか、`127.0.0.1`で待ち受けます。[別のマシンでサンドボックスを動かす](/ja/guide/remote-daemon)を参照してください。

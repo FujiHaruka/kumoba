@@ -199,4 +199,4 @@ Every connection the egress proxy handled, in the order it was recorded (close t
 
 ## Health
 
-`GET /healthz` → `{"ok": true}`, no authentication.
+`GET /healthz` → `{"ok": true}`, no authentication, on every listener. kumobad closes the connection after this reply, after a 401, after a preview link it refuses (403) and after the preview listener's 404, so a client without a token or a valid link cannot hold a connection open.

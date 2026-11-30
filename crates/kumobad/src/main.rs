@@ -573,7 +573,8 @@ mod tests {
 
     async fn running_with(tls: Option<bool>, limits: crate::listen::Limits) -> Running {
         let daemon = crate::testing::Daemon::new();
-        let service = daemon.service(daemon.runtime().await).await;
+        let runtime = daemon.runtime_booting_for(Duration::from_secs(1)).await;
+        let service = daemon.service(runtime).await;
         let dir = tempfile::tempdir().unwrap();
         let authority = Authority::new("kumoba test CA");
         let server = authority.server();
@@ -700,6 +701,59 @@ mod tests {
         );
         assert_eq!(listening.listen, None);
         assert_eq!(listening.tls, None);
+    }
+
+    async fn closes_after_one_reply(stream: &mut tokio::net::TcpStream, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nhost: k\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut reply));
+        assert!(
+            read.await.is_ok(),
+            "GET {path} left the connection open: {}",
+            String::from_utf8_lossy(&reply)
+        );
+        let reply = String::from_utf8_lossy(&reply).into_owned();
+        reply.split("\r\n").next().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_client_without_a_token_or_link_cannot_keep_a_connection() {
+        let daemon = running(None).await;
+        for (address, path, status) in [
+            (daemon.api, "/v1/images", "HTTP/1.1 401 Unauthorized"),
+            (daemon.api, "/healthz", "HTTP/1.1 200 OK"),
+            (daemon.preview, "/healthz", "HTTP/1.1 200 OK"),
+            (daemon.preview, "/v1/images", "HTTP/1.1 404 Not Found"),
+            (
+                daemon.preview,
+                "/v1/preview/forged.link/",
+                "HTTP/1.1 403 Forbidden",
+            ),
+        ] {
+            let mut stream = tcp(address).await;
+            assert_eq!(closes_after_one_reply(&mut stream, path).await, status);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_authorized_client_keeps_its_connection() {
+        let daemon = running(None).await;
+        let stream = tcp(daemon.api).await;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        for _ in 0..3 {
+            let request = hyper::Request::get("/v1/images")
+                .header("authorization", "Bearer token")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            assert_eq!(sender.send_request(request).await.unwrap().status(), 200);
+        }
     }
 
     #[tokio::test]
@@ -884,6 +938,62 @@ mod tests {
         assert!(
             waited >= Duration::from_millis(250),
             "closed after {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_request_body_and_a_slow_response_outlast_the_header_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let limits = crate::listen::Limits {
+            connections: 8,
+            header_timeout: Duration::from_millis(300),
+            handshake_timeout: Duration::from_millis(300),
+        };
+        let daemon = running_with(None, limits).await;
+        let mut slow_body = tcp(daemon.api).await;
+        slow_body
+            .write_all(
+                b"POST /v1/sandboxes HTTP/1.1\r\nhost: k\r\nauthorization: Bearer token\r\ncontent-type: application/json\r\ncontent-length: 19\r\n\r\n{\"image\":",
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        slow_body.write_all(b"\"default\"}").await.unwrap();
+        let mut head = [0u8; 12];
+        slow_body.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
+
+        let id = {
+            let mut created = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !created.ends_with(b"}") {
+                let read = slow_body.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "the create reply ended early");
+                created.extend_from_slice(&buffer[..read]);
+            }
+            let text = String::from_utf8(created).unwrap();
+            let body = &text[text.find("\r\n\r\n").unwrap() + 4..];
+            serde_json::from_str::<serde_json::Value>(body).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let started = std::time::Instant::now();
+        let mut slow_reply = tcp(daemon.api).await;
+        slow_reply
+            .write_all(
+                format!("POST /v1/sandboxes/{id}/start HTTP/1.1\r\nhost: k\r\nauthorization: Bearer token\r\ncontent-length: 0\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut head = [0u8; 9];
+        slow_reply.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 ");
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "the boot answered in {:?}, too soon to test the timeout",
+            started.elapsed()
         );
     }
 

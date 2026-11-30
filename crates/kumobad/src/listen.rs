@@ -198,6 +198,15 @@ pub fn serve<S>(
     });
 }
 
+const KEEPALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new()
+    .with_time(Duration::from_secs(60))
+    .with_interval(Duration::from_secs(15))
+    .with_retries(4);
+
+pub fn keep_alive(stream: &TcpStream) -> std::io::Result<()> {
+    socket2::SockRef::from(stream).set_tcp_keepalive(&KEEPALIVE)
+}
+
 fn accept(
     stream: TcpStream,
     tcp: &Tcp,
@@ -209,6 +218,7 @@ fn accept(
 ) {
     let listener = tcp.kind;
     let peer = stream.peer_addr().ok();
+    let _ = keep_alive(&stream);
     let stream = Permitted::new(stream, permit);
     let Some(acceptor) = tcp.tls.clone() else {
         serve(stream, service, token, listener, limits);
@@ -230,12 +240,31 @@ fn accept(
     });
 }
 
-async fn admit(permits: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+async fn admit(
+    permits: &Arc<Semaphore>,
+    full: &RefusalLog,
+    on_full: impl FnOnce(u64),
+) -> OwnedSemaphorePermit {
+    if let Ok(permit) = permits.clone().try_acquire_owned() {
+        return permit;
+    }
+    if let Some(suppressed) = full.admit(Instant::now()) {
+        on_full(suppressed);
+    }
     permits
         .clone()
         .acquire_owned()
         .await
         .expect("the connection semaphore is never closed")
+}
+
+fn log_full(listener: &'static str, limit: usize) -> impl FnOnce(u64) {
+    move |suppressed| {
+        eprintln!(
+            "{}",
+            serde_json::json!({"type": "kumobad", "event": "connections_full", "listener": listener, "limit": limit, "suppressed": suppressed})
+        );
+    }
 }
 
 struct Tcp {
@@ -363,9 +392,11 @@ impl Listening {
         if let Some(listener) = self.unix {
             let (service, token) = (service.clone(), token.clone());
             let permits = Arc::new(Semaphore::new(limits.connections));
+            let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             tasks.push(tokio::spawn(async move {
                 loop {
-                    let permit = admit(&permits).await;
+                    let permit =
+                        admit(&permits, &full, log_full("socket", limits.connections)).await;
                     match listener.accept().await {
                         Ok((stream, _)) => serve(
                             Permitted::new(stream, permit),
@@ -383,9 +414,14 @@ impl Listening {
         for tcp in [self.api, self.preview].into_iter().flatten() {
             let (service, token, refusals) = (service.clone(), token.clone(), refusals.clone());
             let permits = Arc::new(Semaphore::new(limits.connections));
+            let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
+            let name = match tcp.kind {
+                http::Listener::Api => "api",
+                http::Listener::Browser => "preview",
+            };
             tasks.push(tokio::spawn(async move {
                 loop {
-                    let permit = admit(&permits).await;
+                    let permit = admit(&permits, &full, log_full(name, limits.connections)).await;
                     match tcp.listener.accept().await {
                         Ok((stream, _)) => {
                             accept(
@@ -409,7 +445,7 @@ impl Listening {
 
 #[cfg(test)]
 mod tests {
-    use super::{Permitted, RefusalLog, open_files, raise_open_file_limit};
+    use super::{Permitted, RefusalLog, admit, keep_alive, open_files, raise_open_file_limit};
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -418,6 +454,48 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         sync::Semaphore,
     };
+
+    #[tokio::test]
+    async fn a_full_listener_says_so_once_per_interval_and_takes_the_next_free_slot() {
+        let permits = Arc::new(Semaphore::new(1));
+        let full = RefusalLog::new(Duration::from_secs(10));
+        let noted = std::sync::Mutex::new(Vec::new());
+        let note = |suppressed| noted.lock().unwrap().push(suppressed);
+        let held = admit(&permits, &full, note).await;
+        assert!(noted.lock().unwrap().is_empty(), "a free slot is not full");
+        let waiting =
+            tokio::time::timeout(Duration::from_millis(100), admit(&permits, &full, note));
+        assert!(waiting.await.is_err(), "admitted past the cap");
+        let waiting =
+            tokio::time::timeout(Duration::from_millis(100), admit(&permits, &full, note));
+        assert!(waiting.await.is_err(), "admitted past the cap");
+        assert_eq!(*noted.lock().unwrap(), vec![0]);
+        drop(held);
+        let next = tokio::time::timeout(Duration::from_secs(1), admit(&permits, &full, note));
+        assert!(next.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn accepted_tcp_connections_probe_a_silent_peer_after_a_minute() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let socket = socket2::SockRef::from(&accepted);
+        assert!(!socket.keepalive().unwrap());
+        keep_alive(&accepted).unwrap();
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(15)
+        );
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 4);
+    }
 
     #[tokio::test]
     async fn an_upgraded_connection_keeps_its_slot_until_it_closes() {

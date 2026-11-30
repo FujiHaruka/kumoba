@@ -22,10 +22,14 @@ impl Daemon {
     }
 
     pub async fn runtime(&self) -> Runtime {
+        self.runtime_booting_for(Duration::from_secs(60)).await
+    }
+
+    pub async fn runtime_booting_for(&self, boot_timeout: Duration) -> Runtime {
         let worker = self.root.path().join("worker");
         let mut config =
             RuntimeConfig::new(&worker, &worker, &worker, self.root.path().join("runtime"));
-        config.boot_timeout = Duration::from_secs(60);
+        config.boot_timeout = boot_timeout;
         Runtime::open(config).await.unwrap()
     }
 

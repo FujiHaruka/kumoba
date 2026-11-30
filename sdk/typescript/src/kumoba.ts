@@ -42,15 +42,15 @@ export type KumobaOptions = {
   token?: string;
   /**
    * PEM certificates of the CA that signed an `https://` daemon's certificate, trusted instead of
-   * the public CAs. Defaults to the contents of the file `KUMOBA_CA_FILE` names.
+   * the public CAs. For an `https://` URL, defaults to the contents of the file `KUMOBA_CA_FILE` names.
    */
   ca?: string | Buffer;
   /**
-   * PEM client certificate for a daemon that requires mutual TLS. Defaults to the contents of the
-   * file `KUMOBA_CERT_FILE` names.
+   * PEM client certificate for a daemon that requires mutual TLS. For an `https://` URL, defaults
+   * to the contents of the file `KUMOBA_CERT_FILE` names.
    */
   cert?: string | Buffer;
-  /** PEM private key of `cert`. Defaults to the contents of the file `KUMOBA_KEY_FILE` names. */
+  /** PEM private key of `cert`. For an `https://` URL, defaults to the file `KUMOBA_KEY_FILE` names. */
   key?: string | Buffer;
   /**
    * Base URL browsers reach kumobad's preview listener at, used for `expose()` and `liveView()` links
@@ -76,14 +76,16 @@ type ResolvedOptions = {
   defaultUser?: string;
 };
 
+const TLS_FILES = ["KUMOBA_CA_FILE", "KUMOBA_CERT_FILE", "KUMOBA_KEY_FILE"] as const;
+
 function pemFile(
   given: string | Buffer | undefined,
-  variable: string,
+  variable: (typeof TLS_FILES)[number],
   env: NodeJS.ProcessEnv
 ): string | Buffer | undefined {
   if (given !== undefined) return given;
   const file = env[variable];
-  if (!file) return undefined;
+  if (file === undefined) return undefined;
   try {
     return readFileSync(file);
   } catch (cause) {
@@ -110,10 +112,9 @@ export function resolveOptions(options: KumobaOptions): ResolvedOptions {
   const publicUrl =
     options.publicUrl ?? (options.url === undefined ? env.KUMOBA_PUBLIC_URL : undefined);
   const defaultUser = options.defaultUser ?? env.KUMOBA_USER;
-  if (!isSecure(parseEndpoint(url))) {
-    const variable = ["KUMOBA_CA_FILE", "KUMOBA_CERT_FILE", "KUMOBA_KEY_FILE"].find(
-      (name) => env[name]
-    );
+  const secure = isSecure(parseEndpoint(url));
+  if (!secure && options.url === undefined) {
+    const variable = TLS_FILES.find((name) => env[name] !== undefined);
     if (variable) {
       throw new KumobaError(
         `${variable} is set, but it applies only to an https:// kumobad URL, and the URL is ${url}: use https:// or unset ${variable}`,
@@ -121,10 +122,11 @@ export function resolveOptions(options: KumobaOptions): ResolvedOptions {
       );
     }
   }
+  const files = secure ? env : {};
   const tls: TlsOptions = {
-    ca: pemFile(options.ca, "KUMOBA_CA_FILE", env),
-    cert: pemFile(options.cert, "KUMOBA_CERT_FILE", env),
-    key: pemFile(options.key, "KUMOBA_KEY_FILE", env),
+    ca: pemFile(options.ca, "KUMOBA_CA_FILE", files),
+    cert: pemFile(options.cert, "KUMOBA_CERT_FILE", files),
+    key: pemFile(options.key, "KUMOBA_KEY_FILE", files),
   };
   if ((tls.cert === undefined) !== (tls.key === undefined)) {
     throw new KumobaError(

@@ -135,6 +135,14 @@ pub enum Listener {
     Browser,
 }
 
+fn closing(mut response: Response<Body>) -> Response<Body> {
+    response.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+    );
+    response
+}
+
 pub async fn handle(
     request: Request<Incoming>,
     service: Arc<Service>,
@@ -142,21 +150,29 @@ pub async fn handle(
     listener: Listener,
 ) -> Result<Response<Body>, Infallible> {
     if request.uri().path() == "/healthz" {
-        return Ok(json_response(200, json!({"ok": true})));
+        return Ok(closing(json_response(200, json!({"ok": true}))));
     }
     if request.uri().path().starts_with("/v1/preview/") {
-        return Ok(preview(request, service, listener == Listener::Browser)
+        let response = preview(request, service, listener == Listener::Browser)
             .await
-            .unwrap_or_else(error_response));
+            .unwrap_or_else(error_response);
+        return Ok(if response.status() == 403 {
+            closing(response)
+        } else {
+            response
+        });
     }
     if listener == Listener::Browser {
-        return Ok(json_response(
+        return Ok(closing(json_response(
             404,
             json!({"error": "not_found", "message": "this listener serves previews only"}),
-        ));
+        )));
     }
     if !authorized(&request, &token) {
-        return Ok(json_response(401, json!({"error": "unauthorized"})));
+        return Ok(closing(json_response(
+            401,
+            json!({"error": "unauthorized"}),
+        )));
     }
     Ok(route(request, service).await.unwrap_or_else(error_response))
 }
