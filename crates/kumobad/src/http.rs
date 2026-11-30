@@ -764,15 +764,27 @@ where
             reserved = service.reserve(&create) => reserved,
             () = reply.closed() => return,
         };
-        let created = match reserved {
-            Ok(reservation) => service
-                .create(create, ephemeral)
-                .await
-                .map(|summary| (summary.meta.id, reservation)),
-            Err(error) => Err(error),
+        let reservation = match reserved {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
         };
-        let (id, reservation) = match created {
-            Ok(created) => created,
+        let creating = service.create(create, true);
+        tokio::pin!(creating);
+        let created = tokio::select! {
+            created = &mut creating => created,
+            () = reply.closed() => {
+                drop(reservation);
+                if let Ok(summary) = creating.await {
+                    discard(&service, &summary.meta.id, ephemeral).await;
+                }
+                return;
+            }
+        };
+        let id = match created {
+            Ok(summary) => summary.meta.id,
             Err(error) => {
                 let _ = reply.send(Err(error));
                 return;
@@ -780,27 +792,19 @@ where
         };
         let started = tokio::select! {
             started = async {
-                let summary = service.start_reserved(&id, reservation).await?;
+                let mut summary = service.start_reserved(&id, reservation).await?;
+                summary.meta.ephemeral = ephemeral;
                 then(service.clone(), summary).await
             } => Some(started),
             () = reply.closed() => None,
         };
-        if !matches!(started, Some(Ok(_)))
-            && let Err(error) = service.delete(&id).await
-        {
-            let event = if ephemeral {
-                "run_delete_failed"
-            } else {
-                "create_delete_failed"
-            };
-            crate::service::log(event, &id, Some(error));
-        }
-        if let Some(started) = started
-            && reply.send(started).is_err()
-            && !ephemeral
-            && let Err(error) = service.delete(&id).await
-        {
-            crate::service::log("create_delete_failed", &id, Some(error));
+        match started {
+            Some(Ok(response)) => deliver(&service, reply, response, &id, ephemeral).await,
+            Some(Err(error)) => {
+                discard(&service, &id, ephemeral).await;
+                let _ = reply.send(Err(error));
+            }
+            None => discard(&service, &id, ephemeral).await,
         }
     });
     response.await.unwrap_or_else(|_| {
@@ -809,6 +813,37 @@ where
             "the sandbox stopped starting unexpectedly".into(),
         ))
     })
+}
+
+type Reply = tokio::sync::oneshot::Sender<ApiResult<Response<Body>>>;
+
+async fn deliver(
+    service: &Service,
+    reply: Reply,
+    response: Response<Body>,
+    id: &str,
+    ephemeral: bool,
+) {
+    if ephemeral {
+        let _ = reply.send(Ok(response));
+        return;
+    }
+    if reply.send(Ok(response)).is_err() {
+        discard(service, id, ephemeral).await;
+    } else if let Err(error) = service.keep(id).await {
+        crate::service::log("create_keep_failed", id, Some(error));
+    }
+}
+
+async fn discard(service: &Service, id: &str, ephemeral: bool) {
+    if let Err(error) = service.delete(id).await {
+        let event = if ephemeral {
+            "run_delete_failed"
+        } else {
+            "create_delete_failed"
+        };
+        crate::service::log(event, id, Some(error));
+    }
 }
 
 struct EventWriter {
@@ -2163,6 +2198,137 @@ mod tests {
         assert_eq!(body["error"], "capacity");
     }
 
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_during_the_copy_frees_its_slot_at_once() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_with(Duration::from_secs(60), 1).await;
+        let service = daemon.service(runtime.clone()).await;
+        let copying = service.copy_gate.write().await;
+        let (mut sender, connection) = connect(service.clone()).await;
+        let request = json_request(
+            "POST",
+            "/v1/sandboxes",
+            r#"{"image":"default","start":true,"network":{"mode":"blocked"}}"#,
+        );
+        let pending = tokio::spawn(async move { sender.send_request(request).await });
+        until("the create never took a slot", || {
+            runtime.capacity().running == 1
+        })
+        .await;
+        pending.abort();
+        connection.abort();
+        until("the slot outlived the client during the copy", || {
+            runtime.capacity().running == 0
+        })
+        .await;
+        let retry = runtime
+            .reserve(&kumoba::SandboxConfig::new(daemon.image()), Duration::ZERO)
+            .await
+            .expect("a retry gets the slot while the copy still runs");
+        drop(retry);
+        drop(copying);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !runtime.list().await.unwrap().is_empty() || !sandbox_dirs(&daemon).is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the copy finished for a client that left and was kept"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(runtime.capacity().running, 0);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_while_waiting_leaves_the_queue_and_nothing_behind() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime_with(Duration::from_secs(60), 1).await;
+        let service = daemon.service(runtime.clone()).await;
+        let slot = runtime
+            .reserve(&kumoba::SandboxConfig::new(daemon.image()), Duration::ZERO)
+            .await
+            .unwrap();
+        let (mut sender, connection) = connect(service).await;
+        let request = json_request(
+            "POST",
+            "/v1/sandboxes",
+            r#"{"image":"default","start":true,"waitMs":60000,"network":{"mode":"blocked"}}"#,
+        );
+        let pending = tokio::spawn(async move { sender.send_request(request).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        pending.abort();
+        connection.abort();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(slot);
+        let next = runtime
+            .reserve(&kumoba::SandboxConfig::new(daemon.image()), Duration::ZERO)
+            .await
+            .expect("the freed slot went to a client that had left");
+        drop(next);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(runtime.list().await.unwrap().is_empty());
+        assert!(sandbox_dirs(&daemon).is_empty());
+        assert_eq!(runtime.capacity().running, 0);
+    }
+
+    #[tokio::test]
+    async fn a_create_with_start_stays_ephemeral_until_its_reply_is_delivered() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime.clone()).await;
+        let ephemeral_on_disk = |id: &str| {
+            let meta: crate::model::Meta = serde_json::from_slice(
+                &std::fs::read(daemon.meta_dir().join(format!("{id}.json"))).unwrap(),
+            )
+            .unwrap();
+            meta.ephemeral
+        };
+        let request = || serde_json::from_str(r#"{"image":"default","start":true}"#).unwrap();
+
+        let id = service.create(request(), true).await.unwrap().meta.id;
+        assert!(
+            ephemeral_on_disk(&id),
+            "a restart before the reply deletes it"
+        );
+        let (reply, response) = tokio::sync::oneshot::channel();
+        super::deliver(
+            &service,
+            reply,
+            super::json_response(200, serde_json::json!({})),
+            &id,
+            false,
+        )
+        .await;
+        assert!(response.await.unwrap().is_ok());
+        assert!(
+            !ephemeral_on_disk(&id),
+            "a delivered sandbox survives a restart"
+        );
+        assert!(!service.entry(&id).await.unwrap().meta().ephemeral);
+
+        let lost = service.create(request(), true).await.unwrap().meta.id;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        drop(response);
+        super::deliver(
+            &service,
+            reply,
+            super::json_response(200, serde_json::json!({})),
+            &lost,
+            false,
+        )
+        .await;
+        assert!(service.entry(&lost).await.is_err());
+        assert!(!daemon.meta_dir().join(format!("{lost}.json")).exists());
+        assert_eq!(runtime.list().await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn capacity_counts_the_slots_in_use_against_the_limit() {
         let daemon = crate::testing::Daemon::new();
@@ -2218,6 +2384,12 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert_eq!(runtime.capacity().running, 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the boot asked for a second slot instead of using the one it waited for"
+        );
         assert_eq!(runtime.capacity().running, 1);
         waiting.abort();
     }

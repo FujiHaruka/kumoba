@@ -6,7 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
-- HTTP API: `POST /v1/sandboxes` takes `"start": true` to create and boot in one call. kumobad holds a running slot before it copies the image's disk, so at `KUMOBAD_MAX_RUNNING` it answers 429 `capacity` at once and creates nothing, where a create followed by a start copied the whole disk first (about 110 s for a 9.8 GB image on ext4) only to fail and leave it to delete. If the boot fails or the client disconnects first, kumobad deletes the sandbox. `waitMs` (at most 600000) waits that long for a free slot first, in the order requests asked; `POST /v1/run` takes it too. In the CLI: `kumoba create --start [--wait-ms N]`.
+- HTTP API: `POST /v1/sandboxes` takes `"start": true` to create and boot in one call. kumobad holds a running slot before it copies the image's disk, so at `KUMOBAD_MAX_RUNNING` it answers 429 `capacity` at once and creates nothing, where a create followed by a start copied the whole disk first (about 110 s for a 9.8 GB image on ext4) only to fail and leave it to delete. If the boot fails or the client disconnects first, kumobad deletes the sandbox; a client that leaves during the copy gives its slot back at once, and a sandbox whose answer was never handed to the client is deleted when kumobad restarts. `waitMs` (at most 600000) waits that long for a free slot first, in the order requests asked; `POST /v1/run` takes it too. In the CLI: `kumoba create --start [--wait-ms N]`.
 - `GET /v1/capacity` (`kumoba capacity`, `kumoba.capacity()` in the TypeScript SDK) returns the running slots in use and the limit, `{"running": 3, "maxRunning": 4}`, plus `macosRunning` and `macosMaxRunning` on a Mac, so a client can wait or queue without listing every sandbox.
 - Rust crate: `Runtime::reserve` holds a running slot, waiting up to a given time for one, and `Sandbox::start_reserved` boots with it; dropping the `Reservation` frees the slot. `Runtime::capacity` reads the slots in use.
 
@@ -14,7 +14,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 - `POST /v1/run` holds its running slot before it copies the disk, so at the limit it answers 429 at once instead of after the copy.
 - Every 429 `capacity` reply carries `Retry-After: 5`.
-- TypeScript SDK: `kumoba.create()` asks kumobad to create and start in one request, so at the limit it throws a retryable `capacity` error before any disk is copied and leaves the cleanup of a cancelled create to kumobad. It takes `waitMs`, as does `kumoba.run()`. Against kumobad 0.8 or earlier it falls back to creating, then starting, as before, and remembers that for the client; `waitMs` is refused there.
+- TypeScript SDK: `kumoba.create()` asks kumobad to create and start in one request, so at the limit it throws a retryable `capacity` error before any disk is copied and leaves the cleanup of a cancelled create to kumobad. It takes `waitMs`, as does `kumoba.run()`. Against kumobad 0.8 or earlier it falls back to creating, then starting, as before, and remembers that for ten minutes or until `capacity()` answers; `waitMs` is refused there.
 - CLI: a boolean flag such as `--start` takes the next argument as its value only when it is `true`, `false`, `yes`, `no`, `1` or `0`, so `--start -q` works.
 
 ## [0.8.0] - 2026-11-30

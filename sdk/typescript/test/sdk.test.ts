@@ -202,6 +202,32 @@ describe("running capacity", () => {
     expect(fake.createBodies.map((each) => "start" in each)).toEqual([true, false, false]);
   });
 
+  it("asks an upgraded daemon to start on create again after ten minutes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      fake.olderDaemon = true;
+      await kumoba.create();
+      fake.olderDaemon = false;
+      vi.setSystemTime(Date.now() + 9 * 60_000);
+      await kumoba.create();
+      vi.setSystemTime(Date.now() + 2 * 60_000);
+      await kumoba.create();
+      expect(fake.createBodies.map((each) => "start" in each)).toEqual([true, false, false, true]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks to start on create again once capacity() answers", async () => {
+    fake.maxRunning = 4;
+    fake.olderDaemon = true;
+    await kumoba.create();
+    fake.olderDaemon = false;
+    await kumoba.capacity();
+    await kumoba.create();
+    expect(fake.createBodies.map((each) => "start" in each)).toEqual([true, false, true]);
+  });
+
   it("still deletes the copy it could not start on an older daemon", async () => {
     fake.olderDaemon = true;
     fake.maxRunning = 1;

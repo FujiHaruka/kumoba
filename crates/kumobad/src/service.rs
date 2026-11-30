@@ -290,6 +290,8 @@ pub struct Service {
     config: ServiceConfig,
     public_url: std::sync::RwLock<Option<String>>,
     entries: RwLock<HashMap<String, Arc<Entry>>>,
+    #[cfg(test)]
+    pub copy_gate: RwLock<()>,
 }
 
 fn state_name(state: State) -> &'static str {
@@ -344,6 +346,8 @@ impl Service {
             config,
             public_url: std::sync::RwLock::new(None),
             entries: RwLock::new(HashMap::new()),
+            #[cfg(test)]
+            copy_gate: RwLock::new(()),
         });
         service.reconcile().await?;
         let recorder = service.clone();
@@ -529,6 +533,8 @@ impl Service {
 
     pub async fn create(&self, request: CreateRequest, ephemeral: bool) -> ApiResult<Summary> {
         let config = self.sandbox_config(&request)?;
+        #[cfg(test)]
+        let _gate = self.copy_gate.read().await;
         let sandbox = self.runtime.create(config).await?;
         let meta = Meta {
             id: sandbox.id().to_string(),
@@ -549,6 +555,13 @@ impl Service {
             .await
             .insert(meta.id.clone(), entry.clone());
         self.summary(&entry)
+    }
+
+    pub async fn keep(&self, id: &str) -> ApiResult<()> {
+        let entry = self.entry(id).await?;
+        let mut meta = entry.meta.lock().expect("meta lock");
+        meta.ephemeral = false;
+        self.persist(&meta)
     }
 
     pub async fn list(
@@ -583,7 +596,7 @@ impl Service {
             sandbox.set_network(policy)?;
             entry.meta.lock().expect("meta lock").network = network.clone();
         }
-        let meta = {
+        {
             let mut meta = entry.meta.lock().expect("meta lock");
             if let Some(labels) = request.labels {
                 meta.labels = labels;
@@ -594,9 +607,8 @@ impl Service {
             if let Some(minutes) = request.auto_delete_minutes {
                 meta.auto_delete_minutes = minutes;
             }
-            meta.clone()
-        };
-        self.persist(&meta)?;
+            self.persist(&meta)?;
+        }
         self.summary(&entry)
     }
 
