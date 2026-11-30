@@ -23,12 +23,16 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_TLS_CERT` | none | PEM certificate chain. With `KUMOBAD_TLS_KEY`, both TCP listeners speak TLS; the Unix socket stays plain. See [Run sandboxes on another machine](/guide/remote-daemon) |
 | `KUMOBAD_TLS_KEY` | none | PEM private key of that certificate |
 | `KUMOBAD_TLS_CLIENT_CA` | none | PEM CA certificates. The API listener then accepts only clients with a certificate one of them signed (mutual TLS). The token is still required, and previews take no client certificate |
-| `KUMOBAD_MAX_RUNNING` | `4` | Sandboxes running or booting at once. A create with `start`, and `/v1/run`, take a slot before they copy the disk and answer 429 `capacity` at once when none is free; `GET /v1/capacity` reads the count |
+| `KUMOBAD_MAX_RUNNING` | `4` | Sandboxes running or booting at once: a whole number from 1 to 1024, or `auto` to size it from memory (below). Any other value stops kumobad at startup. A create with `start`, and `/v1/run`, take a slot before they copy the disk and answer 429 `capacity` at once when none is free; `GET /v1/capacity` reads the count |
+| `KUMOBAD_RESERVED_MEMORY_MIB` | `2048` | Memory in MiB that `auto` leaves to the host and kumobad itself |
+| `KUMOBAD_SANDBOX_MEMORY_MIB` | `4096`, what a create gets without `memoryMib` | Memory in MiB of the sandbox that `auto` sizes the limit for, 256 to 16384 like a create |
 | `KUMOBAD_ALLOW_PRIVATE_HOSTS` | none | Intranet host names and IPv4 CIDRs sandboxes may reach |
 | `KUMOBAD_UPSTREAM_PROXY` | none | `http://[user:pass@]host[:port]` proxy for outbound traffic |
 | `KUMOBAD_NO_PROXY` | none | Host names reached directly instead of through the proxy |
 | `KUMOBAD_UPSTREAM_PROXY_CONNECT` | `address` | What the proxy `CONNECT` names: the checked `address`, or the `host` name |
 | `KUMOBAD_LIBKRUN`, `KUMOBAD_LIBKRUNFW` | `../lib` next to `kumobad`, then the system | libkrun and its firmware |
+
+With `KUMOBAD_MAX_RUNNING=auto`, kumobad computes the limit once at startup: the host's memory, less `KUMOBAD_RESERVED_MEMORY_MIB`, divided by `KUMOBAD_SANDBOX_MEMORY_MIB`, rounded down, at least 1 and at most 1024. With the defaults a 16 GiB host runs 3 sandboxes; with `KUMOBAD_SANDBOX_MEMORY_MIB=8192` it runs 1, and a 64 GiB host runs 7. On Linux, a cgroup memory limit on kumobad or a parent cgroup (systemd `MemoryMax=`, a container's memory limit) counts instead when it is lower than the host's memory. kumobad reads cgroup limits only under `/sys/fs/cgroup`; where cgroupfs is mounted elsewhere or not at all, `auto` counts the whole host, so set a number instead. When the memory left after the reserve is smaller than one sandbox, the limit is still 1 and kumobad logs `max_running_short_of_memory` at startup. kumobad does not check memory when a sandbox boots, so creates that ask for more `memoryMib` than the reference size can still use more than the host has. The `ready` log line and `GET /v1/capacity` show the limit and how it was derived. macOS sandboxes keep their own limit of 2.
 
 On `SIGHUP`, kumobad re-reads the TLS certificate, key and client CA and both token files, without stopping sandboxes or open connections. If a file fails to load, kumobad keeps the old certificates or tokens and logs `tls_reloaded` or `token_reloaded` with `"ok": false` and the reason. Other settings are read only at startup. See [Rotate certificates and tokens](/guide/remote-daemon#rotate-certificates-and-tokens).
 

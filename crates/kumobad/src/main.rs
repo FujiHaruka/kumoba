@@ -2,6 +2,7 @@ mod access_log;
 mod catalog;
 mod http;
 mod listen;
+mod max_running;
 mod model;
 mod preview;
 mod service;
@@ -35,7 +36,7 @@ struct Options {
     tokens: tokens::Tokens,
     token_file: PathBuf,
     token_file_next: Option<PathBuf>,
-    max_running: usize,
+    max_running: max_running::MaxRunning,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -251,10 +252,7 @@ fn options() -> Result<Options, String> {
         tokens,
         token_file: token_file_or_default,
         token_file_next,
-        max_running: std::env::var("KUMOBAD_MAX_RUNNING")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(4),
+        max_running: max_running::resolve(|name| std::env::var_os(name), max_running::host_memory)?,
     })
 }
 
@@ -298,7 +296,13 @@ Environment, all optional:
   KUMOBAD_TLS_CLIENT_CA  PEM CA certificates: the API listener then accepts only clients
                         with a certificate they signed (mutual TLS). The bearer token is
                         still required. Previews take no client certificate
-  KUMOBAD_MAX_RUNNING   concurrently running sandboxes (default 4)
+  KUMOBAD_MAX_RUNNING   concurrently running sandboxes (default 4), or auto: the memory
+                        left after KUMOBAD_RESERVED_MEMORY_MIB divided by
+                        KUMOBAD_SANDBOX_MEMORY_MIB, at least 1. On Linux a cgroup memory
+                        limit on kumobad (systemd MemoryMax) counts as the host's memory
+  KUMOBAD_RESERVED_MEMORY_MIB  memory auto keeps for the host, in MiB (default 2048)
+  KUMOBAD_SANDBOX_MEMORY_MIB   sandbox size auto divides by, in MiB (default 4096, the
+                        size a create gets when it names none)
   KUMOBAD_ALLOW_PRIVATE_HOSTS  intranet destinations sandboxes may reach: host names (with
                         subdomains) and IPv4 CIDRs, comma separated. Loopback, link-local
                         and this host's own addresses stay blocked
@@ -395,7 +399,7 @@ async fn run() -> Result<(), String> {
     let mut runtime_config =
         RuntimeConfig::for_host(&options.worker, options.state_dir.join("runtime"))
             .map_err(|error| error.to_string())?;
-    runtime_config.max_running = options.max_running;
+    runtime_config.max_running = options.max_running.value;
     runtime_config.boot_timeout = Duration::from_secs(120);
     let store = kumoba::SecretStore::new();
     runtime_config.secret_store = Some(store.clone());
@@ -418,6 +422,7 @@ async fn run() -> Result<(), String> {
             state_dir: options.state_dir.clone(),
             images: options.images,
             view: options.view,
+            max_running_source: options.max_running.source,
         },
         access_rx,
         dropped,
@@ -444,11 +449,21 @@ async fn run() -> Result<(), String> {
         "tokenFile": options.token_file,
         "tokenFileNext": options.token_file_next,
         "images": image_names,
+        "maxRunning": options.max_running.value,
+        "maxRunningSource": options.max_running.source,
     });
     if let Some(mode) = listening.tls {
         ready["tls"] = serde_json::json!(mode);
     }
     stderr::line(ready);
+    if max_running::short_of_one_sandbox(&options.max_running.source) {
+        stderr::line(serde_json::json!({
+            "type": "kumobad",
+            "event": "max_running_short_of_memory",
+            "maxRunning": options.max_running.value,
+            "maxRunningSource": options.max_running.source,
+        }));
+    }
     let socket = listening.socket.clone();
 
     let reaper = service.clone();
