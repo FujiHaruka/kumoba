@@ -1,7 +1,10 @@
 use crate::{Network, http, service::Service, tls::Acceptors};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::{
     net::{TcpListener, TcpStream, UnixListener},
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -48,6 +51,40 @@ pub fn open_file_limit() -> u64 {
     }
 }
 
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+pub struct RefusalLog {
+    interval: Duration,
+    state: Mutex<(Option<Instant>, u64)>,
+}
+
+impl RefusalLog {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            state: Mutex::new((None, 0)),
+        }
+    }
+
+    pub fn admit(&self, now: Instant) -> Option<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.0 {
+            Some(last) if now.saturating_duration_since(last) < self.interval => {
+                state.1 += 1;
+                None
+            }
+            _ => {
+                let suppressed = state.1;
+                *state = (Some(now), 0);
+                Some(suppressed)
+            }
+        }
+    }
+}
+
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 
 pub fn serve<S>(
@@ -81,6 +118,7 @@ fn accept(
     token: Arc<Vec<u8>>,
     limits: Limits,
     permit: OwnedSemaphorePermit,
+    refusals: Arc<RefusalLog>,
 ) {
     let listener = tcp.kind;
     let Some(acceptor) = tcp.tls.clone() else {
@@ -96,10 +134,12 @@ fn accept(
             Ok(Err(error)) => error.to_string(),
             Err(_) => "the TLS handshake timed out".to_string(),
         };
-        eprintln!(
-            "{}",
-            serde_json::json!({"type": "kumobad", "event": "tls_refused", "peer": peer, "error": error})
-        );
+        if let Some(suppressed) = refusals.admit(Instant::now()) {
+            eprintln!(
+                "{}",
+                serde_json::json!({"type": "kumobad", "event": "tls_refused", "peer": peer, "error": error, "suppressed": suppressed})
+            );
+        }
     });
 }
 
@@ -214,20 +254,47 @@ impl Listening {
                 }
             });
         }
+        let refusals = Arc::new(RefusalLog::new(REFUSAL_LOG_INTERVAL));
         for tcp in [self.api, self.preview].into_iter().flatten() {
-            let (service, token) = (service.clone(), token.clone());
+            let (service, token, refusals) = (service.clone(), token.clone(), refusals.clone());
             let permits = Arc::new(Semaphore::new(limits.connections));
             tokio::spawn(async move {
                 loop {
                     let permit = admit(&permits).await;
                     match tcp.listener.accept().await {
                         Ok((stream, _)) => {
-                            accept(stream, &tcp, service.clone(), token.clone(), limits, permit);
+                            accept(
+                                stream,
+                                &tcp,
+                                service.clone(),
+                                token.clone(),
+                                limits,
+                                permit,
+                                refusals.clone(),
+                            );
                         }
                         Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
                     }
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RefusalLog;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn refused_handshakes_are_logged_at_most_once_per_interval_with_a_count() {
+        let log = RefusalLog::new(Duration::from_secs(10));
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!(log.admit(at(0)), Some(0));
+        assert_eq!((1..=114).filter_map(|_| log.admit(at(1))).count(), 0);
+        assert_eq!(log.admit(at(9)), None);
+        assert_eq!(log.admit(at(10)), Some(115));
+        assert_eq!(log.admit(at(30)), Some(0));
     }
 }

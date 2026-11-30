@@ -71,7 +71,7 @@ export KUMOBA_KEY_FILE=$HOME/.kumoba/client.key
 kumoba list
 ```
 
-The SDK takes `cert` and `key` the same way it takes `ca`. A client without a certificate, or with one another CA signed, is refused during the TLS handshake, before kumobad reads the request, and kumobad logs `tls_refused`. The token is still required.
+The SDK takes `cert` and `key` the same way it takes `ca`. A client without a certificate, or with one another CA signed, is refused during the TLS handshake, before kumobad reads the request, and kumobad logs `tls_refused` (at most once every 10 seconds, with a count of the refusals it left out). The token is still required.
 
 ## Open previews and the live view
 

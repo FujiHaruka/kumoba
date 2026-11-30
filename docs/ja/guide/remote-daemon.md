@@ -71,7 +71,7 @@ export KUMOBA_KEY_FILE=$HOME/.kumoba/client.key
 kumoba list
 ```
 
-SDKでは`ca`と同じように`cert`と`key`を渡します。証明書のないクライアントや、別のCAが署名した証明書を出すクライアントは、kumobadがリクエストを読む前のTLSハンドシェイクで拒否され、kumobadは`tls_refused`を記録します。この場合もトークンは必要です。
+SDKでは`ca`と同じように`cert`と`key`を渡します。証明書のないクライアントや、別のCAが署名した証明書を出すクライアントは、kumobadがリクエストを読む前のTLSハンドシェイクで拒否され、kumobadは`tls_refused`を記録します(10秒に1行までで、記録しなかった拒否の数も出します)。この場合もトークンは必要です。
 
 ## プレビューとライブビューを開く
 

@@ -40,7 +40,7 @@ kumobad listens on addresses other than loopback only over TLS. Set `KUMOBAD_TLS
 
 ## `TLS with kumobad ... failed` or `closed the TLS connection`
 
-`invalid peer certificate: UnknownIssuer` (in the TypeScript SDK, `unable to verify the first certificate`) means the client does not trust the daemon's certificate: set `KUMOBA_CA_FILE` to the CA that signed it. A name or address missing from the certificate fails the same way. `CertificateRequired` or `UnknownCA` means the daemon requires a client certificate: set `KUMOBA_CERT_FILE` and `KUMOBA_KEY_FILE` to one its `KUMOBAD_TLS_CLIENT_CA` signed. kumobad logs each refused handshake as `tls_refused`.
+`invalid peer certificate: UnknownIssuer` (in the TypeScript SDK, `unable to verify the first certificate`) means the client does not trust the daemon's certificate: set `KUMOBA_CA_FILE` to the CA that signed it. A name or address missing from the certificate fails the same way. `CertificateRequired` or `UnknownCA` means the daemon requires a client certificate: set `KUMOBA_CERT_FILE` and `KUMOBA_KEY_FILE` to one its `KUMOBAD_TLS_CLIENT_CA` signed. kumobad logs refused handshakes as `tls_refused`, at most one line every 10 seconds; its `suppressed` field counts the refusals since the previous line that were not logged.
 
 ## The live view of a macOS sandbox doesn't open
 

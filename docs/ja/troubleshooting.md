@@ -40,7 +40,7 @@ kumobadがループバック以外のアドレスで待ち受けるのはTLSの�
 
 ## `TLS with kumobad ... failed`や`closed the TLS connection`と表示される
 
-`invalid peer certificate: UnknownIssuer`(TypeScript SDKでは`unable to verify the first certificate`)は、クライアントがデーモンの証明書を信頼していないという意味です。署名したCAを`KUMOBA_CA_FILE`に指定します。証明書に含まれない名前やアドレスで接続したときも同じように失敗します。`CertificateRequired`や`UnknownCA`は、デーモンがクライアント証明書を求めているという意味です。`KUMOBAD_TLS_CLIENT_CA`のCAが署名した証明書と鍵を、`KUMOBA_CERT_FILE`と`KUMOBA_KEY_FILE`に指定します。kumobadは拒否したハンドシェイクを`tls_refused`として記録します。
+`invalid peer certificate: UnknownIssuer`(TypeScript SDKでは`unable to verify the first certificate`)は、クライアントがデーモンの証明書を信頼していないという意味です。署名したCAを`KUMOBA_CA_FILE`に指定します。証明書に含まれない名前やアドレスで接続したときも同じように失敗します。`CertificateRequired`や`UnknownCA`は、デーモンがクライアント証明書を求めているという意味です。`KUMOBAD_TLS_CLIENT_CA`のCAが署名した証明書と鍵を、`KUMOBA_CERT_FILE`と`KUMOBA_KEY_FILE`に指定します。kumobadは拒否したハンドシェイクを`tls_refused`として記録します。記録は10秒に1行までで、`suppressed`は前の行から記録しなかった拒否の数です。
 
 ## `stop the sandbox before changing its network`と表示される
 
