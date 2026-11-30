@@ -435,7 +435,11 @@ async fn run() -> Result<(), String> {
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|error| error.to_string())?;
-    listening.serve(service.clone(), token);
+    listening.serve(
+        service.clone(),
+        token,
+        listen::Limits::for_open_files(listen::open_file_limit()),
+    );
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}
@@ -457,6 +461,7 @@ mod tests {
     use rustls::{ClientConfig, pki_types::ServerName};
     use std::{
         collections::HashMap, ffi::OsString, net::SocketAddr, path::Path, path::PathBuf, sync::Arc,
+        time::Duration,
     };
 
     fn configure(pairs: &[(&str, &str)]) -> Result<Network, String> {
@@ -568,6 +573,10 @@ mod tests {
     }
 
     async fn running(tls: Option<bool>) -> Running {
+        running_with(tls, crate::listen::Limits::default()).await
+    }
+
+    async fn running_with(tls: Option<bool>, limits: crate::listen::Limits) -> Running {
         let daemon = crate::testing::Daemon::new();
         let service = daemon.service(daemon.runtime().await).await;
         let dir = tempfile::tempdir().unwrap();
@@ -605,7 +614,7 @@ mod tests {
             .await
             .unwrap();
         let [api, preview] = listening.addresses().map(Option::unwrap);
-        listening.serve(service, Arc::new(b"token".to_vec()));
+        listening.serve(service, Arc::new(b"token".to_vec()), limits);
         Running {
             _daemon: daemon,
             _dir: dir,
@@ -742,6 +751,109 @@ mod tests {
         assert_eq!(
             get(daemon.preview, with(None), "/healthz", None).await,
             Ok(200)
+        );
+    }
+
+    #[test]
+    fn each_listener_takes_an_eighth_of_the_open_file_limit_within_bounds() {
+        let connections = |files| crate::listen::Limits::for_open_files(files).connections;
+        assert_eq!(connections(128), 16);
+        assert_eq!(connections(1024), 128);
+        assert_eq!(connections(32), 8);
+        assert_eq!(connections(1 << 20), 1024);
+        assert_eq!(connections(u64::MAX), 1024);
+    }
+
+    #[tokio::test]
+    async fn connections_over_a_listeners_cap_wait_while_the_socket_and_other_listener_serve() {
+        let limits = crate::listen::Limits {
+            connections: 2,
+            header_timeout: Duration::from_secs(30),
+            handshake_timeout: Duration::from_secs(30),
+        };
+        let daemon = running_with(None, limits).await;
+        let idle = [tcp(daemon.api).await, tcp(daemon.api).await];
+        let waiting = tokio::spawn(plain_get(tcp(daemon.api).await, "/healthz", None));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !waiting.is_finished(),
+            "a third connection was served over the cap of 2"
+        );
+        let socket = tokio::net::UnixStream::connect(&daemon.socket)
+            .await
+            .unwrap();
+        assert_eq!(
+            plain_get(socket, "/v1/images", Some("token")).await,
+            Ok(200)
+        );
+        assert_eq!(
+            plain_get(tcp(daemon.preview).await, "/healthz", None).await,
+            Ok(200)
+        );
+        drop(idle);
+        let served = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert_eq!(served.ok().map(Result::unwrap), Some(Ok(200)));
+    }
+
+    async fn closed_within(
+        stream: &mut (impl tokio::io::AsyncRead + Unpin),
+        limit: Duration,
+    ) -> Duration {
+        use tokio::io::AsyncReadExt;
+        let start = tokio::time::Instant::now();
+        let mut buffer = [0u8; 1024];
+        loop {
+            match tokio::time::timeout(limit, stream.read(&mut buffer)).await {
+                Ok(Ok(0) | Err(_)) => return start.elapsed(),
+                Ok(Ok(_)) => {}
+                Err(_) => panic!("still open after {limit:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_headers_idle_keep_alives_and_silent_handshakes_are_closed_in_time() {
+        use tokio::io::AsyncWriteExt;
+        let limits = crate::listen::Limits {
+            connections: 8,
+            header_timeout: Duration::from_millis(300),
+            handshake_timeout: Duration::from_millis(300),
+        };
+        let plain = running_with(None, limits).await;
+        let mut partial = tcp(plain.api).await;
+        partial
+            .write_all(b"GET /healthz HTTP/1.1\r\nhost: k")
+            .await
+            .unwrap();
+        let waited = closed_within(&mut partial, Duration::from_secs(3)).await;
+        assert!(
+            waited >= Duration::from_millis(250),
+            "closed after {waited:?}"
+        );
+        let mut socket = tokio::net::UnixStream::connect(&plain.socket)
+            .await
+            .unwrap();
+        socket
+            .write_all(b"GET /healthz HTTP/1.1\r\nhost: k")
+            .await
+            .unwrap();
+        closed_within(&mut socket, Duration::from_secs(3)).await;
+        let mut kept = tcp(plain.preview).await;
+        kept.write_all(b"GET /healthz HTTP/1.1\r\nhost: k\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 12];
+        tokio::io::AsyncReadExt::read_exact(&mut kept, &mut head)
+            .await
+            .unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
+        closed_within(&mut kept, Duration::from_secs(3)).await;
+        let tls = running_with(Some(false), limits).await;
+        let mut silent = tcp(tls.api).await;
+        let waited = closed_within(&mut silent, Duration::from_secs(3)).await;
+        assert!(
+            waited >= Duration::from_millis(250),
+            "closed after {waited:?}"
         );
     }
 

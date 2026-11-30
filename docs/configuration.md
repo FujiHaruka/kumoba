@@ -29,6 +29,8 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_UPSTREAM_PROXY_CONNECT` | `address` | What the proxy `CONNECT` names: the checked `address`, or the `host` name |
 | `KUMOBAD_LIBKRUN`, `KUMOBAD_LIBKRUNFW` | `../lib` next to `kumobad`, then the system | libkrun and its firmware |
 
+Each listener (the Unix socket, the API and the preview listener) serves at most an eighth of kumobad's open-file limit in connections at once, between 8 and 1024, so a flood on one listener leaves the others and the files sandboxes need alone. Raise the limit (`ulimit -n`, or `LimitNOFILE=` in a systemd unit) for more. Further connections wait until one closes. A client has 30 s to send a request's headers, a connection with no request in progress is closed after 30 s, and a TLS handshake must finish within 10 s.
+
 ## Clients (CLI and SDK)
 
 | Variable | Default | Meaning |

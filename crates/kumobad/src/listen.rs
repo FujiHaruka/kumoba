@@ -1,43 +1,98 @@
 use crate::{Network, http, service::Service, tls::Acceptors};
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{sync::Arc, time::Duration};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::{
+    net::{TcpListener, TcpStream, UnixListener},
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 use tokio_rustls::TlsAcceptor;
 
-pub fn serve<S>(stream: S, service: Arc<Service>, token: Arc<Vec<u8>>, listener: http::Listener)
-where
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub connections: usize,
+    pub header_timeout: Duration,
+    pub handshake_timeout: Duration,
+}
+
+impl Limits {
+    pub fn for_open_files(open_files: u64) -> Self {
+        Self {
+            connections: usize::try_from(open_files / 8)
+                .unwrap_or(usize::MAX)
+                .clamp(8, 1024),
+            header_timeout: Duration::from_secs(30),
+            handshake_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::for_open_files(1024)
+    }
+}
+
+pub fn open_file_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return 1024;
+    }
+    if limit.rlim_cur == libc::RLIM_INFINITY {
+        u64::MAX
+    } else {
+        limit.rlim_cur
+    }
+}
+
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+
+pub fn serve<S>(
+    stream: S,
+    service: Arc<Service>,
+    token: Arc<Vec<u8>>,
+    listener: http::Listener,
+    limits: Limits,
+    permit: Option<OwnedSemaphorePermit>,
+) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
+        let _permit = permit;
         let handler = service_fn(move |request| {
             http::handle(request, service.clone(), token.clone(), listener)
         });
         let _ = hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(limits.header_timeout)
             .serve_connection(TokioIo::new(stream), handler)
             .with_upgrades()
             .await;
     });
 }
 
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
 fn accept(
     stream: TcpStream,
-    tls: Option<TlsAcceptor>,
+    tcp: &Tcp,
     service: Arc<Service>,
     token: Arc<Vec<u8>>,
-    listener: http::Listener,
+    limits: Limits,
+    permit: OwnedSemaphorePermit,
 ) {
-    let Some(acceptor) = tls else {
-        serve(stream, service, token, listener);
+    let listener = tcp.kind;
+    let Some(acceptor) = tcp.tls.clone() else {
+        serve(stream, service, token, listener, limits, Some(permit));
         return;
     };
     tokio::spawn(async move {
         let peer = stream.peer_addr().ok();
-        let error = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
+        let error = match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream))
+            .await
         {
-            Ok(Ok(stream)) => return serve(stream, service, token, listener),
+            Ok(Ok(stream)) => return serve(stream, service, token, listener, limits, Some(permit)),
             Ok(Err(error)) => error.to_string(),
             Err(_) => "the TLS handshake timed out".to_string(),
         };
@@ -46,6 +101,14 @@ fn accept(
             serde_json::json!({"type": "kumobad", "event": "tls_refused", "peer": peer, "error": error})
         );
     });
+}
+
+async fn admit(permits: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+    permits
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("the connection semaphore is never closed")
 }
 
 struct Tcp {
@@ -130,29 +193,38 @@ impl Listening {
             .map(|tcp| tcp.as_ref().and_then(|tcp| tcp.listener.local_addr().ok()))
     }
 
-    pub fn serve(self, service: Arc<Service>, token: Arc<Vec<u8>>) {
+    pub fn serve(self, service: Arc<Service>, token: Arc<Vec<u8>>, limits: Limits) {
         if let Some(listener) = self.unix {
             let (service, token) = (service.clone(), token.clone());
+            let permits = Arc::new(Semaphore::new(limits.connections));
             tokio::spawn(async move {
                 loop {
-                    if let Ok((stream, _)) = listener.accept().await {
-                        serve(stream, service.clone(), token.clone(), http::Listener::Api);
+                    let permit = admit(&permits).await;
+                    match listener.accept().await {
+                        Ok((stream, _)) => serve(
+                            stream,
+                            service.clone(),
+                            token.clone(),
+                            http::Listener::Api,
+                            limits,
+                            Some(permit),
+                        ),
+                        Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
                     }
                 }
             });
         }
         for tcp in [self.api, self.preview].into_iter().flatten() {
             let (service, token) = (service.clone(), token.clone());
+            let permits = Arc::new(Semaphore::new(limits.connections));
             tokio::spawn(async move {
                 loop {
-                    if let Ok((stream, _)) = tcp.listener.accept().await {
-                        accept(
-                            stream,
-                            tcp.tls.clone(),
-                            service.clone(),
-                            token.clone(),
-                            tcp.kind,
-                        );
+                    let permit = admit(&permits).await;
+                    match tcp.listener.accept().await {
+                        Ok((stream, _)) => {
+                            accept(stream, &tcp, service.clone(), token.clone(), limits, permit);
+                        }
+                        Err(_) => tokio::time::sleep(ACCEPT_RETRY).await,
                     }
                 }
             });

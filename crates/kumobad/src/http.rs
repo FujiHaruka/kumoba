@@ -1663,6 +1663,8 @@ mod tests {
             service,
             Arc::new(b"token".to_vec()),
             super::Listener::Api,
+            crate::listen::Limits::default(),
+            None,
         );
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client))
             .await
@@ -1720,6 +1722,8 @@ mod tests {
             service,
             Arc::new(b"token".to_vec()),
             super::Listener::Api,
+            crate::listen::Limits::default(),
+            None,
         );
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client))
             .await
