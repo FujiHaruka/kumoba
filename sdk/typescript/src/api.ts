@@ -40,6 +40,12 @@ const maxRunningSourceSchema = z.discriminatedUnion("mode", [
     sandboxMib: z.number(),
   }),
 ]);
+const diskSchema = z.object({
+  freeBytes: z.number(),
+  totalBytes: z.number(),
+  stoppedSandboxBytes: z.number(),
+  minFreeBytes: z.number(),
+});
 const capacitySchema = z.object({
   running: z.number(),
   maxRunning: z.number(),
@@ -48,8 +54,21 @@ const capacitySchema = z.object({
   macosMaxRunning: z.number().optional(),
   memoryMibInUse: z.number().optional(),
   memoryMibBudget: z.number().optional(),
+  disk: diskSchema.optional(),
   draining: z.boolean().optional(),
   drainStrict: z.boolean().optional(),
+});
+const prunedSchema = z.object({
+  dryRun: z.boolean(),
+  sandboxes: z.array(
+    z.object({
+      id: z.string(),
+      createdAtMs: z.number(),
+      stoppedAtMs: z.number().nullish(),
+      bytes: z.number(),
+    })
+  ),
+  freedBytes: z.number(),
 });
 const drainSchema = z.object({ draining: z.boolean(), strict: z.boolean().optional() });
 const shapeSchema = z.object({ cpu: z.number(), memoryMib: z.number() });
@@ -82,6 +101,7 @@ const hostInfoSchema = z.object({
   labels: z.record(z.string(), z.string()),
   draining: z.boolean().optional(),
   drainStrict: z.boolean().optional(),
+  disk: diskSchema.optional(),
 });
 
 const execEventSchema = z.discriminatedUnion("type", [
@@ -158,6 +178,7 @@ export type Summary = z.infer<typeof summarySchema>;
 export type CapacitySummary = z.infer<typeof capacitySchema>;
 export type HostInfoSummary = z.infer<typeof hostInfoSchema>;
 export type DrainSummary = z.infer<typeof drainSchema>;
+export type PrunedSummary = z.infer<typeof prunedSchema>;
 export type AccessEntrySummary = z.infer<typeof accessEntrySchema>;
 export type EventSummary = z.infer<typeof eventSchema>;
 export type ExecEvent = z.infer<typeof execEventSchema>;
@@ -214,6 +235,15 @@ export function toInfo(summary: Summary): SandboxInfo {
   };
 }
 
+function wholeNumber(name: string, value: number): string {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new KumobaError(`${name} must be a whole number of 0 or more, got ${String(value)}`, {
+      code: "invalid_request",
+    });
+  }
+  return String(value);
+}
+
 function sandboxPath(id: string, suffix = "", query?: URLSearchParams): string {
   const base = `/v1/sandboxes/${encodeURIComponent(id)}${suffix}`;
   return query ? `${base}?${query.toString()}` : base;
@@ -251,6 +281,22 @@ export class Api {
     return this.http.json(drainSchema, { method: "POST", path, signal });
   }
 
+  async pruneStopped(
+    olderThanMs: number,
+    dryRun: boolean,
+    signal?: AbortSignal
+  ): Promise<PrunedSummary> {
+    const query = new URLSearchParams({ olderThanMs: String(olderThanMs) });
+    if (dryRun) {
+      query.set("dryRun", "true");
+    }
+    return this.http.json(prunedSchema, {
+      method: "POST",
+      path: `/v1/sandboxes/prune-stopped?${query}`,
+      signal,
+    });
+  }
+
   async undrain(signal?: AbortSignal): Promise<DrainSummary> {
     return this.http.json(drainSchema, { method: "DELETE", path: "/v1/drain", signal });
   }
@@ -278,22 +324,11 @@ export class Api {
     if (idle) {
       query.set("idle", "true");
       if (idle.idleForMs !== undefined) {
-        if (!Number.isSafeInteger(idle.idleForMs) || idle.idleForMs < 0) {
-          throw new KumobaError(
-            `idleForMs must be a whole number of 0 or more, got ${String(idle.idleForMs)}`,
-            { code: "invalid_request" }
-          );
-        }
-        query.set("idleForMs", String(idle.idleForMs));
+        query.set("idleForMs", wholeNumber("idleForMs", idle.idleForMs));
       }
     }
     if (limit !== undefined) {
-      if (!Number.isSafeInteger(limit) || limit < 0) {
-        throw new KumobaError(`limit must be a whole number of 0 or more, got ${String(limit)}`, {
-          code: "invalid_request",
-        });
-      }
-      query.set("limit", String(limit));
+      query.set("limit", wholeNumber("limit", limit));
     }
     for (const [key, value] of Object.entries(labels)) {
       if (key === "" || key.includes(":")) {
@@ -332,10 +367,20 @@ export class Api {
     });
   }
 
-  async stop(id: string, signal?: AbortSignal): Promise<Summary> {
+  async stop(
+    id: string,
+    {
+      signal,
+      ifIdleForMs,
+    }: { signal?: AbortSignal | undefined; ifIdleForMs?: number | undefined } = {}
+  ): Promise<Summary> {
+    const query =
+      ifIdleForMs === undefined
+        ? undefined
+        : new URLSearchParams({ ifIdleForMs: wholeNumber("ifIdleForMs", ifIdleForMs) });
     return this.http.json(summarySchema, {
       method: "POST",
-      path: sandboxPath(id, "/stop"),
+      path: sandboxPath(id, "/stop", query),
       signal,
     });
   }

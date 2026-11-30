@@ -189,6 +189,12 @@ impl Sandbox {
     pub fn take_exit(&mut self) -> Option<crate::VmExit> {
         self.last_exit.take()
     }
+    pub fn disk_bytes(&self) -> Result<u64> {
+        if matches!(self.phase, Phase::Deleted) {
+            return Ok(0);
+        }
+        Ok(crate::disk_space::directory_bytes(&self.directory)?)
+    }
     pub fn worker_log_modified(&self) -> Option<std::time::SystemTime> {
         std::fs::metadata(self.directory.join("worker.log"))
             .and_then(|metadata| metadata.modified())

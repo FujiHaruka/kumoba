@@ -87,6 +87,13 @@ export type MaxRunningSource =
       sandboxMib: number;
     };
 
+export type DiskUsage = {
+  freeBytes: number;
+  totalBytes: number;
+  stoppedSandboxBytes: number;
+  minFreeBytes: number;
+};
+
 export type Capacity = {
   running: number;
   maxRunning: number;
@@ -95,6 +102,7 @@ export type Capacity = {
   macosMaxRunning?: number | undefined;
   memoryMibInUse?: number | undefined;
   memoryMibBudget?: number | undefined;
+  disk?: DiskUsage | undefined;
   draining?: boolean | undefined;
   drainStrict?: boolean | undefined;
 };
@@ -127,6 +135,32 @@ export type HostInfo = {
   labels: Record<string, string>;
   draining?: boolean | undefined;
   drainStrict?: boolean | undefined;
+  disk?: DiskUsage | undefined;
+};
+
+export type PruneOptions = CallOptions & { olderThanMs: number; dryRun?: boolean };
+
+export type PrunedSandbox = {
+  id: string;
+  createdAt: Date;
+  stoppedAt?: Date;
+  bytes: number;
+};
+
+export type PruneResult = {
+  dryRun: boolean;
+  sandboxes: PrunedSandbox[];
+  freedBytes: number;
+};
+
+export type StopOptions = CallOptions & {
+  /**
+   * Stop only if the sandbox has no open operation and no activity for this many
+   * milliseconds when kumobad takes it, the test `list({ idle: true })` uses. Otherwise
+   * the call throws a `KumobaError` with code `not_idle`, which is not retryable, and the
+   * sandbox keeps running. kumobad 0.10 and earlier refuse it with `invalid_request`.
+   */
+  ifIdleForMs?: number;
 };
 
 export type ListOptions = CallOptions & {

@@ -256,14 +256,14 @@ describe("running capacity", () => {
 
   it("reads the memory in use and the memory budget", async () => {
     fake.maxRunning = 8;
-    fake.memory = { memoryMibInUse: 14336, memoryMibBudget: 14336 };
+    fake.capacityExtra = { memoryMibInUse: 14336, memoryMibBudget: 14336 };
     expect(await kumoba.capacity()).toMatchObject({
       running: 0,
       maxRunning: 8,
       memoryMibInUse: 14336,
       memoryMibBudget: 14336,
     });
-    fake.memory = { memoryMibInUse: 512 };
+    fake.capacityExtra = { memoryMibInUse: 512 };
     const counted = await kumoba.capacity();
     expect(counted.memoryMibInUse).toBe(512);
     expect(counted).not.toHaveProperty("memoryMibBudget");
@@ -277,6 +277,50 @@ describe("running capacity", () => {
     const refused = await kumoba.create({ memoryMib: 16384 }).catch((error: unknown) => error);
     expect(refused).toMatchObject({ status: 422, code: "exceeds_host_memory", retryable: false });
     expect(fake.sandboxes.size).toBe(0);
+  });
+
+  it("reads the free disk and what stopped sandboxes hold", async () => {
+    const disk = {
+      freeBytes: 5_000_000_000,
+      totalBytes: 100_000_000_000,
+      stoppedSandboxBytes: 20_000_000_000,
+      minFreeBytes: 2_147_483_648,
+    };
+    fake.maxRunning = 4;
+    fake.capacityExtra = { disk };
+    expect((await kumoba.capacity()).disk).toEqual(disk);
+  });
+
+  it("refuses a create short of disk without retrying it", async () => {
+    fake.createRefusal = {
+      status: 507,
+      body: { error: "disk_full", message: "not enough free disk" },
+    };
+    const refused = await kumoba.create().catch((error: unknown) => error);
+    expect(refused).toMatchObject({ status: 507, code: "disk_full", retryable: false });
+    expect(fake.sandboxes.size).toBe(0);
+  });
+
+  it("prunes stopped sandboxes, asking for a dry run only when told to", async () => {
+    fake.pruneReply = {
+      dryRun: true,
+      sandboxes: [
+        { id: "a", createdAtMs: 1_000, stoppedAtMs: 2_000, bytes: 4096 },
+        { id: "b", createdAtMs: 3_000, stoppedAtMs: null, bytes: 8192 },
+      ],
+      freedBytes: 12_288,
+    };
+    const listed = await kumoba.pruneStopped({ olderThanMs: 86_400_000, dryRun: true });
+    expect(listed).toEqual({
+      dryRun: true,
+      freedBytes: 12_288,
+      sandboxes: [
+        { id: "a", createdAt: new Date(1_000), stoppedAt: new Date(2_000), bytes: 4096 },
+        { id: "b", createdAt: new Date(3_000), bytes: 8192 },
+      ],
+    });
+    await kumoba.pruneStopped({ olderThanMs: 0 });
+    expect(fake.pruneQueries).toEqual(["?olderThanMs=86400000&dryRun=true", "?olderThanMs=0"]);
   });
 
   it("reads the limit when the daemon reports a derivation it does not know", async () => {
@@ -992,6 +1036,41 @@ describe("idle sandboxes", () => {
       await expect(call()).rejects.toMatchObject({ code: "invalid_request" });
     }
     expect(fake.listIdle.length).toBe(asked);
+  });
+
+  it("stops a sandbox only while it is idle when asked to", async () => {
+    const busy = await kumoba.create({ labels: { role: "stop-idle-test" } });
+    const quiet = await kumoba.create({ labels: { role: "stop-idle-test" } });
+    const stored = (sandbox: Sandbox) => {
+      const found = fake.sandboxes.get(sandbox.id);
+      if (!found) throw new Error("missing");
+      return found;
+    };
+    Object.assign(stored(busy), { state: "started", activeOperations: 1 });
+    Object.assign(stored(quiet), {
+      state: "started",
+      activeOperations: 0,
+      lastActivityAtMs: Date.now() - 60_000,
+    });
+    fake.stopIdle = [];
+
+    await expect(busy.stop({ ifIdleForMs: 0 })).rejects.toMatchObject({
+      status: 409,
+      code: "not_idle",
+      retryable: false,
+    });
+    expect(stored(busy).state).toBe("started");
+    await quiet.stop({ ifIdleForMs: 30_000 });
+    expect(quiet.info.state).toBe("stopped");
+    expect(fake.stopIdle).toEqual(["0", "30000"]);
+
+    for (const ifIdleForMs of [-1, 1.5, Number.NaN]) {
+      await expect(busy.stop({ ifIdleForMs })).rejects.toMatchObject({ code: "invalid_request" });
+    }
+    expect(fake.stopIdle).toEqual(["0", "30000"]);
+    await busy.stop();
+    expect(busy.info.state).toBe("stopped");
+    expect(fake.stopIdle).toEqual(["0", "30000"]);
   });
 });
 

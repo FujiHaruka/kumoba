@@ -138,13 +138,7 @@ fn save(path: &Path, moved: u64) -> io::Result<()> {
 }
 
 pub fn free_bytes(path: &Path) -> io::Result<u64> {
-    let path =
-        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
-    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(path.as_ptr(), &raw mut stats) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(u64::from(stats.f_bavail) * stats.f_frsize)
+    Ok(kumoba::disk_space(path)?.free_bytes)
 }
 
 fn ensure_space(disk: &Path, needed: u64) -> io::Result<()> {
