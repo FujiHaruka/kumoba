@@ -395,8 +395,23 @@ pub fn import_targets(
 
 pub async fn import(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Response<Body>> {
     let params = crate::http::query(&request);
-    let named = crate::http::optional_param(&params, "host");
-    let host = match named {
+    let host = match import_host(fleet, &params) {
+        Ok(host) => host,
+        Err(error) => return Ok(crate::http::refuse_upload(request.into_body(), error).await),
+    };
+    let moved_from = crate::http::optional_param(&params, "movedFrom");
+    send_import(
+        &host,
+        fleet.unhealthy_after,
+        request.into_body(),
+        moved_from.as_deref(),
+    )
+    .await
+}
+
+fn import_host(fleet: &Arc<Fleet>, params: &[(String, String)]) -> ApiResult<Arc<Host>> {
+    let named = crate::http::optional_param(params, "host");
+    Ok(match named {
         Some(host_id) => {
             let host = fleet
                 .registry
@@ -419,15 +434,7 @@ pub async fn import(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult
             &BTreeMap::new(),
         )?
         .remove(0),
-    };
-    let moved_from = crate::http::optional_param(&params, "movedFrom");
-    send_import(
-        &host,
-        fleet.unhealthy_after,
-        request.into_body(),
-        moved_from.as_deref(),
-    )
-    .await
+    })
 }
 
 pub async fn send_import<B>(

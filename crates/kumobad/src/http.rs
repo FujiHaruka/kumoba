@@ -676,12 +676,7 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                 Ok(summary) => Ok(json_response(200, serde_json::to_value(summary).unwrap())),
                 Err(error) => {
                     let _ = tokio::time::timeout(UPLOAD_IDLE, draining).await;
-                    let mut response = error_response(error);
-                    response.headers_mut().insert(
-                        hyper::header::CONNECTION,
-                        hyper::header::HeaderValue::from_static("close"),
-                    );
-                    Ok(response)
+                    Ok(closing(error_response(error)))
                 }
             }
         }
@@ -1366,6 +1361,21 @@ async fn export(service: Arc<Service>, id: &str) -> ApiResult<Response<Body>> {
         .header("cache-control", "no-store")
         .body(BodyExt::boxed(StreamBody::new(stream)))
         .expect("static response headers"))
+}
+
+pub(crate) async fn refuse_upload(mut body: Incoming, error: ApiError) -> Response<Body> {
+    let mut discarded = 0u64;
+    while discarded < REFUSED_BODY_DRAIN {
+        match tokio::time::timeout(UPLOAD_IDLE, body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    discarded += data.len() as u64;
+                }
+            }
+            _ => break,
+        }
+    }
+    closing(error_response(error))
 }
 
 pub const STOP_MARKER: &str = "kumoba-stopped-at-ms";

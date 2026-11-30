@@ -3160,3 +3160,30 @@ async fn import_targets_skip_the_source_and_drained_hosts_and_spread_by_room() {
     fleet.poll().await;
     assert_eq!(ids(&BTreeMap::new()), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_the_fleet_refuses_answers_while_the_body_is_still_coming() {
+    let first = TestHost::new(4, &[]).await;
+    let mut fleet = TestFleet::new(&[first.new_host(None)]).await;
+    first
+        .service
+        .set_drain(crate::service::Drain::On { strict: false });
+    fleet.poll().await;
+    for path in [
+        format!("/v1/sandboxes/import?host={}", first.id),
+        "/v1/sandboxes/import".to_string(),
+    ] {
+        let request = Request::post(path.as_str())
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .body(Full::new(Bytes::from(vec![7u8; 8 * 1024 * 1024])))
+            .unwrap();
+        let (status, _, body) = reply(&mut fleet.sender, request).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (409, Some("draining")),
+            "{path}"
+        );
+        fleet.sender = connect(fleet.fleet.clone(), Listener::Api).await;
+    }
+    assert_eq!(first.sandboxes(), 0);
+}
