@@ -88,7 +88,7 @@ macOS サンドボックスで `kumoba desktop` を実行すると、`the live v
 
 ## `running sandbox capacity exhausted`（429 `capacity`）になる
 
-`KUMOBAD_MAX_RUNNING` 台のサンドボックスがすでに動いているか、起動中です。起動つきの作成、`kumoba run`、TypeScript SDK の `create()` は、ディスクをコピーする前にすぐ失敗するので、再試行のコストは小さくて済みます。応答には `Retry-After: 5` が付きます。サンドボックスを止めるか削除する、`KUMOBAD_MAX_RUNNING` を増やす（`auto` のときは `KUMOBAD_SANDBOX_MEMORY_MIB` か `KUMOBAD_RESERVED_MEMORY_MIB` を減らす）、または `waitMs`（CLI では `--wait-ms`）で空きを待ってください。使用中の枠の数は `kumoba capacity` で確認できます。
+`KUMOBAD_MAX_RUNNING` 台のサンドボックスがすでに動いているか、起動中です。起動つきの作成、`kumoba run`、TypeScript SDK の `create()` は、ディスクをコピーする前にすぐ失敗するので、再試行のコストは小さくて済みます。応答には `Retry-After: 5` が付きます。サンドボックスを止めるか削除する、`KUMOBAD_MAX_RUNNING` を増やす（`auto` のときは `KUMOBAD_SANDBOX_MEMORY_MIB` か `KUMOBAD_RESERVED_MEMORY_MIB` を減らす）、または `waitMs`（CLI では `--wait-ms`）で空きを待ってください。使用中の枠の数は `kumoba capacity` で確認できます。`KUMOBAD_ADMIT_BY_MEMORY=1` のときは、新しいサンドボックスの `memoryMib` がメモリ予算の残りに収まらない場合にも同じ 429 になります。使用中のメモリと予算は `kumoba capacity` の `memoryMibInUse` と `memoryMibBudget` で確認できます。メモリを減らして作成する、大きなサンドボックスを止める、または `KUMOBAD_RESERVED_MEMORY_MIB` を減らしてください。
 
 ## macOS サンドボックスの起動で `running sandbox capacity exhausted` になる
 
