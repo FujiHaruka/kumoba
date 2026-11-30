@@ -34,6 +34,10 @@ kumobad writes `~/.kumoba/token` the first time it starts. Start it once, or set
 
 Another program uses port 7789, so kumobad couldn't serve browser links. Free the port, or choose another one: `KUMOBAD_PREVIEW_LISTEN=127.0.0.1:7790 kumobad`. kumobad also logs `listen_skipped` when port 7788 is taken; the CLI and SDK keep working through the socket.
 
+## kumobad stops answering, and logs `connections_full`
+
+Every connection slot on that listener is in use: by many clients, or by shells, live views and WebSockets left open. New connections wait until one closes. Close what you no longer use, or raise kumobad's hard open-file limit (`ulimit -Hn`, or `LimitNOFILE=` under systemd), since each listener takes an eighth of it. See [Configuration](/configuration).
+
 ## `is not a loopback address, so kumobad serves it only over TLS`
 
 kumobad listens on addresses other than loopback only over TLS. Set `KUMOBAD_TLS_CERT` and `KUMOBAD_TLS_KEY`, or listen on `127.0.0.1`. See [Run sandboxes on another machine](/guide/remote-daemon).
