@@ -8,7 +8,7 @@ A sandbox has no network device of its own. Its traffic goes through a proxy in 
 | `allowlist` | Only the listed host names, `*.example.com` subdomains, IP addresses and ranges, on ports 80 and 443 or the `:port` given |
 | `blocked` | Nothing |
 
-Private, link-local and cloud metadata addresses are never reachable, whatever the mode.
+Private and IPv6 addresses are reachable only when the operator opens them, and loopback, link-local, cloud metadata and the host's own addresses never are, whatever the mode. [Always blocked](/http-api#always-blocked) lists exactly which addresses.
 
 ## Set the policy when you create a sandbox
 
@@ -25,7 +25,7 @@ kumoba create --image default --network.mode allowlist \
   --network.hosts 10.20.0.0/16,git.example.com:7999,'[2001:db8::/32]:443' -q
 ```
 
-Address and range entries match connections to an IP address; a host name is matched only by a name entry, even when it resolves into a listed range. A private range such as `10.20.0.0/16`, and any IPv6 address, is reachable only when the operator also opens it, on that port, with `KUMOBAD_ALLOW_PRIVATE_HOSTS`, and link-local, metadata and the host's own addresses never are. The CLI reads a list that starts with `[` as JSON, so pass a lone bracketed IPv6 entry as `'["[2001:db8::7]:8443"]'`. See [Allowlist entries](/http-api#allowlist-entries) for the full syntax.
+Address and range entries match connections to an IP address; a host name is matched only by a name entry, even when it resolves into a listed range. A private range such as `10.20.0.0/16`, and any IPv6 address, is reachable only when the operator also opens it, on that port, with `KUMOBAD_ALLOW_PRIVATE_HOSTS`, and the [always blocked](/http-api#always-blocked) addresses never are. Write IPv6 entries in brackets, `[2001:db8::7]` or `[2001:db8::/32]:443`. The CLI reads a list that starts with `[` as JSON, so pass a lone bracketed IPv6 entry as `'["[2001:db8::7]:8443"]'`. See [Allowlist entries](/http-api#allowlist-entries) for the full syntax.
 
 ## Change the policy of a sandbox
 
@@ -51,7 +51,7 @@ Each entry has the sandbox, host (the address, for a connection to an IP address
 
 These are daemon settings, set in kumobad's environment:
 
-- `KUMOBAD_ALLOW_PRIVATE_HOSTS=gitlab.corp.example,10.20.0.0/16,10.30.0.0/16:5432` lets sandboxes reach those private hosts and ranges, on ports 80 and 443 unless an entry adds `:port` or `:*`. IPv6 ranges (`[2600:1f18:abcd::/56]:443`) are reachable only when listed here. Loopback, link-local, metadata and the host's own addresses stay blocked.
-- `KUMOBAD_UPSTREAM_PROXY=http://proxy.corp.example:3128` sends outbound traffic through your proxy, except hosts in `KUMOBAD_NO_PROXY`.
+- `KUMOBAD_ALLOW_PRIVATE_HOSTS=gitlab.corp.example,10.20.0.0/16,10.30.0.0/16:5432` lets sandboxes reach those private hosts and ranges, on ports 80 and 443 unless an entry adds `:port` or `:*`. IPv6 ranges, always in brackets (`[2600:1f18:abcd::/56]:443`), are reachable only when listed here. The [always blocked](/http-api#always-blocked) addresses stay blocked.
+- `KUMOBAD_UPSTREAM_PROXY=http://proxy.corp.example:3128` sends outbound traffic through your proxy, except hosts in `KUMOBAD_NO_PROXY`. A host name in `KUMOBAD_ALLOW_PRIVATE_HOSTS` is reached directly, but a range there is not: connections to its addresses still go through the proxy unless `KUMOBAD_NO_PROXY` lists each exact address, since `KUMOBAD_NO_PROXY` takes names and single addresses, not ranges.
 
 See [Configuration](/configuration) for every setting.

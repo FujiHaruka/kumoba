@@ -310,14 +310,7 @@ fn parse_entry(entry: &str) -> Result<(Entry, Option<u16>)> {
         return Ok((Entry::Network(inside.parse()?), port));
     }
     if entry.matches(':').count() > 1 {
-        return Ok((
-            Entry::Network(entry.parse().map_err(|_| {
-                Error::InvalidInput(
-                    "not an IPv6 address or range; write one with a port as [address]:port".into(),
-                )
-            })?),
-            None,
-        ));
+        return Err(Error::InvalidInput(IPV6_BRACKETS.into()));
     }
     let (host, port) = match entry.split_once(':') {
         Some((host, port)) => (host, Some(entry_port(port)?)),
@@ -336,6 +329,8 @@ fn parse_entry(entry: &str) -> Result<(Entry, Option<u16>)> {
         None => (Entry::Name(name(host)?), port),
     })
 }
+
+const IPV6_BRACKETS: &str = "write an IPv6 address or range in brackets, like [2600:1f18:abcd::10]:5432 or [2600:1f18:abcd::/56]";
 
 fn numeric_host(host: &str) -> bool {
     let Ok(name) = CString::new(host) else {
@@ -634,7 +629,9 @@ fn parse_private_allow(item: &str) -> Result<PrivateAllow> {
         };
         (inside, ports)
     } else if item.matches(':').count() > 1 {
-        (item, PrivatePorts::Web)
+        return Err(Error::InvalidInput(format!(
+            "invalid KUMOBAD_ALLOW_PRIVATE_HOSTS entry {item}: {IPV6_BRACKETS}"
+        )));
     } else {
         match item.split_once(':') {
             Some((target, port)) => (target, private_ports(port).map_err(|_| invalid())?),
@@ -1611,6 +1608,8 @@ fn never_allowed_ipv4(ip: Ipv4Addr) -> bool {
         (0xc0000000, 24),
         (0xe0000000, 4),
         (0xf0000000, 4),
+        (0xa83f8110, 32),
+        (0x646464c8, 32),
     ];
     let ip = u32::from(ip);
     DENIED
@@ -1622,6 +1621,7 @@ fn never_allowed_ipv6(ip: Ipv6Addr) -> bool {
     const DENIED: &[(u128, u8)] = &[
         (0, 96),
         (0xffff << 32, 96),
+        (0xffff << 48, 96),
         (0x0064_ff9b << 96, 96),
         (0x0064_ff9b_0001 << 80, 48),
         (0x2001_0000 << 96, 32),
@@ -2548,7 +2548,7 @@ mod tests {
             ]
         );
         let ported = EgressConfig::parse(
-            "10.20.0.1/16:5432, git.corp.example:7999, 10.30.0.0/16:*, fd00:1::/32, [fd00:2::/32]:8443, [fd00:3::1]:*, ::ffff:10.0.0.0/104",
+            "10.20.0.1/16:5432, git.corp.example:7999, 10.30.0.0/16:*, [fd00:1::/32], [fd00:2::/32]:8443, [fd00:3::1]:*, [::ffff:10.0.0.0/104]",
             None,
             "",
         )
@@ -2609,6 +2609,24 @@ mod tests {
             "0x5d.0x.0x.0x1",
         ] {
             assert!(EgressConfig::parse(bad, None, "").is_err(), "{bad}");
+        }
+        for unbracketed in [
+            "2600:1f18:abcd::10:5432",
+            "2600:1f18:abcd::/56",
+            "fd00::/8",
+            "::/0",
+            "::1",
+            "::ffff:10.0.0.0/104",
+        ] {
+            let Err(Error::InvalidInput(message)) = EgressConfig::parse(unbracketed, None, "")
+            else {
+                panic!("{unbracketed} must need brackets");
+            };
+            assert!(
+                message.contains("[2600:1f18:abcd::10]:5432")
+                    && message.contains("[2600:1f18:abcd::/56]"),
+                "{message}"
+            );
         }
 
         let proxy = config.upstream_proxy.as_ref().unwrap();
@@ -2805,7 +2823,7 @@ mod tests {
             "203.0.113.7",
             "*.example.com:8443",
             "[2001:db8::/32]:443",
-            "2001:db8:1::1",
+            "[2001:db8:1::1]",
             "API.example.net.",
             "*.example.org",
             "198.51.100.0/24:8080",
@@ -2862,13 +2880,13 @@ mod tests {
                 .unwrap()
                 .allows_address(address("[2001:db8::1]:443"))
         );
-        let ipv6_only = HttpConnectPolicy::allowlist(["::/0", "[::ffff:0:0/96]:8443"]).unwrap();
+        let ipv6_only = HttpConnectPolicy::allowlist(["[::/0]", "[::ffff:0:0/96]:8443"]).unwrap();
         assert!(!ipv6_only.allows_address(address("[::ffff:8.8.8.8]:443")));
         assert!(!ipv6_only.allows_address(address("8.8.8.8:443")));
         assert!(ipv6_only.allows_address(address("8.8.8.8:8443")));
         assert!(ipv6_only.allows_address(address("[2606:4700::1111]:80")));
         assert_eq!(
-            HttpConnectPolicy::allowlist(["::ffff:10.0.0.0/104", "[::ffff:203.0.113.7]:443"])
+            HttpConnectPolicy::allowlist(["[::ffff:10.0.0.0/104]", "[::ffff:203.0.113.7]:443"])
                 .unwrap(),
             HttpConnectPolicy::allowlist(["10.0.0.0/8", "203.0.113.7:443"]).unwrap()
         );
@@ -2918,6 +2936,13 @@ mod tests {
             "*.example.com:0",
             "user@example.com",
             "example.com/path",
+            "2600:1f18:abcd::10:5432",
+            "2600:1f18:abcd::/56",
+            "::/0",
+            "::1",
+            "2001:db8:1::1",
+            "::ffff:10.0.0.0/104",
+            "[2001:db8::/129]",
         ] {
             let error = HttpConnectPolicy::allowlist([entry]).unwrap_err();
             let Error::InvalidInput(message) = error else {
@@ -2937,6 +2962,41 @@ mod tests {
             .collect();
         assert!(HttpConnectPolicy::allowlist(&ranges).is_err());
         assert!(HttpConnectPolicy::allowlist(&ranges[..128]).is_ok());
+    }
+
+    #[test]
+    fn ipv6_entries_need_brackets_with_or_without_a_port() {
+        for entry in [
+            "2600:1f18:abcd::10:5432",
+            "2600:1f18:abcd::10",
+            "2600:1f18:abcd::/56",
+            "::/0",
+        ] {
+            let Err(Error::InvalidInput(message)) = HttpConnectPolicy::allowlist([entry]) else {
+                panic!("{entry} must need brackets");
+            };
+            assert!(
+                message.contains("[2600:1f18:abcd::10]:5432")
+                    && message.contains("[2600:1f18:abcd::/56]"),
+                "{message}"
+            );
+        }
+        let policy = HttpConnectPolicy::allowlist([
+            "[2600:1f18:abcd::10]:5432",
+            "[2600:1f18:beef::/48]",
+            "[::/0]:8443",
+        ])
+        .unwrap();
+        for (target, allowed) in [
+            ("[2600:1f18:abcd::10]:5432", true),
+            ("[2600:1f18:abcd::10]:443", false),
+            ("[2600:1f18:beef::7]:443", true),
+            ("[2600:1f18:beef::7]:5432", false),
+            ("[2a00:1450::1]:8443", true),
+            ("93.184.216.34:8443", false),
+        ] {
+            assert_eq!(policy.allows_address(address(target)), allowed, "{target}");
+        }
     }
 
     #[test]
@@ -3024,6 +3084,12 @@ mod tests {
             "2001::a9fe:a9fe",
             "2606:4700::6810:84e5",
             "::ffff:93.184.216.40",
+            "168.63.129.16",
+            "100.100.100.200",
+            "::ffff:168.63.129.16",
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:5db8:d822",
+            "::ffff:0:0",
         ];
         for blocked in never.iter().chain(&[
             "10.20.1.5",
@@ -3057,7 +3123,7 @@ mod tests {
         assert!(permitted("10.20.1.5", None, 5432, &everything));
 
         let intranet = EgressConfig::parse(
-            "10.20.0.0/16,10.30.0.0/16:5432,10.40.0.0/16:*,gitlab.corp.example,git.corp.example:7999,2600:1f18:abcd::/56,[2600:1f18:beef::/48]:*",
+            "10.20.0.0/16,10.30.0.0/16:5432,10.40.0.0/16:*,gitlab.corp.example,git.corp.example:7999,[2600:1f18:abcd::/56],[2600:1f18:beef::/48]:*",
             None,
             "",
         )
@@ -3299,7 +3365,7 @@ mod tests {
         );
         let policy = HttpConnectPolicy::allowlist([
             "0.0.0.0/0",
-            "::/0",
+            "[::/0]",
             "private.ranges.example",
             "public.ranges.example",
         ])
@@ -3370,13 +3436,13 @@ mod tests {
             "10.0.0.0/8",
             "10.40.0.0/16:22",
             "[::/0]:22",
-            "::/0",
+            "[::/0]",
             "db.operator.example:5432",
             "wide.operator.example:22",
         ])
         .unwrap();
         let config = EgressConfig::parse(
-            "10.20.0.0/16,10.30.0.0/16:5432,10.40.0.0/16:*,2600:1f18:abcd::/56,[2600:1f18:beef::/48]:*",
+            "10.20.0.0/16,10.30.0.0/16:5432,10.40.0.0/16:*,[2600:1f18:abcd::/56],[2600:1f18:beef::/48]:*",
             None,
             "",
         )
@@ -3398,6 +3464,69 @@ mod tests {
         }
         assert_eq!(accepted.load(Ordering::SeqCst), 6);
         broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloud_metadata_addresses_stay_blocked_by_name_and_in_open_mode() {
+        let (upstream, accepted) = world_server().await;
+        let _dial = TestDial::new(
+            &[
+                "168.63.129.16:443",
+                "168.63.129.16:80",
+                "100.100.100.200:443",
+                "100.100.100.200:80",
+            ],
+            upstream,
+        );
+        let _wire = TestDns::new(
+            "wire.meta.example",
+            Some(vec![Ipv4Addr::new(168, 63, 129, 16)]),
+        );
+        let _ali = TestDns::new(
+            "ali.meta.example",
+            Some(vec![Ipv4Addr::new(100, 100, 100, 200)]),
+        );
+        let operator = || EgressConfig::parse("100.64.0.0/10:*,168.63.0.0/16:*", None, "").unwrap();
+        let (mut open, open_directory, _) =
+            broker_with(HttpConnectPolicy::public_web(), operator()).await;
+        let open_path = open_directory.path().join("egress.sock");
+        for target in ["wire.meta.example:443", "ali.meta.example:443"] {
+            assert_eq!(ask(&open_path, target).await, 403, "{target}");
+        }
+        for name in ["wire.meta.example", "ali.meta.example"] {
+            let mut client = UnixStream::connect(&open_path).await.unwrap();
+            client
+                .write_all(
+                    format!("GET http://{name}/ HTTP/1.1\r\nHost: {name}\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut status = [0u8; 12];
+            timeout(Duration::from_secs(2), client.read_exact(&mut status))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&status, b"HTTP/1.1 403", "{name}");
+        }
+        open.shutdown().await.unwrap();
+        let (mut listed, listed_directory, _) = broker_with(
+            HttpConnectPolicy::allowlist(["0.0.0.0/0", "wire.meta.example", "ali.meta.example"])
+                .unwrap(),
+            operator(),
+        )
+        .await;
+        let listed_path = listed_directory.path().join("egress.sock");
+        for target in [
+            "168.63.129.16:443",
+            "100.100.100.200:443",
+            "[::ffff:168.63.129.16]:443",
+            "wire.meta.example:443",
+            "ali.meta.example:443",
+        ] {
+            assert_eq!(ask(&listed_path, target).await, 403, "{target}");
+        }
+        listed.shutdown().await.unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
