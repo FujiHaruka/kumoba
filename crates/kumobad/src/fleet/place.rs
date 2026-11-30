@@ -137,6 +137,22 @@ async fn try_host(
         Err(error) => return Ok(Tried::Unavailable(error)),
     };
     let status = response.status().as_u16();
+    if status == 503 {
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map(http_body_util::Collected::to_bytes)
+            .unwrap_or_default();
+        let why = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| value["message"].as_str().map(str::to_string))
+            .unwrap_or_else(|| "it answered 503".into());
+        return Ok(Tried::Unavailable(super::upstream::unavailable(
+            &host.record.host_id,
+            &why,
+        )));
+    }
     if status == 429 || status == 409 {
         let (parts, body) = response.into_parts();
         let bytes = body

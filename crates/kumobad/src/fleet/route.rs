@@ -80,10 +80,23 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         Operation::Capacity => Ok(super::merge::capacity(fleet).await),
         Operation::List => super::merge::list(fleet, &request).await,
         Operation::AccessLog => super::merge::access_log(fleet, &request).await,
+        Operation::Events => super::merge::events(fleet, &request).await,
         Operation::DeleteSecrets => super::merge::delete_secrets(fleet, request).await,
         Operation::Create => super::place::create(fleet, request, false).await,
         Operation::Run => super::place::create(fleet, request, true).await,
-        operation => forward(fleet, request, operation, &id).await,
+        operation @ (Operation::Get
+        | Operation::Update
+        | Operation::Delete
+        | Operation::Start
+        | Operation::Stop
+        | Operation::SetSecrets
+        | Operation::Expose
+        | Operation::Desktop
+        | Operation::Exec
+        | Operation::Shell
+        | Operation::ReadFile
+        | Operation::WriteFile
+        | Operation::ListFiles) => forward(fleet, request, operation, &id).await,
     }
 }
 

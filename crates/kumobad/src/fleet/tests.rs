@@ -1002,6 +1002,10 @@ async fn a_shell_is_forwarded_as_an_upgrade() {
 }
 
 async fn old_host(info: Option<Value>) -> (PathBuf, tempfile::TempDir) {
+    fake_host(info, 404).await
+}
+
+async fn fake_host(info: Option<Value>, create_status: u16) -> (PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("old.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -1009,8 +1013,8 @@ async fn old_host(info: Option<Value>) -> (PathBuf, tempfile::TempDir) {
         while let Ok((stream, _)) = listener.accept().await {
             let info = info.clone();
             tokio::spawn(async move {
-                let service =
-                    hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+                let service = hyper::service::service_fn(
+                    move |request: Request<hyper::body::Incoming>| {
                         let info = info.clone();
                         async move {
                             let (status, body) = match (request.uri().path(), &info) {
@@ -1019,6 +1023,10 @@ async fn old_host(info: Option<Value>) -> (PathBuf, tempfile::TempDir) {
                                     (200, json!({"running": 0, "maxRunning": 4}))
                                 }
                                 ("/v1/info", Some(info)) => (200, info.clone()),
+                                ("/v1/sandboxes", _) => (
+                                    create_status,
+                                    json!({"error": "unavailable", "message": "kumobad is shutting down"}),
+                                ),
                                 _ => (
                                     404,
                                     json!({"error": "not_found", "message": "route not found"}),
@@ -1028,7 +1036,8 @@ async fn old_host(info: Option<Value>) -> (PathBuf, tempfile::TempDir) {
                                 .status(status)
                                 .body(Full::new(Bytes::from(body.to_string())))
                         }
-                    });
+                    },
+                );
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                     .await;
@@ -1090,4 +1099,98 @@ async fn hosts_outside_the_version_window_are_refused_with_the_versions() {
         )
         .await;
     assert_eq!(status, 503, "a refused host took a placement");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_shutting_down_sends_the_create_to_the_next() {
+    let (socket, _dir) = fake_host(
+        Some(json!({
+            "hostId": "closing", "version": super::health::VERSION,
+            "images": [{"name": "default"}], "labels": {}, "draining": false
+        })),
+        503,
+    )
+    .await;
+    let kept = TestHost::new(1, &[]).await;
+    let closing = NewHost {
+        host_id: "closing".into(),
+        url: format!("unix://{}", socket.display()),
+        preview_url: None,
+        labels: BTreeMap::new(),
+        credentials: Credentials {
+            token: "t".into(),
+            ..Credentials::default()
+        },
+    };
+    let mut fleet = TestFleet::new(&[closing, kept.new_host(None)]).await;
+    let (_, _, hosts) = fleet.call("GET", "/v1/fleet/hosts", Value::Null).await;
+    assert_eq!(hosts["hosts"][0]["state"], "active", "{hosts}");
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    assert!(created["id"].as_str().unwrap().starts_with(&kept.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_event_feed_reads_every_host_with_one_cursor() {
+    let first = TestHost::new(1, &[]).await;
+    let second = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let mut created = Vec::new();
+    for host in [&first, &second] {
+        let summary = host
+            .service
+            .create(serde_json::from_str(STOPPED).unwrap(), false)
+            .await
+            .unwrap();
+        created.push(format!("{}.{}", host.id, summary.meta.id));
+    }
+    let (status, _, page) = fleet.call("GET", "/v1/events", Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    let mut seen: Vec<String> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["sandboxId"].as_str().unwrap().to_string())
+        .collect();
+    seen.sort();
+    created.sort();
+    assert_eq!(seen, created);
+    let cursor = page["nextCursor"].as_str().unwrap().to_string();
+    let (_, _, idle) = fleet
+        .call("GET", &format!("/v1/events?cursor={cursor}"), Value::Null)
+        .await;
+    assert_eq!(idle["events"], json!([]));
+    assert_eq!(
+        idle["nextCursor"],
+        cursor.as_str(),
+        "an idle page keeps the cursor"
+    );
+    let summary = second
+        .service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    first.stop();
+    let (_, _, next) = fleet
+        .call("GET", &format!("/v1/events?cursor={cursor}"), Value::Null)
+        .await;
+    let ids: Vec<&str> = next["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["sandboxId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [format!("{}.{}", second.id, summary.meta.id)]);
+    assert_eq!(next["unavailableHosts"], json!([first.id]));
+    let positions = super::merge::positions(next["nextCursor"].as_str().unwrap());
+    assert!(
+        positions.contains_key(&first.id),
+        "the lost host's position was dropped, so its events would replay from the start"
+    );
 }

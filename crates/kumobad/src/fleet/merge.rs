@@ -171,7 +171,7 @@ pub async fn list(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Respo
     Ok(json_response(200, reply))
 }
 
-type Positions = BTreeMap<String, Option<String>>;
+pub type Positions = BTreeMap<String, Option<String>>;
 
 fn read_cursor(text: &str) -> ApiResult<Positions> {
     URL_SAFE_NO_PAD
@@ -179,6 +179,11 @@ fn read_cursor(text: &str) -> ApiResult<Positions> {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or_else(|| ApiError::bad_request("invalid cursor"))
+}
+
+#[cfg(test)]
+pub fn positions(text: &str) -> Positions {
+    read_cursor(text).unwrap()
 }
 
 fn write_cursor(positions: &Positions) -> String {
@@ -257,6 +262,90 @@ pub async fn access_log(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult
     });
     if !unavailable.is_empty() {
         reply["unavailableHosts"] = unavailable.into();
+    }
+    Ok(json_response(200, reply))
+}
+
+pub async fn events(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Response<Body>> {
+    let params = query(request);
+    let previous = optional_param(&params, "cursor")
+        .map(|text| read_cursor(&text))
+        .transpose()?
+        .unwrap_or_default();
+    let limit: Vec<(String, String)> = params
+        .iter()
+        .filter(|(key, _)| key == "limit")
+        .cloned()
+        .collect();
+    let starting = previous.clone();
+    let answers = each(
+        fleet,
+        fleet.registry.hosts().to_vec(),
+        move |host, after| {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            for (key, value) in &limit {
+                query.append_pair(key, value);
+            }
+            if let Some(Some(cursor)) = starting.get(&host.record.host_id) {
+                query.append_pair("cursor", cursor);
+            }
+            let path = format!("/v1/events?{}", query.finish());
+            Box::pin(async move { get(&host, after, &path).await })
+        },
+    )
+    .await;
+    let mut positions = Positions::new();
+    let mut events = Vec::new();
+    let mut truncated = false;
+    let mut reset = Vec::new();
+    let mut gap = Vec::new();
+    let mut unavailable = Vec::new();
+    for (host, answer) in answers {
+        let host_id = host.record.host_id.clone();
+        match answer {
+            Ok(page) => {
+                for mut event in page["events"].as_array().cloned().unwrap_or_default() {
+                    route::tag(&host_id, &mut event, "sandboxId");
+                    events.push(event);
+                }
+                truncated |= page["truncated"].as_bool().unwrap_or(false);
+                if page["reset"] == true {
+                    reset.push(host_id.clone());
+                }
+                if page["gap"] == true {
+                    gap.push(host_id.clone());
+                }
+                let next = page["nextCursor"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| previous.get(&host_id).cloned().flatten());
+                if next.is_some() {
+                    positions.insert(host_id, next);
+                }
+            }
+            Err(_) => {
+                if let Some(position) = previous.get(&host_id) {
+                    positions.insert(host_id.clone(), position.clone());
+                }
+                unavailable.push(host_id);
+            }
+        }
+    }
+    let mut reply = json!({
+        "events": events,
+        "truncated": truncated,
+        "nextCursor": (!positions.is_empty()).then(|| write_cursor(&positions)),
+        "reset": !reset.is_empty(),
+        "gap": !gap.is_empty(),
+    });
+    for (field, hosts) in [
+        ("resetHosts", reset),
+        ("gapHosts", gap),
+        ("unavailableHosts", unavailable),
+    ] {
+        if !hosts.is_empty() {
+            reply[field] = hosts.into();
+        }
     }
     Ok(json_response(200, reply))
 }

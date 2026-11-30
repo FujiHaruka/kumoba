@@ -94,5 +94,5 @@ d371e8385e751d26 https://host-a.example.com:7788: active tls version=0.10.0 gues
 
 - サンドボックスIDは`<hostId>.<sandboxId>`です。
 - プレビューのパスは`/v1/preview/<hostId>/<token>/...`です。`expose`と`desktop`のリンクはフリートのプレビューリスナーを指し、フリートがWebSocketも含めてホストへ転送します。
-- `GET /v1/capacity`はホストの合計と、`hosts`にホストごとの値を返します。`GET /v1/sandboxes`と`GET /v1/access-log`はすべてのホストをまとめ、応えなかったホストを`unavailableHosts`に示します。
+- `GET /v1/capacity`はホストの合計と、`hosts`にホストごとの値を返します。`GET /v1/sandboxes`、`GET /v1/events`、`GET /v1/access-log`はすべてのホストをまとめ、応えなかったホストを`unavailableHosts`に示します。イベントフィードとアクセスログはホストごとに、各ホストの記録順で返され、1つのカーソルが全ホストの位置を持ちます。
 - `GET /v1/info`、`POST /v1/drain`、`DELETE /v1/drain`は400を返します。ホストは`GET /v1/fleet/hosts`で読み、`kumobad fleet drain`でドレインします。
