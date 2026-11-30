@@ -22,10 +22,10 @@ mod snapshot_image;
 pub use snapshot_image::{SnapshotImage, SnapshotImageInfo};
 
 pub use config::{
-    AccessSink, Command, ExecOutput, ExecSummary, GuestPath, Network, RuntimeConfig, SandboxConfig,
-    SandboxId, State, StopOutcome, Termination,
+    AccessSink, Command, ExecOutput, ExecSummary, GuestPath, Network, RuntimeConfig,
+    SANDBOX_MEMORY_MIB, SandboxConfig, SandboxId, State, StopOutcome, Termination,
 };
-pub use runtime::{Capacity, Reservation, Runtime, Snapshot};
+pub use runtime::{Capacity, MAX_RUNNING_LIMIT, Reservation, Runtime, Snapshot};
 pub use session::{Sandbox, Tunnel};
 
 pub type Result<T> = std::result::Result<T, Error>;

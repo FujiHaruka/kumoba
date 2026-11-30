@@ -51,6 +51,15 @@ impl Daemon {
     }
 
     pub async fn service(&self, runtime: Runtime) -> Arc<Service> {
+        self.service_limited_by(runtime, crate::max_running::Source::Fixed)
+            .await
+    }
+
+    pub async fn service_limited_by(
+        &self,
+        runtime: Runtime,
+        max_running_source: crate::max_running::Source,
+    ) -> Arc<Service> {
         let (_, access) = tokio::sync::mpsc::channel(1);
         Service::open(
             runtime,
@@ -59,6 +68,7 @@ impl Daemon {
                 state_dir: self.root.path().join("state"),
                 images: BTreeMap::from([("default".to_string(), self.image())]),
                 view: self.root.path().join("kumoba-view"),
+                max_running_source,
             },
             access,
             DroppedRecords::default(),
