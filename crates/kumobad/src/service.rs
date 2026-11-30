@@ -292,7 +292,7 @@ pub struct Service {
     public_url: std::sync::RwLock<Option<String>>,
     entries: RwLock<HashMap<String, Arc<Entry>>>,
     host_id: String,
-    digests: Arc<crate::host::ImageDigests>,
+    digests: crate::host::ImageDigests,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
 }

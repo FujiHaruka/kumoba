@@ -280,7 +280,7 @@ fn options() -> Result<Options, String> {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(4),
-        labels: host::parse_labels(&std::env::var("KUMOBAD_HOST_LABELS").unwrap_or_default())?,
+        labels: host::host_labels(std::env::var_os("KUMOBAD_HOST_LABELS"))?,
     })
 }
 
