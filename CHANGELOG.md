@@ -6,12 +6,15 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- `KUMOBAD_MAX_RUNNING=auto` sizes the running limit from memory: the host's memory, less `KUMOBAD_RESERVED_MEMORY_MIB` (default 2048), divided by `KUMOBAD_SANDBOX_MEMORY_MIB` (default 4096), at least 1. On Linux a lower cgroup memory limit on kumobad, such as systemd `MemoryMax=`, counts instead. `GET /v1/capacity` and `kumoba.capacity()` in the TypeScript SDK report how the limit was derived in `maxRunningSource`, and the `ready` log line carries both.
+- Rust crate: `MAX_RUNNING_LIMIT` (1024) and `SANDBOX_MEMORY_MIB` (256..=16384) export the bounds `RuntimeConfig::max_running` and `SandboxConfig::memory_mib` are checked against.
 - `GET /v1/events` (`kumoba events`, `kumoba.events()` in the TypeScript SDK) is a feed of every sandbox being created, started, stopped and deleted, oldest first, each with its exact time, sandbox id and labels. A stop says why: `api`, `auto_stop`, `guest_exit`, `crash` or `shutdown`. Pass `nextCursor` back as `cursor` to read on; it stays valid across restarts, and a page with nothing new returns the cursor you sent. kumobad keeps 72 hours of events, those of deleted sandboxes included, so a sandbox removed by `autoDeleteMinutes: 0` keeps its times. On SIGTERM every running sandbox gets a `stopped` event with reason `shutdown`, and one that was running when kumobad died gets `crash` when it starts again.
 - The sandbox summary has `startedAtMs` and, while it is stopped, `stoppedAtMs`. kumobad saves both with the sandbox, so a restart keeps the real stop time. In the TypeScript SDK they are `info.startedAt` and `info.stoppedAt`.
 - Rust crate: `RuntimeConfig::exit_sink` is called the moment a sandbox's VM process exits, and `Sandbox::take_exit` returns that exit's time and status (`VmExit`).
 
 ### Changed
 
+- kumobad refuses to start when `KUMOBAD_MAX_RUNNING` is neither a whole number from 1 to 1024 nor `auto`, or when `KUMOBAD_RESERVED_MEMORY_MIB` is not a whole number of MiB or `KUMOBAD_SANDBOX_MEMORY_MIB` is not one from 256 to 16384, instead of silently running 4 sandboxes.
 - A sandbox whose guest shuts down or crashes on its own is recorded as stopped at the moment its VM exits, where kumobad noticed it up to 30 seconds later.
 
 ## [0.9.0] - 2026-11-30

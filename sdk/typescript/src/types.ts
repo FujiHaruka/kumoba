@@ -67,9 +67,20 @@ export type CreateOptions = CallOptions & {
   waitMs?: number;
 };
 
+export type MaxRunningSource =
+  | { mode: "fixed" }
+  | {
+      mode: "auto";
+      hostMemoryMib: number;
+      memoryFrom: "host" | "cgroup";
+      reservedMib: number;
+      sandboxMib: number;
+    };
+
 export type Capacity = {
   running: number;
   maxRunning: number;
+  maxRunningSource?: MaxRunningSource | undefined;
   macosRunning?: number | undefined;
   macosMaxRunning?: number | undefined;
 };
