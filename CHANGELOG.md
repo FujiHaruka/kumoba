@@ -4,11 +4,23 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+Upgrade notes: an allowlist entry can now name any port, so `0.0.0.0/0:25` lets a sandbox reach port 25 on every public IPv4 address; check who may set network policies. `KUMOBAD_ALLOW_PRIVATE_HOSTS` entries without a port open ports 80 and 443 only, also for a name that resolves into them; add `:port` or `:*` to an entry to open more. In the Rust crate, `PrivateAllow` variants now carry a `PrivatePorts`, and a policy endpoint on another port no longer reaches an operator-opened host unless the entry opens that port. Before going back to 0.10.0, delete the sandboxes whose allowlist uses address entries or `*.domain:port`, or set their network to an allowlist of plain names, `open` or `blocked`: 0.10.0 can't read those policies and kumobad fails to start.
+
 ### Added
 
 - `PATCH /v1/sandboxes/{id}` (`kumoba update`, `sandbox.update()`) changes the network of a started sandbox without stopping it. The new policy is in force when the call answers: new connections follow it, the access log records decisions under it, and open connections it no longer allows are closed. `open`, `allowlist` and `blocked` can be switched while started, except that a sandbox started with `blocked` has no egress proxy and answers 409 `conflict` until it is stopped and started. Rust crate: `Sandbox::set_network` works on a running sandbox, and a new error, `Error::NetworkOff`, reports that case.
 
-- A sandbox allowlist takes IPv4 and IPv6 addresses and CIDR ranges (`203.0.113.7`, `10.20.0.0/16`, `2001:db8::/32`) and a port on any entry (`git.example.com:7999`, `*.example.com:8443`, `10.20.0.0/16:8443`, `[2001:db8::7]:8443`); an entry without a port still means 80 and 443. Address entries match connections the guest makes to an IP address; a name is matched only by name entries, so kumobad still looks up only names the allowlist lists. Private, link-local, metadata and the host's own addresses stay blocked unless `KUMOBAD_ALLOW_PRIVATE_HOSTS` opens them, so an entry like `0.0.0.0/0` reaches public addresses only. A bad entry is 400 `invalid_request` naming it, and the access log records the address as the host for these connections. Rust crate: `HttpConnectPolicy::allowlist` parses these entries.
+- A sandbox allowlist takes IPv4 and IPv6 addresses and CIDR ranges (`203.0.113.7`, `10.20.0.0/16`, `2001:db8::/32`) and a port on any entry (`git.example.com:7999`, `*.example.com:8443`, `10.20.0.0/16:8443`, `[2001:db8::7]:8443`); an entry without a port still means 80 and 443. Address entries match connections the guest makes to an IP address; a name is matched only by name entries, so kumobad still looks up only names the allowlist lists. Private addresses and every IPv6 address stay blocked unless `KUMOBAD_ALLOW_PRIVATE_HOSTS` opens them, and link-local, metadata and the host's own addresses always do, so an entry like `0.0.0.0/0` reaches public IPv4 addresses only. A bad entry is 400 `invalid_request` naming it, and the access log records the address as the host for these connections. Rust crate: `HttpConnectPolicy::allowlist` parses these entries.
+- `KUMOBAD_ALLOW_PRIVATE_HOSTS` takes IPv6 ranges and a port on an entry (`10.20.0.0/16:5432`, `git.corp.example:7999`, `[2600:1f18:abcd::/56]:*`).
+- Every log line kumobad and `kumobad fleet` write to stderr has a `level`: `error` when kumobad failed to do something, `warn` when it carries on but something needs a look (such as `token_file_readable`, `max_running_short_of_memory` and `tls_refused`), and `info` for routine lines such as `ready`, `drain` and `auto_stop`. A line with an `error` is never `info`. A supervisor can now tell a failure from routine output. See "Log lines" in the configuration guide.
+
+### Changed
+
+- When `kumobad fleet` cannot start, it logs the reason as a `fatal` JSON line, as kumobad does, instead of plain text. The `drain` line now goes through the same writer as every other line, so a closed stderr no longer makes a drain panic.
+
+### Fixed
+
+- A host name made of hexadecimal labels with nothing after `0x`, such as `0x5d.0x.0x.0x1`, is refused like other numeric addresses instead of being looked up, in allowlists, `KUMOBAD_ALLOW_PRIVATE_HOSTS` and `open` mode.
 
 ## [0.10.0] - 2026-11-30
 

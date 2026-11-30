@@ -79,6 +79,7 @@ impl EgressEndpoint {
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
             })
+            || numeric_host(host)
         {
             return Err(Error::InvalidInput(
                 "egress requires an ASCII DNS hostname and a nonzero port".into(),
@@ -138,7 +139,7 @@ fn high_bits(bits: u128, width: u32, prefix: u8) -> u128 {
 }
 
 impl IpNetwork {
-    pub(crate) fn new(address: IpAddr, prefix: u8) -> Result<Self> {
+    fn masked(address: IpAddr, prefix: u8) -> Result<(Self, IpAddr)> {
         let (address, prefix) = match address {
             IpAddr::V6(v6) if prefix >= 96 && v6.to_ipv4_mapped().is_some() => {
                 (canonical_ip(address), prefix - 96)
@@ -153,18 +154,42 @@ impl IpNetwork {
             )));
         }
         let shift = width - u32::from(prefix);
-        if shift < 128 && (bits >> shift) << shift != bits || shift >= 128 && bits != 0 {
+        let network = if shift >= 128 {
+            0
+        } else {
+            (bits >> shift) << shift
+        };
+        let network = match address {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from(
+                u32::try_from(network).map_err(|_| Error::InvalidInput("invalid IPv4".into()))?,
+            )),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(network)),
+        };
+        Ok((
+            Self {
+                address: network,
+                prefix,
+            },
+            address,
+        ))
+    }
+
+    pub(crate) fn new(address: IpAddr, prefix: u8) -> Result<Self> {
+        let (network, address) = Self::masked(address, prefix)?;
+        if network.address != address {
             return Err(Error::InvalidInput(format!(
-                "{address}/{prefix} has bits set past its prefix length"
+                "{address}/{} has bits set past its prefix length",
+                network.prefix
             )));
         }
-        Ok(Self { address, prefix })
+        Ok(network)
     }
 
     pub(crate) fn contains(&self, ip: IpAddr) -> bool {
         let (network, width) = ip_bits(self.address);
         let (ip, ip_width) = ip_bits(canonical_ip(ip));
         width == ip_width
+            && u32::from(self.prefix) <= width
             && high_bits(network, width, self.prefix) == high_bits(ip, width, self.prefix)
     }
 }
@@ -312,6 +337,28 @@ fn parse_entry(entry: &str) -> Result<(Entry, Option<u16>)> {
     })
 }
 
+fn numeric_host(host: &str) -> bool {
+    let Ok(name) = CString::new(host) else {
+        return true;
+    };
+    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
+    hints.ai_flags = libc::AI_NUMERICHOST;
+    hints.ai_family = libc::AF_UNSPEC;
+    let mut addresses = std::ptr::null_mut();
+    let code = unsafe {
+        libc::getaddrinfo(
+            name.as_ptr(),
+            std::ptr::null(),
+            &raw const hints,
+            &raw mut addresses,
+        )
+    };
+    if code == 0 {
+        unsafe { libc::freeaddrinfo(addresses) };
+    }
+    code == 0
+}
+
 fn numeric_ipv4_name(host: &str) -> bool {
     let mut labels = host.split('.');
     labels.clone().count() <= 4
@@ -320,7 +367,7 @@ fn numeric_ipv4_name(host: &str) -> bool {
                 .strip_prefix("0x")
                 .or_else(|| label.strip_prefix("0X"))
             {
-                !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                hex.bytes().all(|byte| byte.is_ascii_hexdigit())
             } else {
                 !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit())
             }
@@ -534,10 +581,98 @@ fn reason(error: Error) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivatePorts {
+    Web,
+    One(u16),
+    Any,
+}
+
+impl PrivatePorts {
+    fn allows(self, port: u16) -> bool {
+        match self {
+            Self::Web => matches!(port, 80 | 443),
+            Self::One(allowed) => allowed == port,
+            Self::Any => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrivateAllow {
-    Host(String),
-    Cidr(Ipv4Addr, u8),
+    Host {
+        pattern: String,
+        ports: PrivatePorts,
+    },
+    Cidr {
+        network: IpAddr,
+        prefix: u8,
+        ports: PrivatePorts,
+    },
+}
+
+fn private_ports(text: &str) -> Result<PrivatePorts> {
+    if text == "*" {
+        Ok(PrivatePorts::Any)
+    } else {
+        entry_port(text).map(PrivatePorts::One)
+    }
+}
+
+fn parse_private_allow(item: &str) -> Result<PrivateAllow> {
+    let invalid =
+        || Error::InvalidInput(format!("invalid KUMOBAD_ALLOW_PRIVATE_HOSTS entry {item}"));
+    let (target, ports) = if let Some(rest) = item.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']').ok_or_else(invalid)?;
+        if !inside.contains(':') {
+            return Err(invalid());
+        }
+        let ports = match after {
+            "" => PrivatePorts::Web,
+            after => private_ports(after.strip_prefix(':').ok_or_else(invalid)?)
+                .map_err(|_| invalid())?,
+        };
+        (inside, ports)
+    } else if item.matches(':').count() > 1 {
+        (item, PrivatePorts::Web)
+    } else {
+        match item.split_once(':') {
+            Some((target, port)) => (target, private_ports(port).map_err(|_| invalid())?),
+            None => (item, PrivatePorts::Web),
+        }
+    };
+    if target.contains('/') || target.parse::<IpAddr>().is_ok() {
+        let (address, prefix) = match target.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (target, None),
+        };
+        let address: IpAddr = address.parse().map_err(|_| invalid())?;
+        let prefix = match prefix {
+            None => match address {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            },
+            Some(prefix)
+                if !prefix.is_empty()
+                    && prefix.len() <= 3
+                    && prefix.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                prefix.parse().map_err(|_| invalid())?
+            }
+            Some(_) => return Err(invalid()),
+        };
+        let (network, _) = IpNetwork::masked(address, prefix).map_err(|_| invalid())?;
+        return Ok(PrivateAllow::Cidr {
+            network: network.address,
+            prefix: network.prefix,
+            ports,
+        });
+    }
+    EgressEndpoint::new(target, 443).map_err(|_| invalid())?;
+    Ok(PrivateAllow::Host {
+        pattern: target.to_ascii_lowercase(),
+        ports,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -603,46 +738,19 @@ fn host_matches(pattern: &str, host: &str) -> bool {
     !pattern.is_empty() && (host == pattern || host.ends_with(&format!(".{pattern}")))
 }
 
-fn cidr_contains(network: Ipv4Addr, prefix: u8, ip: Ipv4Addr) -> bool {
-    let mask = if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - u32::from(prefix))
-    };
-    u32::from(ip) & mask == u32::from(network) & mask
-}
-
 impl EgressConfig {
     pub fn parse(
         private_allow: &str,
         upstream_proxy: Option<&str>,
         no_proxy: &str,
     ) -> Result<Self> {
-        let mut allow = Vec::new();
-        for item in private_allow
-            .split(',')
-            .map(str::trim)
-            .filter(|item| !item.is_empty())
-        {
-            if let Some((network, prefix)) = item.split_once('/') {
-                let network: Ipv4Addr = network
-                    .parse()
-                    .map_err(|_| Error::InvalidInput(format!("invalid CIDR {item}")))?;
-                let prefix: u8 = prefix
-                    .parse()
-                    .ok()
-                    .filter(|prefix| *prefix <= 32)
-                    .ok_or_else(|| Error::InvalidInput(format!("invalid CIDR {item}")))?;
-                allow.push(PrivateAllow::Cidr(network, prefix));
-            } else if let Ok(ip) = item.parse::<Ipv4Addr>() {
-                allow.push(PrivateAllow::Cidr(ip, 32));
-            } else {
-                EgressEndpoint::new(item, 443)?;
-                allow.push(PrivateAllow::Host(item.to_ascii_lowercase()));
-            }
-        }
         Ok(Self {
-            private_allow: allow,
+            private_allow: private_allow
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(parse_private_allow)
+                .collect::<Result<_>>()?,
             upstream_proxy: upstream_proxy
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
@@ -664,8 +772,8 @@ impl EgressConfig {
             .iter()
             .any(|pattern| host_matches(pattern, host))
             || self.private_allow.iter().any(|allow| match allow {
-                PrivateAllow::Host(pattern) => host_matches(pattern, host),
-                PrivateAllow::Cidr(..) => false,
+                PrivateAllow::Host { pattern, .. } => host_matches(pattern, host),
+                PrivateAllow::Cidr { .. } => false,
             });
         (!bypass).then_some(proxy)
     }
@@ -680,10 +788,23 @@ impl EgressConfig {
         (!bypass).then_some(proxy)
     }
 
-    pub(crate) fn private_allowed(&self, host: Option<&str>, ip: Ipv4Addr) -> bool {
+    pub(crate) fn private_allowed(&self, host: Option<&str>, ip: IpAddr, port: u16) -> bool {
         self.private_allow.iter().any(|allow| match allow {
-            PrivateAllow::Host(pattern) => host.is_some_and(|host| host_matches(pattern, host)),
-            PrivateAllow::Cidr(network, prefix) => cidr_contains(*network, *prefix, ip),
+            PrivateAllow::Host { pattern, ports } => {
+                ports.allows(port) && host.is_some_and(|host| host_matches(pattern, host))
+            }
+            PrivateAllow::Cidr {
+                network,
+                prefix,
+                ports,
+            } => {
+                ports.allows(port)
+                    && IpNetwork {
+                        address: *network,
+                        prefix: *prefix,
+                    }
+                    .contains(ip)
+            }
         })
     }
 }
@@ -1288,7 +1409,13 @@ pub(crate) async fn connect(endpoint: &EgressEndpoint, egress: &Egress) -> io::R
 
 async fn connect_address(address: SocketAddr, egress: &Egress) -> io::Result<TcpStream> {
     let address = SocketAddr::new(canonical_ip(address.ip()), address.port());
-    if !address_permitted(address.ip(), None, &local_addresses()?, &egress.config) {
+    if !address_permitted(
+        address.ip(),
+        None,
+        address.port(),
+        &local_addresses()?,
+        &egress.config,
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "destination address is not public",
@@ -1555,9 +1682,30 @@ fn never_allowed_ipv4(ip: Ipv4Addr) -> bool {
         .any(|(network, prefix)| ip & (u32::MAX << (32 - prefix)) == *network)
 }
 
+fn never_allowed_ipv6(ip: Ipv6Addr) -> bool {
+    const DENIED: &[(u128, u8)] = &[
+        (0, 96),
+        (0xffff << 32, 96),
+        (0x0064_ff9b << 96, 96),
+        (0x0064_ff9b_0001 << 80, 48),
+        (0x2001_0000 << 96, 32),
+        (0x2002 << 112, 16),
+        (0xfe80 << 112, 10),
+        (0xfec0 << 112, 10),
+        (0xff00 << 112, 8),
+        (0xfd00_0ec2 << 96, 32),
+        (0xfd20_00ce_0000_0000_0000_0000_0000_0254, 128),
+    ];
+    let bits = u128::from(ip);
+    DENIED
+        .iter()
+        .any(|(network, prefix)| high_bits(bits, 128, *prefix) == high_bits(*network, 128, *prefix))
+}
+
 fn address_permitted(
     ip: IpAddr,
     host: Option<&str>,
+    port: u16,
     local: &BTreeSet<IpAddr>,
     egress: &EgressConfig,
 ) -> bool {
@@ -1565,9 +1713,10 @@ fn address_permitted(
     !local.contains(&ip)
         && match ip {
             IpAddr::V4(v4) => {
-                !never_allowed_ipv4(v4) && (public_ipv4(v4) || egress.private_allowed(host, v4))
+                !never_allowed_ipv4(v4)
+                    && (public_ipv4(v4) || egress.private_allowed(host, ip, port))
             }
-            IpAddr::V6(v6) => public_ipv6(v6),
+            IpAddr::V6(v6) => !never_allowed_ipv6(v6) && egress.private_allowed(None, ip, port),
         }
 }
 
@@ -1582,7 +1731,7 @@ fn checked_addresses(
         || candidates.len() > MAX_ADDRESSES
         || candidates
             .iter()
-            .any(|ip| !address_permitted(IpAddr::V4(*ip), Some(host), local, egress))
+            .any(|ip| !address_permitted(IpAddr::V4(*ip), Some(host), port, local, egress))
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1595,20 +1744,6 @@ fn checked_addresses(
         .filter(|ip| seen.insert(*ip))
         .map(|ip| SocketAddrV4::new(ip, port))
         .collect())
-}
-
-fn public_ipv6(ip: Ipv6Addr) -> bool {
-    const DENIED: &[(u128, u8)] = &[
-        (0x2001_0000 << 96, 23),
-        (0x2001_0db8 << 96, 32),
-        (0x2002 << 112, 16),
-        (0x3fff << 112, 20),
-    ];
-    let bits = u128::from(ip);
-    bits >> 125 == 0b001
-        && !DENIED.iter().any(|(network, prefix)| {
-            high_bits(bits, 128, *prefix) == high_bits(*network, 128, *prefix)
-        })
 }
 
 fn public_ipv4(ip: Ipv4Addr) -> bool {
@@ -2078,6 +2213,9 @@ mod tests {
             "0x08080808",
             "0177.1",
             "0x7f.0.0.1",
+            "0x5d.0x.0x.0x1",
+            "0x.0x.0x.0x",
+            "0X5d.0x.0.1",
             "[::1]",
             "a..b",
             "-a.com",
@@ -2150,6 +2288,7 @@ mod tests {
             "CONNECT example.org:443@other.org HTTP/1.1\r\n\r\n",
             "CONNECT 2130706433:443 HTTP/1.1\r\n\r\n",
             "CONNECT 0x7f.1:443 HTTP/1.1\r\n\r\n",
+            "CONNECT 0x5d.0x.0x.0x1:443 HTTP/1.1\r\n\r\n",
             "CONNECT 0177.0.0.1:443 HTTP/1.1\r\n\r\n",
             "CONNECT 127.1:443 HTTP/1.1\r\n\r\n",
             "CONNECT 127.0.0.1.:443 HTTP/1.1\r\n\r\n",
@@ -2452,14 +2591,90 @@ mod tests {
             ".corp.example, intranet.local",
         )
         .unwrap();
+        let web = PrivatePorts::Web;
         assert_eq!(
             config.private_allow,
             [
-                PrivateAllow::Host("gitlab.corp.example".into()),
-                PrivateAllow::Cidr("10.20.0.0".parse().unwrap(), 16),
-                PrivateAllow::Cidr("192.168.7.9".parse().unwrap(), 32),
+                PrivateAllow::Host {
+                    pattern: "gitlab.corp.example".into(),
+                    ports: web
+                },
+                PrivateAllow::Cidr {
+                    network: "10.20.0.0".parse().unwrap(),
+                    prefix: 16,
+                    ports: web
+                },
+                PrivateAllow::Cidr {
+                    network: "192.168.7.9".parse().unwrap(),
+                    prefix: 32,
+                    ports: web
+                },
             ]
         );
+        let ported = EgressConfig::parse(
+            "10.20.0.1/16:5432, git.corp.example:7999, 10.30.0.0/16:*, fd00:1::/32, [fd00:2::/32]:8443, [fd00:3::1]:*, ::ffff:10.0.0.0/104",
+            None,
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            ported.private_allow,
+            [
+                PrivateAllow::Cidr {
+                    network: "10.20.0.0".parse().unwrap(),
+                    prefix: 16,
+                    ports: PrivatePorts::One(5432)
+                },
+                PrivateAllow::Host {
+                    pattern: "git.corp.example".into(),
+                    ports: PrivatePorts::One(7999)
+                },
+                PrivateAllow::Cidr {
+                    network: "10.30.0.0".parse().unwrap(),
+                    prefix: 16,
+                    ports: PrivatePorts::Any
+                },
+                PrivateAllow::Cidr {
+                    network: "fd00:1::".parse().unwrap(),
+                    prefix: 32,
+                    ports: web
+                },
+                PrivateAllow::Cidr {
+                    network: "fd00:2::".parse().unwrap(),
+                    prefix: 32,
+                    ports: PrivatePorts::One(8443)
+                },
+                PrivateAllow::Cidr {
+                    network: "fd00:3::1".parse().unwrap(),
+                    prefix: 128,
+                    ports: PrivatePorts::Any
+                },
+                PrivateAllow::Cidr {
+                    network: "10.0.0.0".parse().unwrap(),
+                    prefix: 8,
+                    ports: web
+                },
+            ]
+        );
+        for bad in [
+            "10.0.0.0/33",
+            "fd00::/129",
+            "10.0.0.0/",
+            "10.0.0.0/+8",
+            "[10.0.0.1]:80",
+            "[fd00::1]80",
+            "host.example:0",
+            "host.example:+80",
+            "host.example:",
+            "host.example:**",
+            "fe80::1%eth0",
+            ":*",
+            "*.corp.example",
+            "0x5d.0x.0x.0x1",
+        ] {
+            assert!(EgressConfig::parse(bad, None, "").is_err(), "{bad}");
+        }
+
         let proxy = config.upstream_proxy.as_ref().unwrap();
         assert_eq!(
             (proxy.host.as_str(), proxy.port),
@@ -2848,16 +3063,13 @@ mod tests {
             "2606:4700::6810:84e5".parse().unwrap(),
         ]);
         let open = EgressConfig::default();
-        let permitted = |ip: &str, host: Option<&str>, config: &EgressConfig| {
-            address_permitted(ip.parse().unwrap(), host, &local, config)
+        let permitted = |ip: &str, host: Option<&str>, port: u16, config: &EgressConfig| {
+            address_permitted(ip.parse().unwrap(), host, port, &local, config)
         };
-        for blocked in [
+        let never = [
             "0.0.0.0",
             "127.0.0.1",
-            "10.20.1.5",
             "169.254.169.254",
-            "192.168.1.1",
-            "100.64.0.1",
             "93.184.216.40",
             "::",
             "::1",
@@ -2865,49 +3077,85 @@ mod tests {
             "::ffff:a9fe:a9fe",
             "::a9fe:a9fe",
             "fd00:ec2::254",
-            "fc00::1",
+            "fd00:ec2::23",
+            "fd20:ce::254",
             "fe80::1",
+            "fec0::1",
             "ff02::1",
             "64:ff9b::a9fe:a9fe",
             "64:ff9b:1::a9fe:a9fe",
             "2002:a9fe:a9fe::1",
             "2001::a9fe:a9fe",
-            "2001:db8::1",
-            "3fff::1",
             "2606:4700::6810:84e5",
             "::ffff:93.184.216.40",
-        ] {
-            assert!(!permitted(blocked, None, &open), "{blocked}");
-        }
-        for public in [
-            "93.184.216.34",
-            "::ffff:93.184.216.34",
-            "2606:4700::1111",
-            "2a00:1450::1",
-        ] {
-            assert!(permitted(public, None, &open), "{public}");
-        }
-        let intranet = EgressConfig::parse("10.20.0.0/16,gitlab.corp.example", None, "").unwrap();
-        assert!(permitted("10.20.1.5", None, &intranet));
-        assert!(permitted("::ffff:10.20.1.5", None, &intranet));
-        assert!(!permitted("10.21.0.1", None, &intranet));
-        assert!(!permitted("192.168.5.5", None, &intranet));
-        assert!(permitted(
-            "192.168.5.5",
-            Some("gitlab.corp.example"),
-            &intranet
-        ));
-        assert!(!permitted(
-            "169.254.169.254",
-            Some("gitlab.corp.example"),
-            &intranet
-        ));
-        assert!(!permitted("127.0.0.1", None, &intranet));
-        assert!(!permitted(
+        ];
+        for blocked in never.iter().chain(&[
+            "10.20.1.5",
+            "192.168.1.1",
+            "100.64.0.1",
+            "fc00::1",
             "fd00::1",
-            Some("gitlab.corp.example"),
-            &intranet
-        ));
+            "2001:db8::1",
+            "3fff::1",
+            "2606:4700::1111",
+            "2600:1f18:abcd::10",
+            "2a00:1450::1",
+            "2001:db8::200:5efe:a9fe:a9fe",
+            "2001:db8:64::a9fe:a9fe",
+        ]) {
+            for port in [22, 80, 443, 5432] {
+                assert!(!permitted(blocked, None, port, &open), "{blocked}:{port}");
+            }
+        }
+        for public in ["93.184.216.34", "::ffff:93.184.216.34"] {
+            for port in [22, 443, 5432] {
+                assert!(permitted(public, None, port, &open), "{public}:{port}");
+            }
+        }
+
+        let everything = EgressConfig::parse("0.0.0.0/0:*,[::/0]:*", None, "").unwrap();
+        for blocked in never {
+            assert!(!permitted(blocked, None, 443, &everything), "{blocked}");
+        }
+        assert!(permitted("2600:1f18:abcd::10", None, 22, &everything));
+        assert!(permitted("10.20.1.5", None, 5432, &everything));
+
+        let intranet = EgressConfig::parse(
+            "10.20.0.0/16,10.30.0.0/16:5432,10.40.0.0/16:*,gitlab.corp.example,git.corp.example:7999,2600:1f18:abcd::/56,[2600:1f18:beef::/48]:*",
+            None,
+            "",
+        )
+        .unwrap();
+        for (ip, host, port, allowed) in [
+            ("10.20.1.5", None, 443, true),
+            ("10.20.1.5", None, 80, true),
+            ("::ffff:10.20.1.5", None, 443, true),
+            ("10.20.1.5", None, 22, false),
+            ("10.20.1.5", None, 5432, false),
+            ("10.30.1.5", None, 5432, true),
+            ("10.30.1.5", None, 443, false),
+            ("10.40.1.5", None, 22, true),
+            ("10.21.0.1", None, 443, false),
+            ("192.168.5.5", None, 443, false),
+            ("192.168.5.5", Some("gitlab.corp.example"), 443, true),
+            ("192.168.5.5", Some("gitlab.corp.example"), 7999, false),
+            ("192.168.5.6", Some("git.corp.example"), 7999, true),
+            ("192.168.5.6", Some("git.corp.example"), 443, false),
+            ("169.254.169.254", Some("gitlab.corp.example"), 443, false),
+            ("127.0.0.1", None, 443, false),
+            ("fd00::1", Some("gitlab.corp.example"), 443, false),
+            ("2600:1f18:abcd::10", None, 443, true),
+            ("2600:1f18:abcd::10", None, 22, false),
+            ("2600:1f18:abcd:100::10", None, 443, false),
+            ("2600:1f18:beef::10", None, 22, true),
+            ("2600:1f18:dead::10", None, 443, false),
+        ] {
+            assert_eq!(
+                permitted(ip, host, port, &intranet),
+                allowed,
+                "{ip} {host:?} {port}"
+            );
+        }
     }
 
     struct TestDial(Vec<SocketAddr>);
@@ -3125,7 +3373,7 @@ mod tests {
         let started = Instant::now();
         for (target, expected) in [
             ("93.184.216.60:443", 200),
-            ("[2606:4700::1111]:443", 200),
+            ("[2606:4700::1111]:443", 403),
             ("public.ranges.example:443", 200),
             ("93.184.216.60:8000", 403),
             ("169.254.169.254:80", 403),
@@ -3139,12 +3387,12 @@ mod tests {
             assert_eq!(ask(&path, target).await, expected, "{target}");
         }
         assert!(started.elapsed() < SETUP_TIMEOUT, "{:?}", started.elapsed());
-        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
         let seen = settled(&records, 11).await;
         broker.shutdown().await.unwrap();
         assert!(seen.contains(&("169.254.169.254".to_string(), 80, AccessDecision::Denied)));
         assert!(seen.contains(&("fd00:ec2::254".to_string(), 80, AccessDecision::Denied)));
-        assert!(seen.contains(&("2606:4700::1111".to_string(), 443, AccessDecision::Allowed)));
+        assert!(seen.contains(&("2606:4700::1111".to_string(), 443, AccessDecision::Denied)));
         assert!(seen.contains(&(
             "unlisted.ranges.example".to_string(),
             443,
@@ -3154,8 +3402,66 @@ mod tests {
             seen.iter()
                 .filter(|(_, _, decision)| *decision == AccessDecision::Allowed)
                 .count(),
-            3
+            2
         );
+    }
+
+    #[tokio::test]
+    async fn operator_ranges_bound_ports_and_open_ipv6_for_every_path() {
+        let (upstream, accepted) = world_server().await;
+        let _dial = TestDial::new(
+            &[
+                "10.20.2.5:5432",
+                "10.20.2.5:443",
+                "10.30.2.5:5432",
+                "10.40.2.5:22",
+                "[2600:1f18:abcd::10]:443",
+                "[2600:1f18:abcd::10]:22",
+                "[2600:1f18:beef::10]:22",
+            ],
+            upstream,
+        );
+        let _db = TestDns::new(
+            "db.operator.example",
+            Some(vec![Ipv4Addr::new(10, 20, 2, 5)]),
+        );
+        let _wide = TestDns::new(
+            "wide.operator.example",
+            Some(vec![Ipv4Addr::new(10, 40, 2, 5)]),
+        );
+        let policy = HttpConnectPolicy::allowlist([
+            "10.0.0.0/8:5432",
+            "10.0.0.0/8",
+            "10.40.0.0/16:22",
+            "[::/0]:22",
+            "::/0",
+            "db.operator.example:5432",
+            "wide.operator.example:22",
+        ])
+        .unwrap();
+        let config = EgressConfig::parse(
+            "10.20.0.0/16,10.30.0.0/16:5432,10.40.0.0/16:*,2600:1f18:abcd::/56,[2600:1f18:beef::/48]:*",
+            None,
+            "",
+        )
+        .unwrap();
+        let (mut broker, directory, _records) = broker_with(policy, config).await;
+        let path = directory.path().join("egress.sock");
+        for (target, expected) in [
+            ("10.20.2.5:443", 200),
+            ("10.20.2.5:5432", 403),
+            ("db.operator.example:5432", 403),
+            ("10.30.2.5:5432", 200),
+            ("10.40.2.5:22", 200),
+            ("wide.operator.example:22", 200),
+            ("[2600:1f18:abcd::10]:443", 200),
+            ("[2600:1f18:abcd::10]:22", 403),
+            ("[2600:1f18:beef::10]:22", 200),
+        ] {
+            assert_eq!(ask(&path, target).await, expected, "{target}");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 6);
+        broker.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -3204,7 +3510,7 @@ mod tests {
         let (upstream, accepted) = world_server().await;
         let _dial = TestDial::new(&["93.184.216.80:443"], upstream);
         let config = EgressConfig::parse(
-            "",
+            "[2606:4700::/32]",
             Some(&format!("http://127.0.0.1:{}", proxy_address.port())),
             "93.184.216.80",
         )

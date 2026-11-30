@@ -3,6 +3,7 @@ use crate::model::{
     CreateRequest, MAX_WAIT_MS, Meta, NetworkMode, SecretSpec, Summary, UpdateRequest,
     check_label_keys, labels_match,
 };
+use crate::stderr::Level;
 use kumoba::{
     EgressEndpoint, HttpConnectPolicy, Network, Reservation, Runtime, Sandbox, SandboxConfig,
     SecretId, SecretStore, SecretValue, State,
@@ -109,14 +110,15 @@ impl Drain {
     }
 
     fn log(self, source: &str) {
-        let line = serde_json::json!({
-            "type": "kumobad",
-            "event": "drain",
-            "draining": self.is_on(),
-            "strict": self.is_strict(),
-            "source": source,
-        });
-        eprintln!("{line}");
+        crate::stderr::event(
+            Level::Info,
+            "drain",
+            serde_json::json!({
+                "draining": self.is_on(),
+                "strict": self.is_strict(),
+                "source": source,
+            }),
+        );
     }
 }
 
@@ -1364,7 +1366,11 @@ impl Service {
         .await;
         drop(stops);
         if finished.is_err() {
-            log("shutdown_deadline", "", None);
+            crate::stderr::event(
+                Level::Warn,
+                "shutdown_deadline",
+                serde_json::json!({"sandboxId": "", "error": null}),
+            );
             for entry in &entries {
                 self.give_up(entry);
             }
@@ -1384,13 +1390,14 @@ fn unique_suffix() -> String {
 }
 
 pub(crate) fn log(event: &str, id: &str, error: Option<ApiError>) {
-    let line = serde_json::json!({
-        "type": "kumobad",
-        "event": event,
-        "sandboxId": id,
-        "error": error.map(|error| error.to_string()),
-    });
-    crate::stderr::line(line);
+    crate::stderr::event(
+        Level::Info,
+        event,
+        serde_json::json!({
+            "sandboxId": id,
+            "error": error.map(|error| error.to_string()),
+        }),
+    );
 }
 
 fn newest_first(mut matched: Vec<Summary>, limit: usize) -> (Vec<Summary>, bool) {
@@ -1438,6 +1445,40 @@ mod tests {
             let error = allowlist(&hosts).unwrap_err();
             assert_eq!(error.status(), status, "{hosts:?}");
         }
+    }
+
+    fn logged(event: &str, id: &str) -> Vec<serde_json::Value> {
+        crate::stderr::recorded::matching(|line| line["event"] == event && line["sandboxId"] == id)
+    }
+
+    #[test]
+    fn a_sandbox_event_is_an_error_exactly_when_it_carries_one() {
+        log("auto_stop", "levels-ok", None);
+        log(
+            "auto_stop",
+            "levels-failed",
+            Some(ApiError::Io(std::io::Error::other("disk gone"))),
+        );
+        let ok = logged("auto_stop", "levels-ok");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0]["level"], "info");
+        assert_eq!(ok[0]["error"], serde_json::Value::Null);
+        assert_eq!(ok[0]["type"], "kumobad");
+        let failed = logged("auto_stop", "levels-failed");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["level"], "error");
+        assert_eq!(failed[0]["error"], "disk gone");
+    }
+
+    #[test]
+    fn a_drain_change_is_routine() {
+        Drain::On { strict: true }.log("levels-test");
+        let lines = crate::stderr::recorded::matching(|line| line["source"] == "levels-test");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0],
+            serde_json::json!({"type": "kumobad", "level": "info", "event": "drain", "draining": true, "strict": true, "source": "levels-test"})
+        );
     }
 
     async fn screen_that_says(message: Option<Vec<u8>>) -> Result<(), String> {

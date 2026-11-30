@@ -28,7 +28,7 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_SANDBOX_MEMORY_MIB` | `4096`, what a create gets without `memoryMib` | Memory in MiB of the sandbox that `auto` sizes the limit for, 256 to 16384 like a create |
 | `KUMOBAD_HOST_LABELS` | none | `key=value[,key2=value2]` labels `GET /v1/info` reports for this host, for clients that place sandboxes across hosts. A key follows the sandbox label rules (not empty, no `:`); a malformed entry or a key set twice stops kumobad at startup |
 | `KUMOBAD_DRAIN_ON_START` | `0` | `1` starts kumobad [draining](/http-api#drain): it creates no sandboxes until `DELETE /v1/drain` (`kumoba undrain`). `strict` also refuses to start stopped sandboxes. Any other value stops kumobad at startup. Without it a restart ends a drain |
-| `KUMOBAD_ALLOW_PRIVATE_HOSTS` | none | Intranet host names and IPv4 CIDRs sandboxes may reach |
+| `KUMOBAD_ALLOW_PRIVATE_HOSTS` | none | Intranet host names and IPv4 or IPv6 CIDRs sandboxes may reach, on ports 80 and 443 unless an entry adds `:port` or `:*` (`10.20.0.0/16:5432`, `[2600:1f18:abcd::/56]:*`). IPv6 destinations are reachable only through an entry here |
 | `KUMOBAD_UPSTREAM_PROXY` | none | `http://[user:pass@]host[:port]` proxy for outbound traffic |
 | `KUMOBAD_NO_PROXY` | none | Host names, and IP addresses for connections to an address, reached directly instead of through the proxy |
 | `KUMOBAD_UPSTREAM_PROXY_CONNECT` | `address` | What the proxy `CONNECT` names: the checked `address`, or the `host` name |
@@ -41,6 +41,18 @@ On `SIGHUP`, kumobad re-reads the TLS certificate, key and client CA and both to
 `kumobad host init [--address <name-or-ip>]... [--force]` writes a server certificate, a client CA and `host.json` to `$KUMOBA_HOME/tls/` and prints a pairing code; `kumobad host pair-code` prints another. While `KUMOBAD_TLS_CERT`, `KUMOBAD_TLS_KEY` and `KUMOBAD_TLS_CLIENT_CA` are all unset and that `host.json` exists, kumobad serves those files with client certificates required, listens on `0.0.0.0:7788` and `0.0.0.0:7789` unless `KUMOBAD_LISTEN` and `KUMOBAD_PREVIEW_LISTEN` are set, and accepts `POST /v1/pair`. See [Set up a host for a fleet](/guide/remote-daemon#set-up-a-host-for-a-fleet).
 
 Each listener (the Unix socket, the API and the preview listener) serves at most an eighth of kumobad's open-file limit in connections at once, between 8 and 1024, so a flood on one listener leaves the others and the files sandboxes need alone. kumobad raises its soft open-file limit to the hard limit at startup; raise the hard limit (`ulimit -Hn`, or `LimitNOFILE=` in a systemd unit) for more. A shell, live view or WebSocket holds its connection until it closes, and further connections wait until one closes. While a listener is full, kumobad logs `connections_full` with the listener (`socket`, `api` or `preview`) and its limit, at most once every 10 s. TCP connections send keepalive probes after 60 s of silence and are closed when 4 probes 15 s apart get no answer, so a client that vanished without closing its connection gives up its slot. A client has 30 s to send a request's headers, a connection with no request in progress is closed after 30 s, and a TLS handshake must finish within 10 s.
+
+### Log lines
+
+kumobad and `kumobad fleet` log to stderr, one JSON object per line, such as `{"error":null,"event":"auto_stop","level":"info","sandboxId":"...","type":"kumobad"}`. Every line has `"type": "kumobad"`, an `event` and a `level`:
+
+| `level` | Meaning | Events |
+| --- | --- | --- |
+| `error` | kumobad failed to do something | `fatal` (kumobad could not start), a failed reload, `pair_failed`, `fleet_hosts_unreadable`, and any other event that carries an `error`, such as `meta_persist_failed` or a failed `auto_stop` |
+| `warn` | kumobad carries on, but something needs a look, such as a client it refused | `tls_refused`, `listen_skipped`, `preview_listen_skipped`, `connections_full`, `pair_refused`, `token_file_readable`, `fleet_key_readable`, `max_running_short_of_memory`, `shutdown_deadline`, and `fleet_host` for a host that turned `unhealthy` or `refused` |
+| `info` | Routine | `ready`, `fleet_ready`, `drain`, `paired`, a successful reload, `fleet_host` for a host that is `active` or `draining`, and sandbox events such as `auto_stop` without an `error` |
+
+A line with an `error` that is not null is never `info`: it is `error`, or `warn` when kumobad carries on and the cause is usually outside it, such as a client that failed the TLS handshake or a default port already in use. A supervisor can filter on `level` instead of reading every line from stderr as an error. When `kumobad` or `kumobad fleet` cannot start, the reason is a `fatal` line too, not plain text. Commands that print for a person, such as `kumobad host init` and `kumobad fleet add`, still write plain text.
 
 ## Clients (CLI and SDK)
 

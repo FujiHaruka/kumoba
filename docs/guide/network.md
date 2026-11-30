@@ -25,7 +25,7 @@ kumoba create --image default --network.mode allowlist \
   --network.hosts 10.20.0.0/16,git.example.com:7999,'[2001:db8::/32]:443' -q
 ```
 
-Address and range entries match connections to an IP address; a host name is matched only by a name entry, even when it resolves into a listed range. A private range such as `10.20.0.0/16` is reachable only when the operator also opens it with `KUMOBAD_ALLOW_PRIVATE_HOSTS`, and link-local, metadata and the host's own addresses never are. The CLI reads a list that starts with `[` as JSON, so pass a lone bracketed IPv6 entry as `'["[2001:db8::7]:8443"]'`. See [Allowlist entries](/http-api#allowlist-entries) for the full syntax.
+Address and range entries match connections to an IP address; a host name is matched only by a name entry, even when it resolves into a listed range. A private range such as `10.20.0.0/16`, and any IPv6 address, is reachable only when the operator also opens it, on that port, with `KUMOBAD_ALLOW_PRIVATE_HOSTS`, and link-local, metadata and the host's own addresses never are. The CLI reads a list that starts with `[` as JSON, so pass a lone bracketed IPv6 entry as `'["[2001:db8::7]:8443"]'`. See [Allowlist entries](/http-api#allowlist-entries) for the full syntax.
 
 ## Change the policy of a sandbox
 
@@ -51,7 +51,7 @@ Each entry has the sandbox, host (the address, for a connection to an IP address
 
 These are daemon settings, set in kumobad's environment:
 
-- `KUMOBAD_ALLOW_PRIVATE_HOSTS=gitlab.corp.example,10.20.0.0/16` lets sandboxes reach those private hosts and ranges. Loopback, link-local and the host's own addresses stay blocked.
+- `KUMOBAD_ALLOW_PRIVATE_HOSTS=gitlab.corp.example,10.20.0.0/16,10.30.0.0/16:5432` lets sandboxes reach those private hosts and ranges, on ports 80 and 443 unless an entry adds `:port` or `:*`. IPv6 ranges (`[2600:1f18:abcd::/56]:443`) are reachable only when listed here. Loopback, link-local, metadata and the host's own addresses stay blocked.
 - `KUMOBAD_UPSTREAM_PROXY=http://proxy.corp.example:3128` sends outbound traffic through your proxy, except hosts in `KUMOBAD_NO_PROXY`.
 
 See [Configuration](/configuration) for every setting.
