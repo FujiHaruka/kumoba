@@ -409,7 +409,8 @@ Environment, all optional:
                         stopped ones
   KUMOBAD_ALLOW_PRIVATE_HOSTS  intranet destinations sandboxes may reach: host names (with
                         subdomains) and IPv4 or IPv6 CIDRs, comma separated, on ports 80
-                        and 443 unless an entry adds :port or :* ([v6/cidr]:port for IPv6).
+                        and 443 unless an entry adds :port or :*. IPv6 goes in brackets:
+                        [v6/cidr] or [v6/cidr]:port.
                         IPv6 is reachable only through these. Loopback, link-local,
                         metadata and this host's own addresses stay blocked
   KUMOBAD_UPSTREAM_PROXY  http://[user:pass@]host[:port] corporate proxy to tunnel through
