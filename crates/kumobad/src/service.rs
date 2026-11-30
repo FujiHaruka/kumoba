@@ -246,6 +246,7 @@ pub struct ServiceConfig {
     pub state_dir: PathBuf,
     pub images: BTreeMap<String, PathBuf>,
     pub view: PathBuf,
+    pub max_running_source: crate::max_running::Source,
 }
 
 const LIVE_SOCKET: &str = "live.sock";
@@ -474,6 +475,10 @@ impl Service {
             .expect("public url lock")
             .as_ref()
             .map(|base| format!("{base}{path}"))
+    }
+
+    pub fn max_running_source(&self) -> crate::max_running::Source {
+        self.config.max_running_source
     }
 
     pub fn image_names(&self) -> Vec<String> {
@@ -1123,6 +1128,7 @@ mod tests {
                 state_dir: root.join("daemon"),
                 images: BTreeMap::from([("test".to_string(), root.join("image.raw"))]),
                 view: root.join("kumoba-view"),
+                max_running_source: crate::max_running::Source::Fixed,
             },
             receiver,
             DroppedRecords::default(),

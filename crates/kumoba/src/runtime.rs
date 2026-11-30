@@ -119,6 +119,7 @@ impl Snapshot {
     }
 }
 
+pub const MAX_RUNNING_LIMIT: usize = 1024;
 pub(crate) const MACOS_VM_LIMIT: usize = 2;
 pub(crate) const MACHINE_FILES: [&str; 3] = ["root.raw", "aux.img", "machine.json"];
 
@@ -150,7 +151,7 @@ pub(crate) struct SnapshotManifest {
 
 impl Runtime {
     pub async fn open(mut config: RuntimeConfig) -> Result<Self> {
-        if !(1..=1024).contains(&config.max_running)
+        if !(1..=MAX_RUNNING_LIMIT).contains(&config.max_running)
             || config.boot_timeout.is_zero()
             || config.stop_timeout.is_zero()
         {

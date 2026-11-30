@@ -79,6 +79,7 @@ export type FakeKumobad = {
   stalled: string[];
   stalledClosed: number;
   maxRunning: number;
+  maxRunningSource: unknown;
   olderDaemon: boolean;
   createBodies: Record<string, unknown>[];
   onExec: (call: FakeExecCall) => FakeExecReply;
@@ -167,6 +168,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     stalled: [],
     stalledClosed: 0,
     maxRunning: Number.POSITIVE_INFINITY,
+    maxRunningSource: undefined,
     olderDaemon: false,
     createBodies: [],
     onExec: () => ({ stdout: "", exitCode: 0 }),
@@ -258,7 +260,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         return;
       }
       if (method === "GET" && url.pathname === "/v1/capacity" && !fake.olderDaemon) {
-        send(response, 200, { running: running(fake), maxRunning: fake.maxRunning });
+        send(response, 200, {
+          running: running(fake),
+          maxRunning: fake.maxRunning,
+          maxRunningSource: fake.maxRunningSource,
+        });
         return;
       }
       if (method === "POST" && url.pathname === "/v1/sandboxes") {
