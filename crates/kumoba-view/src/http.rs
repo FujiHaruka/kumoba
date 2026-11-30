@@ -163,10 +163,20 @@ fn read_request(
     }))
 }
 
-fn head_of(status: &str, kind: &str, length: usize) -> String {
+fn head_of(status: &str, kind: &str, length: usize, granted: Option<Access>) -> String {
+    let granted = granted.map_or(String::new(), |access| {
+        format!("x-kumoba-access: {}\r\n", access_name(access))
+    });
     format!(
-        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {length}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n"
+        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {length}\r\ncache-control: no-store\r\nconnection: close\r\n{granted}\r\n"
     )
+}
+
+fn access_name(access: Access) -> &'static str {
+    match access {
+        Access::Control => "control",
+        Access::Watch => "watch",
+    }
 }
 
 fn wait_writable(stream: &impl Link, left: Duration) -> io::Result<()> {
@@ -214,9 +224,18 @@ fn respond(
     kind: &str,
     body: &[u8],
 ) -> io::Result<()> {
+    answer_as(stream, deadline, (status, kind, body), None)
+}
+
+fn answer_as(
+    stream: &mut impl Link,
+    deadline: Instant,
+    (status, kind, body): (&str, &str, &[u8]),
+    granted: Option<Access>,
+) -> io::Result<()> {
     send(
         stream,
-        head_of(status, kind, body.len()).as_bytes(),
+        head_of(status, kind, body.len(), granted).as_bytes(),
         deadline,
     )?;
     send(stream, body, deadline)
@@ -284,7 +303,14 @@ impl Guard {
         match self {
             Self::Private => Some(Access::Control),
             Self::Loopback(port) => local_request(request, *port).then_some(Access::Control),
-            Self::Token { .. } if request.path != "/stream" => Some(Access::Control),
+            Self::Token { watch, .. } if request.path != "/stream" => {
+                Some(match (token_of(&request.query), watch) {
+                    (Some(given), Some(watch)) if same(given.as_bytes(), watch.as_bytes()) => {
+                        Access::Watch
+                    }
+                    _ => Access::Control,
+                })
+            }
             Self::Token { control, watch } => {
                 let given = token_of(&request.query)?.as_bytes();
                 if same(given, control.as_bytes()) {
@@ -416,8 +442,11 @@ fn handle(
             b"forbidden\n",
         )?);
     };
+    let answer = |stream: &mut _, deadline, status, kind, body: &[u8]| {
+        answer_as(stream, deadline, (status, kind, body), Some(access))
+    };
     if request.method != "GET" {
-        return Ok(respond(
+        return Ok(answer(
             &mut stream,
             deadline,
             "405 Method Not Allowed",
@@ -426,21 +455,21 @@ fn handle(
         )?);
     }
     match request.path.as_str() {
-        "/" | "/index.html" => respond(
+        "/" | "/index.html" => answer(
             &mut stream,
             deadline,
             "200 OK",
             "text/html; charset=utf-8",
             PAGE,
         )?,
-        "/viewer.js" => respond(
+        "/viewer.js" => answer(
             &mut stream,
             deadline,
             "200 OK",
             "text/javascript; charset=utf-8",
             SCRIPT,
         )?,
-        "/view.js" => respond(
+        "/view.js" => answer(
             &mut stream,
             deadline,
             "200 OK",
@@ -450,7 +479,7 @@ fn handle(
         "/stream" => {
             let upgrade = request.header("upgrade").unwrap_or("");
             let Some(key) = request.header("sec-websocket-key") else {
-                return Ok(respond(
+                return Ok(answer(
                     &mut stream,
                     deadline,
                     "400 Bad Request",
@@ -459,7 +488,7 @@ fn handle(
                 )?);
             };
             if !upgrade.eq_ignore_ascii_case("websocket") {
-                return Ok(respond(
+                return Ok(answer(
                     &mut stream,
                     deadline,
                     "400 Bad Request",
@@ -468,7 +497,7 @@ fn handle(
                 )?);
             }
             let Some(streaming) = shared.streams.take(None) else {
-                return Ok(respond(
+                return Ok(answer(
                     &mut stream,
                     deadline,
                     "503 Service Unavailable",
@@ -477,10 +506,7 @@ fn handle(
                 )?);
             };
             drop(waiting);
-            let granted = match access {
-                Access::Control => "control",
-                Access::Watch => "watch",
-            };
+            let granted = access_name(access);
             let head = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {}\r\nx-kumoba-access: {granted}\r\n\r\n",
                 ws::accept_key(key)
@@ -497,7 +523,7 @@ fn handle(
             }
             drop(streaming);
         }
-        _ => respond(
+        _ => answer(
             &mut stream,
             deadline,
             "404 Not Found",
@@ -691,6 +717,14 @@ mod tests {
     }
 
     fn answer(guard: Guard, request: &str) -> String {
+        full_answer(guard, request)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn full_answer(guard: Guard, request: &str) -> String {
         let (mut browser, engine) = UnixStream::pair().unwrap();
         browser.write_all(request.as_bytes()).unwrap();
         let shared = engine_for(guard, WAITS);
@@ -703,11 +737,50 @@ mod tests {
         let mut reply = Vec::new();
         browser.read_to_end(&mut reply).unwrap();
         serving.join().unwrap();
-        String::from_utf8_lossy(&reply)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .to_string()
+        String::from_utf8_lossy(&reply).to_string()
+    }
+
+    #[test]
+    fn every_answer_past_the_guard_names_the_access_its_token_grants() {
+        let granted = |guard: Guard, request: &str| {
+            full_answer(guard, request)
+                .lines()
+                .take_while(|line| !line.is_empty())
+                .find_map(|line| line.strip_prefix("x-kumoba-access: "))
+                .map(str::to_string)
+        };
+        let tokened = || unix_guard(Some("s3cret"), Some("look")).unwrap();
+        for path in ["/", "/index.html", "/viewer.js", "/view.js", "/missing"] {
+            let get = |query: &str| format!("GET {path}{query} HTTP/1.1\r\n\r\n");
+            assert_eq!(
+                granted(tokened(), &get("?token=look")).as_deref(),
+                Some("watch"),
+                "{path}"
+            );
+            assert_eq!(
+                granted(tokened(), &get("?token=s3cret")).as_deref(),
+                Some("control")
+            );
+            assert_eq!(granted(tokened(), &get("")).as_deref(), Some("control"));
+            assert_eq!(
+                granted(tokened(), &get("?token=nope")).as_deref(),
+                Some("control")
+            );
+            assert_eq!(
+                granted(Guard::Private, &get("?token=look")).as_deref(),
+                Some("control")
+            );
+        }
+        let post = "POST /?token=look HTTP/1.1\r\n\r\n";
+        assert_eq!(granted(tokened(), post).as_deref(), Some("watch"));
+        assert_eq!(
+            granted(tokened(), "GET /stream?token=nope HTTP/1.1\r\n\r\n"),
+            None
+        );
+        assert_eq!(
+            granted(tokened(), "GET /stream?token=look HTTP/1.1\r\n\r\n").as_deref(),
+            Some("watch")
+        );
     }
 
     #[test]

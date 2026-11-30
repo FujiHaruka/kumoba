@@ -3,7 +3,7 @@
 # request: formatting, that the committed browser client matches scripts/build-view.sh,
 # clippy with warnings denied (host crates and the musl guest), rustdoc, the cargo-deny
 # supply-chain checks, shellcheck, actionlint, the SDK's Biome checks and a build of the docs
-# site, which fails on dead links.
+# site, which fails on dead links, and the default image's desktop helper tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/host-env.sh
@@ -18,6 +18,7 @@ fi
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 cargo deny --log-level error check
 shellcheck -x -S warning scripts/*.sh
+python3 -I images/default/kumoba-desktop-test.py
 actionlint
 cd sdk/typescript
 npm ci --no-fund --no-audit

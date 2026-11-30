@@ -471,17 +471,42 @@ const VNC_VIEW: (u16, &str) = (DESKTOP_VNC_PORT, "vnc");
 
 const VIEW_TOKENS_ENV: &str = "KUMOBA_DESKTOP_VIEW_TOKENS";
 
+fn helper_tokens(tokens: &crate::preview::ViewTokens) -> (&'static str, &'static str, String) {
+    (
+        VIEW_TOKENS_ENV,
+        "stdin",
+        format!("{}\n{}\n", tokens.control, tokens.watch),
+    )
+}
+
 fn offers_watch(view: (u16, &str), processes: &Value) -> bool {
     view == STREAM_VIEW && processes.get("watch").and_then(Value::as_bool) == Some(true)
+}
+
+const ENGINE_PATHS: [&str; 5] = ["", "index.html", "viewer.js", "view.js", "stream"];
+
+fn watch_may_ask(
+    claims: &crate::preview::PreviewClaims,
+    method: &hyper::Method,
+    rest: &str,
+) -> bool {
+    (claims.host_view || claims.view)
+        && method == hyper::Method::GET
+        && ENGINE_PATHS.contains(&rest)
 }
 
 fn forwarded_target(
     key: &crate::preview::PreviewKey,
     claims: &crate::preview::PreviewClaims,
+    guest_stream: bool,
     rest: &str,
     query: Option<&str>,
 ) -> String {
-    if !(claims.host_view || claims.view) {
+    let engine = match claims.access {
+        crate::preview::Access::Watch => claims.host_view || claims.view,
+        crate::preview::Access::Control => claims.host_view || claims.view || guest_stream,
+    };
+    if !engine {
         return match query {
             Some(query) => format!("/{rest}?{query}"),
             None => format!("/{rest}"),
@@ -512,22 +537,18 @@ fn grants_watch(head: &str) -> bool {
     })
 }
 
-async fn guards_its_stream(mut engine: tokio::net::UnixStream, port: u16) -> bool {
+async fn grants_watching(mut engine: tokio::net::UnixStream, watch: &str) -> bool {
     use tokio::io::AsyncWriteExt;
-    let probe =
-        format!("GET /stream HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nconnection: close\r\n\r\n");
+    let probe = format!(
+        "GET /?token={watch} HTTP/1.1\r\nhost: 127.0.0.1:{DESKTOP_STREAM_PORT}\r\nconnection: close\r\n\r\n"
+    );
     let answer = tokio::time::timeout(Duration::from_secs(5), async {
         engine.write_all(probe.as_bytes()).await?;
         read_head(&mut engine).await
     })
     .await;
-    let Ok(Ok((head, _))) = answer else {
-        return false;
-    };
-    String::from_utf8_lossy(&head)
-        .split_whitespace()
-        .nth(1)
-        .is_some_and(|status| status == "403")
+    answer
+        .is_ok_and(|head| head.is_ok_and(|(head, _)| grants_watch(&String::from_utf8_lossy(&head))))
 }
 
 fn desktop_view(requested: crate::model::DesktopViewer, processes: &Value) -> (u16, &'static str) {
@@ -613,8 +634,9 @@ async fn desktop(
 ) -> ApiResult<Response<Body>> {
     if let Some((entry, live)) = service.live_view(&id, true).await? {
         let _operation = entry.begin();
+        let tokens = service.preview_key.view_tokens(&id);
         let watch = match tokio::net::UnixStream::connect(&live).await {
-            Ok(engine) => guards_its_stream(engine, DESKTOP_STREAM_PORT).await,
+            Ok(engine) => grants_watching(engine, &tokens.watch).await,
             Err(_) => false,
         };
         return Ok(desktop_link(
@@ -629,13 +651,14 @@ async fn desktop(
             },
         ));
     }
-    let tokens = service.preview_key.view_tokens(&id);
     let mut command = Command::new(DESKTOP_HELPER)
         .arg("start")
-        .env(VIEW_TOKENS_ENV, "stdin")
-        .stdin(format!("{}\n{}\n", tokens.control, tokens.watch))
         .timeout(Duration::from_secs(90))
         .output_limit(64 * 1024);
+    if body.viewer == crate::model::DesktopViewer::Stream {
+        let (name, value, input) = helper_tokens(&service.preview_key.view_tokens(&id));
+        command = command.env(name, value).stdin(input);
+    }
     if let Some(user) = body.user {
         command = command.user(user);
     }
@@ -1215,7 +1238,7 @@ where
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| ApiError::Status(502, "guest preview sent an invalid status".into()))?;
-    if status == 101 && access == crate::preview::Access::Watch && !grants_watch(&text) {
+    if access == crate::preview::Access::Watch && !grants_watch(&text) {
         return Err(ApiError::Status(
             409,
             "the live view was started without watch links; ask for the desktop link again".into(),
@@ -1296,8 +1319,9 @@ async fn preview(
         .preview_key
         .verify(token, crate::service::now_ms())
         .ok_or_else(|| ApiError::Status(403, "preview token is invalid or expired".into()))?;
-    let engine = claims.host_view || claims.view;
-    if claims.access == crate::preview::Access::Watch && !engine {
+    if claims.access == crate::preview::Access::Watch
+        && !watch_may_ask(&claims, request.method(), rest)
+    {
         return Err(ApiError::Status(
             403,
             "a watch link opens only a live view".into(),
@@ -1305,6 +1329,12 @@ async fn preview(
     }
     let (entry, agent, _) = service.running_agent(&claims.sandbox_id, None).await?;
     let operation = entry.begin();
+    let guest_stream = claims.port == DESKTOP_STREAM_PORT
+        && !claims.host_view
+        && service
+            .live_view(&claims.sandbox_id, false)
+            .await?
+            .is_none();
     let connect = || async {
         if claims.host_view {
             let Some((_, live)) = service.live_view(&claims.sandbox_id, false).await? else {
@@ -1324,7 +1354,13 @@ async fn preview(
         Some(query) => format!("/{rest}?{query}"),
         None => format!("/{rest}"),
     };
-    let forwarded = forwarded_target(&service.preview_key, &claims, rest, request.uri().query());
+    let forwarded = forwarded_target(
+        &service.preview_key,
+        &claims,
+        guest_stream,
+        rest,
+        request.uri().query(),
+    );
     let tunnel = forward_request(&mut request, connect, &forwarded, claims.port).await?;
     relay_response(
         tunnel,
@@ -2300,31 +2336,121 @@ mod tests {
     }
 
     #[test]
-    fn only_desktop_links_reach_the_engine_and_each_with_its_own_token() {
+    fn each_link_reaches_the_engine_with_its_own_token_and_exposed_apps_keep_theirs() {
         use super::forwarded_target;
         use crate::preview::{Access, PreviewKey};
         let key = PreviewKey::from_bytes(&[7; 32]);
         let tokens = key.view_tokens("s1");
         let query = Some("token=app&x=1");
-        let sent = |claims| forwarded_target(&key, &claims, "stream", query);
+        let sent =
+            |claims, guest_stream| forwarded_target(&key, &claims, guest_stream, "stream", query);
+        let control = format!("/stream?x=1&token={}", tokens.control);
+        let watch = format!("/stream?x=1&token={}", tokens.watch);
         assert_eq!(
-            sent(claim(6090, false, false, Access::Control)),
+            sent(claim(6090, false, false, Access::Control), true),
+            control
+        );
+        assert_eq!(
+            sent(claim(6090, false, false, Access::Control), false),
             "/stream?token=app&x=1"
         );
         assert_eq!(
-            forwarded_target(&key, &claim(6090, false, false, Access::Control), "", None),
+            sent(claim(3000, false, false, Access::Control), false),
+            "/stream?token=app&x=1"
+        );
+        assert_eq!(
+            forwarded_target(
+                &key,
+                &claim(3000, false, false, Access::Control),
+                false,
+                "",
+                None
+            ),
             "/"
         );
+        assert_eq!(
+            sent(claim(6090, false, false, Access::Watch), true),
+            "/stream?token=app&x=1"
+        );
         for (host_view, view) in [(false, true), (true, false), (true, true)] {
-            assert_eq!(
-                sent(claim(6090, host_view, view, Access::Control)),
-                format!("/stream?x=1&token={}", tokens.control)
-            );
-            assert_eq!(
-                sent(claim(6090, host_view, view, Access::Watch)),
-                format!("/stream?x=1&token={}", tokens.watch)
-            );
+            for guest_stream in [false, true] {
+                assert_eq!(
+                    sent(claim(6090, host_view, view, Access::Control), guest_stream),
+                    control
+                );
+                assert_eq!(
+                    sent(claim(6090, host_view, view, Access::Watch), guest_stream),
+                    watch
+                );
+            }
         }
+    }
+
+    #[test]
+    fn a_watch_link_asks_the_engine_only_for_its_page_and_stream() {
+        use super::watch_may_ask;
+        use crate::preview::Access;
+        use hyper::Method;
+        let view = claim(6090, false, true, Access::Watch);
+        let host = claim(6090, true, false, Access::Watch);
+        for rest in ["", "index.html", "viewer.js", "view.js", "stream"] {
+            assert!(watch_may_ask(&view, &Method::GET, rest), "{rest}");
+            assert!(watch_may_ask(&host, &Method::GET, rest), "{rest}");
+            assert!(!watch_may_ask(&view, &Method::POST, rest), "{rest}");
+            assert!(!watch_may_ask(&view, &Method::HEAD, rest), "{rest}");
+        }
+        for rest in [
+            "admin",
+            "stream/",
+            "./stream",
+            "index.html/x",
+            "vnc.html",
+            "api/state",
+        ] {
+            assert!(!watch_may_ask(&view, &Method::GET, rest), "{rest}");
+        }
+        assert!(!watch_may_ask(
+            &claim(6090, false, false, Access::Watch),
+            &Method::GET,
+            ""
+        ));
+    }
+
+    struct Relayed {
+        status: u16,
+        headers: hyper::HeaderMap,
+    }
+
+    async fn through_proxy(
+        socket: &std::path::Path,
+        claims: &crate::preview::PreviewClaims,
+        method: &str,
+        forwarded: &str,
+        upgrade: bool,
+    ) -> Result<Relayed, u16> {
+        let mut builder = Request::builder().method(method).uri("/v1/preview/tok/x");
+        if upgrade {
+            builder = builder
+                .header("upgrade", "websocket")
+                .header("connection", "upgrade")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("sec-websocket-version", "13");
+        }
+        let mut request = builder.body(Full::new(Bytes::from_static(b"x"))).unwrap();
+        let connect = || async { Ok(UnixStream::connect(socket).await?) };
+        let tunnel = super::forward_request(&mut request, connect, forwarded, claims.port)
+            .await
+            .unwrap();
+        super::relay_response(tunnel, &mut request, "tok", "/x", true, claims.access, ())
+            .await
+            .map(|response| Relayed {
+                status: response.status().as_u16(),
+                headers: response.headers().clone(),
+            })
+            .map_err(|error| match error {
+                super::ApiError::Status(status, _) => status,
+                other => panic!("{other:?}"),
+            })
     }
 
     async fn relayed_stream(
@@ -2332,37 +2458,27 @@ mod tests {
         claims: &crate::preview::PreviewClaims,
         forwarded: &str,
     ) -> Result<u16, u16> {
-        let mut request = Request::builder()
-            .uri("/v1/preview/tok/stream")
-            .header("upgrade", "websocket")
-            .header("connection", "upgrade")
-            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .header("sec-websocket-version", "13")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let connect = || async { Ok(UnixStream::connect(socket).await?) };
-        let tunnel = super::forward_request(&mut request, connect, forwarded, claims.port)
+        through_proxy(socket, claims, "GET", forwarded, true)
             .await
-            .unwrap();
-        super::relay_response(
-            tunnel,
-            &mut request,
-            "tok",
-            "/stream",
-            true,
-            claims.access,
-            (),
-        )
-        .await
-        .map(|response| response.status().as_u16())
-        .map_err(|error| match error {
-            super::ApiError::Status(status, _) => status,
-            other => panic!("{other:?}"),
-        })
+            .map(|relayed| relayed.status)
+    }
+
+    fn guest_app(socket: &std::path::Path, head: &'static str) {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = super::read_head(&mut conn).await;
+                    let _ = conn.write_all(head.as_bytes()).await;
+                });
+            }
+        });
     }
 
     #[tokio::test]
-    async fn a_watch_link_streams_only_when_the_engine_says_it_granted_watching() {
+    async fn a_watch_link_gets_an_answer_only_when_the_engine_says_it_granted_watching() {
         use super::forwarded_target;
         use crate::preview::{Access, PreviewKey};
         let dir = tempfile::tempdir().unwrap();
@@ -2376,26 +2492,88 @@ mod tests {
         engine(&open, None);
         let watch = claim(6090, false, true, Access::Watch);
         let control = claim(6090, false, true, Access::Control);
-        let target = |claims| forwarded_target(&key, claims, "stream", Some("token=guess"));
+        let exposed = claim(6090, false, false, Access::Control);
+        let to = |claims, rest| forwarded_target(&key, claims, true, rest, Some("token=guess"));
+        let stream = |claims| to(claims, "stream");
         assert_eq!(
-            relayed_stream(&tokened, &watch, &target(&watch)).await,
+            relayed_stream(&tokened, &watch, &stream(&watch)).await,
             Ok(101)
         );
         assert_eq!(
-            relayed_stream(&tokened, &control, &target(&control)).await,
+            relayed_stream(&tokened, &control, &stream(&control)).await,
             Ok(101)
         );
         assert_eq!(
-            relayed_stream(&open, &watch, &target(&watch)).await,
+            relayed_stream(&tokened, &exposed, &stream(&exposed)).await,
+            Ok(101)
+        );
+        assert_eq!(
+            relayed_stream(&open, &watch, &stream(&watch)).await,
             Err(409)
         );
         assert_eq!(
-            relayed_stream(&open, &control, &target(&control)).await,
+            relayed_stream(&open, &control, &stream(&control)).await,
             Ok(101)
         );
         assert_eq!(
-            relayed_stream(&tokened, &watch, &target(&control)).await,
+            relayed_stream(&tokened, &watch, &stream(&control)).await,
             Err(409)
+        );
+        for rest in ["", "viewer.js", "view.js"] {
+            let page = through_proxy(&tokened, &watch, "GET", &to(&watch, rest), false)
+                .await
+                .unwrap();
+            assert_eq!(page.status, 200, "{rest}");
+            assert!(page.headers.get("x-kumoba-access").is_none());
+            assert_eq!(
+                through_proxy(&open, &watch, "GET", &to(&watch, rest), false)
+                    .await
+                    .err(),
+                Some(409)
+            );
+        }
+        let streamed = through_proxy(&tokened, &watch, "GET", &stream(&watch), true)
+            .await
+            .unwrap();
+        assert!(streamed.headers.get("x-kumoba-access").is_none());
+    }
+
+    #[test]
+    fn the_helper_gets_the_control_token_then_the_watch_token_on_stdin() {
+        let tokens = crate::preview::PreviewKey::from_bytes(&[7; 32]).view_tokens("s1");
+        let (name, value, input) = super::helper_tokens(&tokens);
+        assert_eq!((name, value), ("KUMOBA_DESKTOP_VIEW_TOKENS", "stdin"));
+        assert_eq!(input, format!("{}\n{}\n", tokens.control, tokens.watch));
+    }
+
+    #[tokio::test]
+    async fn a_watch_link_reaches_no_other_app_on_the_live_view_port() {
+        use crate::preview::Access;
+        let dir = tempfile::tempdir().unwrap();
+        let watch = claim(6090, false, true, Access::Watch);
+        let plain = dir.path().join("plain.sock");
+        guest_app(&plain, "HTTP/1.0 200 OK\r\ncontent-length: 2\r\n\r\nhi");
+        let upgraded = dir.path().join("upgraded.sock");
+        guest_app(
+            &upgraded,
+            "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n",
+        );
+        for method in ["GET", "POST"] {
+            assert_eq!(
+                through_proxy(&plain, &watch, method, "/admin", false)
+                    .await
+                    .err(),
+                Some(409)
+            );
+        }
+        assert_eq!(relayed_stream(&upgraded, &watch, "/stream").await, Err(409));
+        let exposed = claim(6090, false, false, Access::Control);
+        assert_eq!(
+            through_proxy(&plain, &exposed, "POST", "/admin", false)
+                .await
+                .ok()
+                .map(|r| r.status),
+            Some(200)
         );
     }
 
@@ -2436,7 +2614,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_engine_takes_the_daemon_tokens_and_only_a_tokened_engine_passes_the_probe() {
-        use super::{guards_its_stream, with_view_token};
+        use super::{grants_watching, with_view_token};
         let dir = tempfile::tempdir().unwrap();
         let tokens = crate::preview::PreviewKey::from_bytes(&[7; 32]).view_tokens("s1");
         let (tokened, open) = (
@@ -2445,8 +2623,16 @@ mod tests {
         );
         engine(&tokened, Some(&tokens));
         engine(&open, None);
-        assert!(guards_its_stream(UnixStream::connect(&tokened).await.unwrap(), 6090).await);
-        assert!(!guards_its_stream(UnixStream::connect(&open).await.unwrap(), 6090).await);
+        let watch = tokens.watch.clone();
+        let probe = |socket: std::path::PathBuf| {
+            let watch = watch.clone();
+            async move { grants_watching(UnixStream::connect(socket).await.unwrap(), &watch).await }
+        };
+        assert!(probe(tokened.clone()).await);
+        assert!(!probe(open.clone()).await);
+        let older = dir.path().join("older.sock");
+        guest_app(&older, "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        assert!(!probe(older).await);
         for token in [&tokens.watch, &tokens.control] {
             let query = with_view_token(Some("token=guess&view=1"), token);
             assert_eq!(stream_status(&tokened, &query).await, "400");

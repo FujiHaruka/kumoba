@@ -73,6 +73,7 @@ export type FakeKumobad = {
   downloadsClosed: number;
   imagesCut: boolean;
   watchLinks: boolean;
+  desktop: "linux" | "linux-vnc-only" | "macos";
   desktopRequests: unknown[];
   stall: (method: string, path: string) => boolean;
   stalled: string[];
@@ -146,6 +147,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     downloadsClosed: 0,
     imagesCut: false,
     watchLinks: false,
+    desktop: "linux",
     desktopRequests: [],
     stall: () => false,
     stalled: [],
@@ -342,10 +344,26 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           expiresAtMs: Date.now() + 60_000,
         });
       } else if (method === "POST" && action === "desktop") {
-        const asked = JSON.parse((await body(request)).toString()) as { ttlSeconds: number };
+        const asked = JSON.parse((await body(request)).toString()) as {
+          ttlSeconds: number;
+          viewer?: string;
+        };
         fake.desktopRequests.push(asked);
+        const vnc =
+          fake.desktop === "linux-vnc-only" || (fake.desktop === "linux" && asked.viewer === "vnc");
+        if (vnc) {
+          send(response, 200, {
+            ...link(
+              fake,
+              "/v1/preview/token-6080/vnc.html?autoconnect=1&resize=remote&path=v1%2Fpreview%2Ftoken-6080%2F"
+            ),
+            expiresAtMs: Date.now() + asked.ttlSeconds * 1000,
+            viewer: "vnc",
+          });
+          return;
+        }
         send(response, 200, {
-          ...link(fake, "/v1/preview/token-host/"),
+          ...link(fake, `/v1/preview/token-${fake.desktop === "macos" ? "host" : "6090"}/`),
           expiresAtMs: Date.now() + asked.ttlSeconds * 1000,
           viewer: "stream",
           ...(fake.watchLinks
