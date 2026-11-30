@@ -225,7 +225,13 @@ impl Sandbox {
                 "host mounts are not supported in macOS sandboxes yet".into(),
             ));
         }
-        let (permit, machine_permit) = self.inner.slots(machine.is_some(), reservation)?;
+        let slot = self.inner.slot(
+            crate::admission::Need {
+                memory_mib: self.manifest.config.memory_mib.into(),
+                macos: machine.is_some(),
+            },
+            reservation,
+        )?;
         self.last_exit = None;
         let machine_vm = machine.is_some();
         let boot_timeout = if machine_vm {
@@ -343,8 +349,7 @@ impl Sandbox {
             if let Some(broker) = &mut broker {
                 let _ = broker.shutdown().await;
             }
-            drop(permit);
-            drop(machine_permit);
+            drop(slot);
             drop(socket_dir);
             let _ = exit_tx.send(Some(crate::VmExit {
                 at,

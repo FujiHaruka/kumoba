@@ -26,9 +26,17 @@ struct TestHost {
 
 impl TestHost {
     async fn new(max_running: usize, labels: &[(&str, &str)]) -> Self {
+        Self::within(max_running, labels, None).await
+    }
+
+    async fn within(
+        max_running: usize,
+        labels: &[(&str, &str)],
+        memory_budget_mib: Option<u64>,
+    ) -> Self {
         let daemon = Daemon::new();
         let runtime = daemon
-            .runtime_with(Duration::from_millis(300), max_running)
+            .runtime_within(Duration::from_millis(300), max_running, memory_budget_mib)
             .await;
         let labels = labels
             .iter()
@@ -156,14 +164,26 @@ impl TestFleet {
         } else {
             Bytes::from(body.to_string())
         };
-        let request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
-            .header("content-type", "application/json")
-            .body(Full::new(body))
-            .unwrap();
-        reply(&mut self.sender, request).await
+        let request = || {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Full::new(body.clone()))
+                .unwrap()
+        };
+        if self.sender.ready().await.is_err() {
+            self.sender = connect(self.fleet.clone(), Listener::Api).await;
+        }
+        match self.sender.send_request(request()).await {
+            Ok(response) => read(response).await,
+            Err(error) if error.is_canceled() => {
+                self.sender = connect(self.fleet.clone(), Listener::Api).await;
+                reply(&mut self.sender, request()).await
+            }
+            Err(error) => panic!("{error}"),
+        }
     }
 }
 
@@ -180,7 +200,10 @@ async fn reply(
     sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
     request: Request<Full<Bytes>>,
 ) -> (u16, Option<String>, Value) {
-    let response = sender.send_request(request).await.unwrap();
+    read(sender.send_request(request).await.unwrap()).await
+}
+
+async fn read(response: hyper::Response<hyper::body::Incoming>) -> (u16, Option<String>, Value) {
     let status = response.status().as_u16();
     let retry = response
         .headers()
@@ -350,6 +373,115 @@ async fn a_host_at_its_limit_sends_a_create_with_start_to_the_next() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_sandbox_goes_to_a_host_whose_memory_budget_can_hold_it() {
+    let small = TestHost::within(8, &[], Some(4096)).await;
+    let large = TestHost::within(1, &[], Some(8192)).await;
+    let mut fleet = TestFleet::new(&[small.new_host(None), large.new_host(None)]).await;
+    for body in [
+        json!({"image": "default", "memoryMib": 6144}),
+        json!({"image": "default", "memoryMib": 6144, "start": true, "network": {"mode": "blocked"}}),
+    ] {
+        let (status, _, created) = fleet.call("POST", "/v1/sandboxes", body).await;
+        assert!(
+            status == 200 || created["error"] == "internal",
+            "{status}: {created}"
+        );
+        assert_eq!(small.sandboxes(), 0, "{created}");
+    }
+    let mut fleet = TestFleet::new(&[small.new_host(None)]).await;
+    let begun = std::time::Instant::now();
+    let (status, retry, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "memoryMib": 6144, "start": true, "waitMs": 60000}),
+        )
+        .await;
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        (status, body["error"].as_str(), retry),
+        (422, Some("exceeds_host_memory"), None),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_refuses_the_memory_passes_the_create_to_the_next_one() {
+    let (socket, _dir) = scripted_host(
+        json!({
+            "hostId": "tiny", "version": super::health::VERSION, "labels": {}, "draining": false,
+            "images": [{"name": "default", "kind": "linux"}]
+        }),
+        json!({"running": 0, "maxRunning": 10}),
+        422,
+        json!({"error": "exceeds_host_memory", "message": "too big"}),
+    )
+    .await;
+    let tiny = || NewHost {
+        host_id: "tiny".into(),
+        url: format!("unix://{}", socket.display()),
+        preview_url: None,
+        labels: BTreeMap::new(),
+        credentials: Credentials {
+            token: "t".into(),
+            ..Credentials::default()
+        },
+    };
+    let roomy = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[tiny(), roomy.new_host(None)]).await;
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    assert!(created["id"].as_str().unwrap().starts_with(&roomy.id));
+    let mut fleet = TestFleet::new(&[tiny()]).await;
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (422, Some("exceeds_host_memory")),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_rank_by_the_smaller_of_free_slots_and_free_memory() {
+    let crowded = TestHost::within(8, &[], Some(8192)).await;
+    let spare = TestHost::within(2, &[], Some(8192)).await;
+    let _held = futures_block(crowded.runtime.reserve(
+        &{
+            let mut config = kumoba::SandboxConfig::new(crowded.daemon.image());
+            config.memory_mib = 6144;
+            config
+        },
+        Duration::ZERO,
+    ))
+    .unwrap();
+    let fleet = TestFleet::new(&[crowded.new_host(None), spare.new_host(None)]).await;
+    let order: Vec<String> = super::place::candidates(
+        &fleet.fleet.registry.hosts(),
+        2,
+        "default",
+        &BTreeMap::new(),
+        4096,
+    )
+    .unwrap()
+    .iter()
+    .map(|host| host.record.host_id.clone())
+    .collect();
+    assert_eq!(order, [spare.id.clone(), crowded.id.clone()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_create_with_start_waits_for_a_slot_on_any_host() {
     let first = TestHost::new(1, &[]).await;
     let second = TestHost::new(1, &[]).await;
@@ -514,6 +646,29 @@ async fn a_host_that_stops_answering_is_host_unavailable_while_the_other_works()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn capacity_sums_memory_budgets_only_when_every_host_has_one() {
+    let small = TestHost::within(4, &[], Some(4096)).await;
+    let large = TestHost::within(4, &[], Some(8192)).await;
+    let unbounded = TestHost::new(4, &[]).await;
+    let _held = (hold(&small, 1), hold(&unbounded, 1));
+    let mut fleet = TestFleet::new(&[small.new_host(None), large.new_host(None)]).await;
+    let (_, _, capacity) = fleet.call("GET", "/v1/capacity", Value::Null).await;
+    assert_eq!(
+        (
+            capacity["memoryMibInUse"].clone(),
+            capacity["memoryMibBudget"].clone()
+        ),
+        (512.into(), 12288.into())
+    );
+    let mut fleet = TestFleet::new(&[small.new_host(None), unbounded.new_host(None)]).await;
+    let (_, _, capacity) = fleet.call("GET", "/v1/capacity", Value::Null).await;
+    assert_eq!(capacity["memoryMibInUse"], 1024);
+    assert!(capacity.get("memoryMibBudget").is_none(), "{capacity}");
+    let listed = capacity["hosts"].as_array().unwrap();
+    assert!(listed.iter().any(|host| host["memoryMibBudget"] == 4096));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reads_merge_across_hosts() {
     let first = TestHost::new(2, &[]).await;
     let second = TestHost::new(3, &[]).await;
@@ -550,6 +705,8 @@ async fn reads_merge_across_hosts() {
         (capacity["running"].clone(), capacity["maxRunning"].clone()),
         (1.into(), 5.into())
     );
+    assert_eq!(capacity["memoryMibInUse"], 512);
+    assert!(capacity.get("memoryMibBudget").is_none(), "{capacity}");
     assert_eq!(capacity["draining"], false);
     assert_eq!(capacity["hosts"].as_array().unwrap().len(), 2);
     let (_, _, images) = fleet.call("GET", "/v1/images", Value::Null).await;
@@ -1092,6 +1249,14 @@ async fn old_host(info: Option<Value>) -> (PathBuf, tempfile::TempDir) {
 }
 
 async fn fake_host(info: Option<Value>, create_status: u16) -> (PathBuf, tempfile::TempDir) {
+    fake_host_serving(info, create_status, None).await
+}
+
+async fn fake_host_serving(
+    info: Option<Value>,
+    create_status: u16,
+    metrics: Option<(&'static str, &'static str)>,
+) -> (PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("old.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -1103,6 +1268,14 @@ async fn fake_host(info: Option<Value>, create_status: u16) -> (PathBuf, tempfil
                     move |request: Request<hyper::body::Incoming>| {
                         let info = info.clone();
                         async move {
+                            if let ("/metrics", Some((content_type, body))) =
+                                (request.uri().path(), metrics)
+                            {
+                                return hyper::Response::builder()
+                                    .status(200)
+                                    .header("content-type", content_type)
+                                    .body(Full::new(Bytes::from_static(body.as_bytes())));
+                            }
                             let (status, body) = match (request.uri().path(), &info) {
                                 ("/healthz", _) => (200, json!({"ok": true})),
                                 ("/v1/capacity", _) => {
@@ -1322,9 +1495,14 @@ async fn a_macos_image_goes_to_the_host_with_a_free_macos_slot() {
         });
     }
     let fleet = TestFleet::new(&hosts).await;
-    let candidates =
-        super::place::candidates(&fleet.fleet.registry.hosts(), 2, "macos", &BTreeMap::new())
-            .unwrap();
+    let candidates = super::place::candidates(
+        &fleet.fleet.registry.hosts(),
+        2,
+        "macos",
+        &BTreeMap::new(),
+        4096,
+    )
+    .unwrap();
     let order: Vec<&str> = candidates
         .iter()
         .map(|host| host.record.host_id.as_str())
@@ -1337,22 +1515,33 @@ async fn a_macos_image_goes_to_the_host_with_a_free_macos_slot() {
 }
 
 async fn macos_host(info: Value, capacity: Value) -> (PathBuf, tempfile::TempDir) {
+    scripted_host(info, capacity, 200, json!({"ok": true})).await
+}
+
+async fn scripted_host(
+    info: Value,
+    capacity: Value,
+    create_status: u16,
+    create: Value,
+) -> (PathBuf, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("mac.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (info, capacity) = (info.clone(), capacity.clone());
+            let (info, capacity, create) = (info.clone(), capacity.clone(), create.clone());
             tokio::spawn(async move {
                 let service =
                     hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
-                        let body = match request.uri().path() {
-                            "/v1/info" => info.clone(),
-                            "/v1/capacity" => capacity.clone(),
-                            _ => json!({"ok": true}),
+                        let (status, body) = match request.uri().path() {
+                            "/v1/info" => (200, info.clone()),
+                            "/v1/capacity" => (200, capacity.clone()),
+                            "/v1/sandboxes" => (create_status, create.clone()),
+                            _ => (200, json!({"ok": true})),
                         };
                         async move {
                             hyper::Response::builder()
+                                .status(status)
                                 .body(Full::new(Bytes::from(body.to_string())))
                         }
                     });
@@ -2403,6 +2592,241 @@ async fn an_image_only_an_unhealthy_host_serves_is_host_unavailable() {
         (400, Some("invalid_request")),
         "{body}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fleet_metrics_show_each_host_and_relay_what_the_hosts_report() {
+    let full = TestHost::new(1, &[]).await;
+    let gone = TestHost::new(1, &[]).await;
+    let (socket, _dir) = fake_host(
+        Some(json!({
+            "hostId": "older", "version": super::health::VERSION,
+            "images": [{"name": "default"}], "labels": {}, "draining": false
+        })),
+        503,
+    )
+    .await;
+    let older = NewHost {
+        host_id: "older".into(),
+        url: format!("unix://{}", socket.display()),
+        preview_url: None,
+        labels: BTreeMap::new(),
+        credentials: Credentials {
+            token: "t".into(),
+            ..Credentials::default()
+        },
+    };
+    let mut fleet = TestFleet::new(&[full.new_host(None), older, gone.new_host(None)]).await;
+    gone.stop();
+    fleet.poll().await;
+    fleet.poll().await;
+    let _slot = full
+        .runtime
+        .reserve(
+            &kumoba::SandboxConfig::new(full.daemon.image()),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    fleet.poll().await;
+    let (status, _, refused) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "start": true}),
+        )
+        .await;
+    assert_eq!(status, 429, "{refused}");
+    let stopped = full
+        .service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    let (status, _, forwarded) = fleet
+        .call(
+            "POST",
+            &format!("/v1/sandboxes/{}.{}/start", full.id, stopped.meta.id),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 429, "{forwarded}");
+
+    let mut stranger = connect(fleet.fleet.clone(), Listener::Api).await;
+    let unauthorized = Request::get("/metrics")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(reply(&mut stranger, unauthorized).await.0, 401);
+    let (status, _, text) = fleet.call("GET", "/metrics", Value::Null).await;
+    assert_eq!(status, 200);
+    let text = text.as_str().unwrap().to_string();
+    crate::metrics::tests::check_format(&text);
+    let samples: BTreeMap<&str, &str> = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.rsplit_once(' ').unwrap())
+        .collect();
+    let (full_id, gone_id) = (full.id.as_str(), gone.id.as_str());
+    for (series, value) in [
+        (
+            format!("kumobad_fleet_host_state{{host=\"{full_id}\",state=\"active\"}}"),
+            "1",
+        ),
+        (
+            format!("kumobad_fleet_host_state{{host=\"{full_id}\",state=\"unhealthy\"}}"),
+            "0",
+        ),
+        (
+            format!("kumobad_fleet_host_state{{host=\"{gone_id}\",state=\"unhealthy\"}}"),
+            "1",
+        ),
+        (
+            "kumobad_fleet_host_state{host=\"older\",state=\"active\"}".into(),
+            "1",
+        ),
+        (
+            format!("kumobad_fleet_host_running{{host=\"{full_id}\"}}"),
+            "1",
+        ),
+        (
+            format!("kumobad_fleet_host_max_running{{host=\"{full_id}\"}}"),
+            "1",
+        ),
+        (
+            format!("kumobad_fleet_host_draining{{host=\"{full_id}\"}}"),
+            "0",
+        ),
+        ("kumobad_fleet_host_max_running{host=\"older\"}".into(), "4"),
+        (
+            format!("kumobad_fleet_host_metrics_up{{host=\"{full_id}\"}}"),
+            "1",
+        ),
+        ("kumobad_fleet_host_metrics_up{host=\"older\"}".into(), "0"),
+        (
+            format!("kumobad_fleet_host_metrics_up{{host=\"{gone_id}\"}}"),
+            "0",
+        ),
+        ("kumobad_fleet_capacity_refusals_total".into(), "1"),
+        (format!("kumobad_running{{host=\"{full_id}\"}}"), "1"),
+        (
+            format!("kumobad_capacity_refusals_total{{host=\"{full_id}\"}}"),
+            "2",
+        ),
+        (
+            format!("kumobad_sandboxes_stopped_total{{host=\"{full_id}\",reason=\"crash\"}}"),
+            "0",
+        ),
+        (
+            format!("kumobad_boot_seconds_bucket{{host=\"{full_id}\",le=\"+Inf\"}}"),
+            "0",
+        ),
+    ] {
+        assert_eq!(
+            samples.get(series.as_str()),
+            Some(&value),
+            "{series} in {text}"
+        );
+    }
+    for series in [
+        "kumobad_running{host=\"older\"}".to_string(),
+        format!("kumobad_running{{host=\"{gone_id}\"}}"),
+        format!("kumobad_fleet_host_running{{host=\"{gone_id}\"}}"),
+        format!("kumobad_fleet_host_max_running{{host=\"{gone_id}\"}}"),
+    ] {
+        assert!(!samples.contains_key(series.as_str()), "{series} in {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_with_a_broken_metrics_body_is_dropped_and_the_fleet_scrape_still_parses() {
+    let good = TestHost::new(1, &[]).await;
+    let text = "text/plain; version=0.0.4";
+    let mut hosts = vec![good.new_host(None)];
+    let mut held = Vec::new();
+    for (host_id, content_type, body) in [
+        (
+            "html",
+            "text/html",
+            "<html><body>bad gateway</body></html>\n",
+        ),
+        (
+            "injects",
+            text,
+            "# TYPE kumobad_fleet_host_state gauge\nkumobad_fleet_host_state{host=\"x\",state=\"active\"} 1\n",
+        ),
+        (
+            "truncated",
+            text,
+            "# TYPE kumobad_running gauge\nkumobad_running 1\nkumobad_runn",
+        ),
+        (
+            "labelled",
+            text,
+            "# TYPE kumobad_running gauge\nkumobad_running{host=\"spoofed\"} 3\n",
+        ),
+    ] {
+        let (socket, dir) = fake_host_serving(
+            Some(json!({
+                "hostId": host_id, "version": super::health::VERSION,
+                "images": [{"name": "default"}], "labels": {}, "draining": false
+            })),
+            503,
+            Some((content_type, body)),
+        )
+        .await;
+        held.push(dir);
+        hosts.push(NewHost {
+            host_id: host_id.into(),
+            url: format!("unix://{}", socket.display()),
+            preview_url: None,
+            labels: BTreeMap::new(),
+            credentials: Credentials {
+                token: "t".into(),
+                ..Credentials::default()
+            },
+        });
+    }
+    let mut fleet = TestFleet::new(&hosts).await;
+    let (status, _, body) = fleet.call("GET", "/metrics", Value::Null).await;
+    assert_eq!(status, 200);
+    let body = body.as_str().unwrap().to_string();
+    crate::metrics::tests::check_format(&body);
+    let good_id = good.id.as_str();
+    for (series, present) in [
+        (
+            format!("kumobad_fleet_host_metrics_up{{host=\"{good_id}\"}} 1"),
+            true,
+        ),
+        (
+            "kumobad_fleet_host_metrics_up{host=\"html\"} 0".into(),
+            true,
+        ),
+        (
+            "kumobad_fleet_host_metrics_up{host=\"injects\"} 0".into(),
+            true,
+        ),
+        (
+            "kumobad_fleet_host_metrics_up{host=\"truncated\"} 0".into(),
+            true,
+        ),
+        (
+            "kumobad_fleet_host_metrics_up{host=\"labelled\"} 1".into(),
+            true,
+        ),
+        (
+            "kumobad_running{host=\"labelled\",exported_host=\"spoofed\"} 3".into(),
+            true,
+        ),
+        (format!("kumobad_running{{host=\"{good_id}\"}} 0"), true),
+        ("kumobad_running{host=\"truncated\"}".into(), false),
+        ("bad gateway".into(), false),
+        (
+            "state=\"active\"} 1\nkumobad_fleet_host_state{host=\"x\"".into(),
+            false,
+        ),
+    ] {
+        assert_eq!(body.contains(&series), present, "{series} in {body}");
+    }
+    assert_eq!(body.matches("# TYPE kumobad_fleet_host_state ").count(), 1);
 }
 
 #[test]

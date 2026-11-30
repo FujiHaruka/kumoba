@@ -254,6 +254,31 @@ describe("running capacity", () => {
     expect((await kumoba.capacity()).maxRunningSource).toEqual({ mode: "fixed" });
   });
 
+  it("reads the memory in use and the memory budget", async () => {
+    fake.maxRunning = 8;
+    fake.memory = { memoryMibInUse: 14336, memoryMibBudget: 14336 };
+    expect(await kumoba.capacity()).toMatchObject({
+      running: 0,
+      maxRunning: 8,
+      memoryMibInUse: 14336,
+      memoryMibBudget: 14336,
+    });
+    fake.memory = { memoryMibInUse: 512 };
+    const counted = await kumoba.capacity();
+    expect(counted.memoryMibInUse).toBe(512);
+    expect(counted).not.toHaveProperty("memoryMibBudget");
+  });
+
+  it("does not retry a sandbox larger than the host's memory budget", async () => {
+    fake.createRefusal = {
+      status: 422,
+      body: { error: "exceeds_host_memory", message: "more than this host's budget of 14336 MiB" },
+    };
+    const refused = await kumoba.create({ memoryMib: 16384 }).catch((error: unknown) => error);
+    expect(refused).toMatchObject({ status: 422, code: "exceeds_host_memory", retryable: false });
+    expect(fake.sandboxes.size).toBe(0);
+  });
+
   it("reads the limit when the daemon reports a derivation it does not know", async () => {
     fake.maxRunning = 5;
     fake.maxRunningSource = { mode: "fleet", hosts: 3 };
