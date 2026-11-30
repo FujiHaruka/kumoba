@@ -346,6 +346,48 @@ pub(crate) fn repair(path: &Path, base: &Path) -> io::Result<Repair> {
     Ok(repair)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    Layer(u64),
+    Base,
+}
+
+pub(crate) fn sources(layer: &Path, base: &Path) -> io::Result<Vec<(u64, u64, Source)>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(layer)?;
+    let layout = Layout::read(&file)?;
+    let mut mappings = layout.mappings(&file)?.into_iter().peekable();
+    check_base(&layout, base)?;
+    let mut runs: Vec<(u64, u64, Source)> = Vec::new();
+    for guest in 0..layout.guest_clusters() {
+        let offset = guest * CLUSTER;
+        let length = CLUSTER.min(layout.size - offset);
+        let source = match mappings.next_if(|(mapped, _)| *mapped == guest) {
+            Some((_, Mapping::Data(host))) => Some(Source::Layer(host * CLUSTER)),
+            Some((_, Mapping::Zero | Mapping::ZeroAt(_))) => None,
+            None => Some(Source::Base),
+        };
+        let Some(source) = source else {
+            continue;
+        };
+        if let Some((start, run, last)) = runs.last_mut()
+            && *start + *run == offset
+            && match (*last, source) {
+                (Source::Base, Source::Base) => true,
+                (Source::Layer(at), Source::Layer(next)) => at + *run == next,
+                _ => false,
+            }
+        {
+            *run += length;
+            continue;
+        }
+        runs.push((offset, length, source));
+    }
+    Ok(runs)
+}
+
 pub(crate) fn flatten(
     layer: &Path,
     base: &Path,
