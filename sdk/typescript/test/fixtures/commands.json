@@ -720,6 +720,57 @@
     },
     {
       "in": {
+        "id": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "export",
+      "output": "bytes",
+      "path": "/v1/sandboxes/{id}/export",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "Write a stopped sandbox to an archive that import recreates it from, on this host or another"
+    },
+    {
+      "in": {
+        "content": "bytes",
+        "host": "query"
+      },
+      "input": "bytes",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "description": "File content; @path reads a local file, @- reads stdin",
+            "type": "string"
+          },
+          "host": {
+            "description": "Under kumobad fleet, the host to create it on; a single kumobad accepts and ignores it",
+            "type": "string"
+          }
+        },
+        "required": ["content"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "import",
+      "output": "json",
+      "path": "/v1/sandboxes/import",
+      "positional": [],
+      "rest": null,
+      "summary": "Create a stopped sandbox from an archive that export wrote, with its disk, labels and settings"
+    },
+    {
+      "in": {
         "id": "path",
         "path": "query",
         "user": "query"
