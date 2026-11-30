@@ -1658,7 +1658,7 @@ mod tests {
         let runtime = daemon.runtime().await;
         let service = daemon.service(runtime.clone()).await;
         let (server, client) = UnixStream::pair().unwrap();
-        crate::serve(
+        crate::listen::serve(
             server,
             service,
             Arc::new(b"token".to_vec()),
@@ -1715,7 +1715,7 @@ mod tests {
         let daemon = crate::testing::Daemon::new();
         let service = daemon.service(daemon.runtime().await).await;
         let (server, client) = UnixStream::pair().unwrap();
-        crate::serve(
+        crate::listen::serve(
             server,
             service,
             Arc::new(b"token".to_vec()),

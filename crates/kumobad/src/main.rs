@@ -1,6 +1,7 @@
 mod access_log;
 mod catalog;
 mod http;
+mod listen;
 mod model;
 mod preview;
 mod service;
@@ -9,8 +10,6 @@ mod terminal;
 mod testing;
 mod tls;
 
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use kumoba::{AccessSink, Runtime, RuntimeConfig};
 use service::{Service, ServiceConfig};
 use std::{
@@ -21,8 +20,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::net::{TcpListener, TcpStream, UnixListener};
-use tokio_rustls::TlsAcceptor;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:7788";
 const DEFAULT_PREVIEW_LISTEN: &str = "127.0.0.1:7789";
@@ -284,49 +281,6 @@ fn options() -> Result<Options, String> {
     })
 }
 
-fn serve<S>(stream: S, service: Arc<Service>, token: Arc<Vec<u8>>, listener: http::Listener)
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let handler = service_fn(move |request| {
-            http::handle(request, service.clone(), token.clone(), listener)
-        });
-        let _ = hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(stream), handler)
-            .with_upgrades()
-            .await;
-    });
-}
-
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn accept(
-    stream: TcpStream,
-    tls: Option<TlsAcceptor>,
-    service: Arc<Service>,
-    token: Arc<Vec<u8>>,
-    listener: http::Listener,
-) {
-    let Some(acceptor) = tls else {
-        serve(stream, service, token, listener);
-        return;
-    };
-    tokio::spawn(async move {
-        let peer = stream.peer_addr().ok();
-        let error = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
-        {
-            Ok(Ok(stream)) => return serve(stream, service, token, listener),
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => "the TLS handshake timed out".to_string(),
-        };
-        eprintln!(
-            "{}",
-            serde_json::json!({"type": "kumobad", "event": "tls_refused", "peer": peer, "error": error})
-        );
-    });
-}
-
 const USAGE: &str = "\
 kumobad: serves microVM sandboxes over HTTP
 
@@ -445,49 +399,8 @@ async fn run() -> Result<(), String> {
     let token = Arc::new(options.token);
 
     let network = &options.network;
-    let unix = match &network.socket {
-        Some(path) => {
-            let _ = std::fs::remove_file(path);
-            let listener = UnixListener::bind(path)
-                .map_err(|error| format!("cannot listen on {}: {error}", path.display()))?;
-            std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-                .map_err(|error| error.to_string())?;
-            Some(listener)
-        }
-        None => None,
-    };
-    let tcp = match &network.listen {
-        Some(address) => match TcpListener::bind(address).await {
-            Ok(listener) => Some(listener),
-            Err(error) if network.listen_is_default => {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"type": "kumobad", "event": "listen_skipped", "listen": address, "error": error.to_string()})
-                );
-                None
-            }
-            Err(error) => return Err(format!("cannot listen on {address}: {error}")),
-        },
-        None => None,
-    };
-    let listening = tcp.as_ref().and_then(|_| network.listen.clone());
-    let browser = match &network.preview_listen {
-        Some(address) => match TcpListener::bind(address).await {
-            Ok(listener) => Some(listener),
-            Err(error) if network.listen_is_default => {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"type": "kumobad", "event": "preview_listen_skipped", "listen": address, "error": error.to_string()})
-                );
-                None
-            }
-            Err(error) => return Err(format!("cannot listen on {address}: {error}")),
-        },
-        None => None,
-    };
-    let previewing = browser
-        .as_ref()
-        .and_then(|_| network.preview_listen.clone());
+    let listening = listen::bind(network, acceptors.as_ref()).await?;
+    let previewing = listening.preview_listen.clone();
     let scheme = if acceptors.is_some() { "https" } else { "http" };
     let preview_url = network.preview_url.clone().or_else(|| {
         previewing
@@ -500,7 +413,7 @@ async fn run() -> Result<(), String> {
         "event": "ready",
         "version": env!("CARGO_PKG_VERSION"),
         "socket": network.socket,
-        "listen": listening,
+        "listen": listening.listen,
         "previewListen": previewing,
         "previewUrl": preview_url,
         "tokenFile": options.token_file,
@@ -510,8 +423,6 @@ async fn run() -> Result<(), String> {
         ready["tls"] = serde_json::json!(if acceptors.mutual { "mutual" } else { "server" });
     }
     eprintln!("{ready}");
-    let api_tls = acceptors.as_ref().map(|acceptors| acceptors.api.clone());
-    let preview_tls = acceptors.map(|acceptors| acceptors.preview);
 
     let reaper = service.clone();
     tokio::spawn(async move {
@@ -524,20 +435,10 @@ async fn run() -> Result<(), String> {
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|error| error.to_string())?;
-    loop {
-        tokio::select! {
-            accepted = async { unix.as_ref().unwrap().accept().await }, if unix.is_some() => {
-                if let Ok((stream, _)) = accepted { serve(stream, service.clone(), token.clone(), http::Listener::Api); }
-            }
-            accepted = async { tcp.as_ref().unwrap().accept().await }, if tcp.is_some() => {
-                if let Ok((stream, _)) = accepted { accept(stream, api_tls.clone(), service.clone(), token.clone(), http::Listener::Api); }
-            }
-            accepted = async { browser.as_ref().unwrap().accept().await }, if browser.is_some() => {
-                if let Ok((stream, _)) = accepted { accept(stream, preview_tls.clone(), service.clone(), token.clone(), http::Listener::Browser); }
-            }
-            _ = tokio::signal::ctrl_c() => break,
-            _ = terminate.recv() => break,
-        }
+    listening.serve(service.clone(), token);
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
     }
     service.stop_all().await;
     if let Some(path) = &options.network.socket {
@@ -657,56 +558,91 @@ mod tests {
         );
     }
 
-    struct TlsDaemon {
+    struct Running {
         _daemon: crate::testing::Daemon,
-        _certs: tempfile::TempDir,
+        _dir: tempfile::TempDir,
         authority: Authority,
         api: SocketAddr,
         preview: SocketAddr,
+        socket: PathBuf,
     }
 
-    async fn listen(
-        acceptor: tokio_rustls::TlsAcceptor,
-        service: Arc<crate::Service>,
-        listener: crate::http::Listener,
-    ) -> SocketAddr {
-        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = tcp.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = tcp.accept().await {
-                crate::accept(
-                    stream,
-                    Some(acceptor.clone()),
-                    service.clone(),
-                    Arc::new(b"token".to_vec()),
-                    listener,
-                );
-            }
-        });
-        address
-    }
-
-    async fn tls_daemon(mutual: bool) -> TlsDaemon {
+    async fn running(tls: Option<bool>) -> Running {
         let daemon = crate::testing::Daemon::new();
         let service = daemon.service(daemon.runtime().await).await;
-        let certs = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let authority = Authority::new("kumoba test CA");
         let server = authority.server();
-        let files = tls::TlsFiles {
-            cert: write(certs.path(), "cert.pem", &server.pem),
-            key: write(certs.path(), "key.pem", &server.key_pem),
-            client_ca: mutual.then(|| write(certs.path(), "ca.pem", &authority.pem())),
-        };
-        let acceptors = tls::load(&files).unwrap();
-        let api = listen(acceptors.api, service.clone(), crate::http::Listener::Api).await;
-        let preview = listen(acceptors.preview, service, crate::http::Listener::Browser).await;
-        TlsDaemon {
+        let socket = dir.path().join("kumobad.sock");
+        let mut pairs = vec![
+            ("KUMOBAD_SOCKET", socket.clone()),
+            ("KUMOBAD_LISTEN", "127.0.0.1:0".into()),
+            ("KUMOBAD_PREVIEW_LISTEN", "127.0.0.1:0".into()),
+        ];
+        if let Some(mutual) = tls {
+            pairs.push((
+                "KUMOBAD_TLS_CERT",
+                write(dir.path(), "cert.pem", &server.pem),
+            ));
+            pairs.push((
+                "KUMOBAD_TLS_KEY",
+                write(dir.path(), "key.pem", &server.key_pem),
+            ));
+            if mutual {
+                pairs.push((
+                    "KUMOBAD_TLS_CLIENT_CA",
+                    write(dir.path(), "ca.pem", &authority.pem()),
+                ));
+            }
+        }
+        let pairs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(name, value)| (*name, value.to_str().unwrap()))
+            .collect();
+        let network = configure(&pairs).unwrap();
+        let acceptors = network.tls.as_ref().map(tls::load).transpose().unwrap();
+        let listening = crate::listen::bind(&network, acceptors.as_ref())
+            .await
+            .unwrap();
+        let [api, preview] = listening.addresses().map(Option::unwrap);
+        listening.serve(service, Arc::new(b"token".to_vec()));
+        Running {
             _daemon: daemon,
-            _certs: certs,
+            _dir: dir,
             authority,
             api,
             preview,
+            socket,
         }
+    }
+
+    async fn plain_get<S>(stream: S, path: &str, token: Option<&str>) -> Result<u16, String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|error| error.to_string())?;
+        tokio::spawn(connection);
+        let mut request = hyper::Request::get(path).header("host", "localhost");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = sender
+            .send_request(request.body(Empty::<Bytes>::new()).unwrap())
+            .await
+            .map_err(|error| chain(&error))?;
+        Ok(response.status().as_u16())
+    }
+
+    fn chain(error: &(dyn std::error::Error + 'static)) -> String {
+        let mut text = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            text.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+        text
     }
 
     async fn get(
@@ -720,120 +656,89 @@ mod tests {
             .connect(ServerName::try_from("localhost").unwrap(), stream)
             .await
             .map_err(|error| error.to_string())?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|error| error.to_string())?;
-        tokio::spawn(connection);
-        let mut request = hyper::Request::get(path).header("host", "localhost");
-        if let Some(token) = token {
-            request = request.header("authorization", format!("Bearer {token}"));
-        }
-        let response = sender
-            .send_request(request.body(Empty::<Bytes>::new()).unwrap())
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(response.status().as_u16())
+        plain_get(stream, path, token).await
+    }
+
+    async fn tcp(address: SocketAddr) -> tokio::net::TcpStream {
+        tokio::net::TcpStream::connect(address).await.unwrap()
     }
 
     #[tokio::test]
     async fn over_tls_the_api_answers_with_the_token_and_refuses_without_it() {
-        let daemon = tls_daemon(false).await;
+        let daemon = running(Some(false)).await;
         let trusting = daemon.authority.client_config(None);
-        assert_eq!(
-            get(daemon.api, trusting.clone(), "/v1/images", Some("token")).await,
-            Ok(200)
-        );
-        assert_eq!(
-            get(daemon.api, trusting.clone(), "/v1/images", None).await,
-            Ok(401)
-        );
-        assert_eq!(
-            get(daemon.api, trusting.clone(), "/v1/images", Some("other")).await,
-            Ok(401)
-        );
-        assert_eq!(
-            get(daemon.preview, trusting, "/healthz", None).await,
-            Ok(200)
-        );
+        let api = |path, token| get(daemon.api, trusting.clone(), path, token);
+        assert_eq!(api("/v1/images", Some("token")).await, Ok(200));
+        assert_eq!(api("/v1/images", None).await, Ok(401));
+        assert_eq!(api("/v1/images", Some("other")).await, Ok(401));
+        let preview = |path, token| get(daemon.preview, trusting.clone(), path, token);
+        assert_eq!(preview("/healthz", None).await, Ok(200));
+        assert_eq!(preview("/v1/images", Some("token")).await, Ok(404));
         let stranger = Authority::new("another CA").client_config(None);
-        let refused = get(daemon.api, stranger, "/v1/images", Some("token"))
-            .await
-            .unwrap_err();
-        assert!(refused.contains("UnknownIssuer"), "{refused}");
+        for address in [daemon.api, daemon.preview] {
+            let refused = get(address, stranger.clone(), "/healthz", None)
+                .await
+                .unwrap_err();
+            assert!(refused.contains("UnknownIssuer"), "{refused}");
+        }
     }
 
     #[tokio::test]
-    async fn without_tls_the_tcp_listener_speaks_plain_http_as_before() {
-        let daemon = crate::testing::Daemon::new();
-        let service = daemon.service(daemon.runtime().await).await;
-        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = tcp.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (stream, _) = tcp.accept().await.unwrap();
-            crate::accept(
-                stream,
-                None,
-                service,
-                Arc::new(b"token".to_vec()),
-                crate::http::Listener::Api,
+    async fn plain_http_to_either_tls_listener_gets_no_answer() {
+        let daemon = running(Some(false)).await;
+        for address in [daemon.api, daemon.preview] {
+            assert!(
+                plain_get(tcp(address).await, "/healthz", None)
+                    .await
+                    .is_err()
             );
-        });
-        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        }
+        let socket = tokio::net::UnixStream::connect(&daemon.socket)
             .await
             .unwrap();
-        tokio::spawn(connection);
-        let request = hyper::Request::get("/v1/images")
-            .header("authorization", "Bearer token")
-            .body(Empty::<Bytes>::new())
-            .unwrap();
-        assert_eq!(sender.send_request(request).await.unwrap().status(), 200);
+        assert_eq!(
+            plain_get(socket, "/v1/images", Some("token")).await,
+            Ok(200)
+        );
     }
 
     #[tokio::test]
-    async fn plain_http_to_a_tls_listener_gets_no_answer() {
-        let daemon = tls_daemon(false).await;
-        let stream = tokio::net::TcpStream::connect(daemon.api).await.unwrap();
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+    async fn without_tls_every_listener_speaks_plain_http_as_before() {
+        let daemon = running(None).await;
+        assert_eq!(
+            plain_get(tcp(daemon.api).await, "/v1/images", Some("token")).await,
+            Ok(200)
+        );
+        assert_eq!(
+            plain_get(tcp(daemon.preview).await, "/healthz", None).await,
+            Ok(200)
+        );
+        assert_eq!(
+            plain_get(tcp(daemon.preview).await, "/v1/images", Some("token")).await,
+            Ok(404)
+        );
+        let socket = tokio::net::UnixStream::connect(&daemon.socket)
             .await
             .unwrap();
-        tokio::spawn(connection);
-        let request = hyper::Request::get("/v1/images")
-            .header("authorization", "Bearer token")
-            .body(Empty::<Bytes>::new())
-            .unwrap();
-        assert!(sender.send_request(request).await.is_err());
+        assert_eq!(
+            plain_get(socket, "/v1/images", Some("token")).await,
+            Ok(200)
+        );
     }
 
     #[tokio::test]
     async fn with_mutual_tls_only_clients_the_ca_signed_get_in_and_they_still_need_the_token() {
-        let daemon = tls_daemon(true).await;
+        let daemon = running(Some(true)).await;
         let signed = daemon.authority.client();
         let with = |leaf| daemon.authority.client_config(leaf);
-        assert_eq!(
-            get(daemon.api, with(Some(&signed)), "/v1/images", Some("token")).await,
-            Ok(200)
-        );
-        assert_eq!(
-            get(daemon.api, with(Some(&signed)), "/v1/images", None).await,
-            Ok(401)
-        );
+        let api = |config, token| get(daemon.api, config, "/v1/images", token);
+        assert_eq!(api(with(Some(&signed)), Some("token")).await, Ok(200));
+        assert_eq!(api(with(Some(&signed)), None).await, Ok(401));
         let foreign = Authority::new("another CA").client();
-        assert!(
-            get(
-                daemon.api,
-                with(Some(&foreign)),
-                "/v1/images",
-                Some("token")
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            get(daemon.api, with(None), "/v1/images", Some("token"))
-                .await
-                .is_err()
-        );
+        let refused = api(with(Some(&foreign)), Some("token")).await.unwrap_err();
+        assert!(refused.contains("UnknownCA"), "{refused}");
+        let refused = api(with(None), Some("token")).await.unwrap_err();
+        assert!(refused.contains("CertificateRequired"), "{refused}");
         assert_eq!(
             get(daemon.preview, with(None), "/healthz", None).await,
             Ok(200)
