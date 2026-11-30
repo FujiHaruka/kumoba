@@ -9,7 +9,7 @@ mod route;
 mod tests;
 mod upstream;
 
-use crate::{listen, tokens::Tokens};
+use crate::{listen, stderr::Level, tokens::Tokens};
 use health::{Registry, State};
 use hosts::{Credentials, NewHost, Store};
 use serde_json::{Value, json};
@@ -139,6 +139,7 @@ Environment, all optional:
 
 pub async fn main(args: &[String]) -> i32 {
     let lookup = |name: &str| std::env::var_os(name);
+    let serving = matches!(args.first().map(String::as_str), None | Some("serve"));
     let result = match args.first().map(String::as_str) {
         None | Some("serve") => serve(&lookup).await,
         Some("--help" | "-h" | "help") => {
@@ -163,10 +164,21 @@ pub async fn main(args: &[String]) -> i32 {
     };
     match result {
         Ok(code) => code,
+        Err(error) if serving => {
+            crate::fatal(&error);
+            1
+        }
         Err(error) => {
             eprintln!("kumobad fleet: {error}");
             1
         }
+    }
+}
+
+fn host_level(state: State) -> Level {
+    match state {
+        State::Active | State::Draining => Level::Info,
+        State::Unhealthy | State::Refused => Level::Warn,
     }
 }
 
@@ -658,8 +670,6 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = listening.preview_url.clone();
     let mut ready = json!({
-        "type": "kumobad",
-        "event": "fleet_ready",
         "version": health::VERSION,
         "socket": listening.socket,
         "listen": listening.listen,
@@ -672,7 +682,7 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
     if let Some(mode) = listening.tls {
         ready["tls"] = json!(mode);
     }
-    crate::stderr::line(ready);
+    crate::stderr::event(Level::Info, "fleet_ready", ready);
     let socket = listening.socket.clone();
     let poller = fleet.clone();
     tokio::spawn(async move {
@@ -683,13 +693,15 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
             for host in poller.registry.hosts().iter() {
                 let state = host.state(poller.unhealthy_after);
                 if states.insert(host.record.host_id.clone(), state) != Some(state) {
-                    crate::stderr::line(json!({
-                        "type": "kumobad",
-                        "event": "fleet_host",
-                        "hostId": host.record.host_id,
-                        "state": state,
-                        "error": host.describe(poller.unhealthy_after)["lastError"],
-                    }));
+                    crate::stderr::event(
+                        host_level(state),
+                        "fleet_host",
+                        json!({
+                            "hostId": host.record.host_id,
+                            "state": state,
+                            "error": host.describe(poller.unhealthy_after)["lastError"],
+                        }),
+                    );
                 }
             }
         }
