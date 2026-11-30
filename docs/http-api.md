@@ -100,6 +100,8 @@ Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In
 
 Without `start` the new sandbox is **stopped**. With `"start": true` kumobad holds a running slot before it copies the image's disk, then boots the sandbox and answers once it has started. When no slot is free it answers 429 `capacity` at once, with nothing created. `waitMs` (only with `start`, at most 600000) waits up to that many milliseconds for a slot first; slots go to waiting requests in the order they asked. If the boot fails, or the client disconnects before the answer, kumobad deletes the sandbox, so a failed create with `start` leaves no disk behind. A client that disconnects while its disk is still copying gives its slot back at once, and the copy is deleted when it finishes. Until the answer has been handed to the client, the sandbox is recorded as `"ephemeral": true`, so if kumobad stops before then it deletes the sandbox when it starts again. A macOS image waits for both kinds of slot without holding one while it waits for the other. On a Mac a macOS sandbox can still fail its boot with 429 when VMs of other apps hold Apple's two-VM limit; that is only known once the VM starts. A kumobad from 0.8 or earlier answers `start` and `waitMs` with 400 `invalid_request` and the message `` unknown field `start` ``.
 
+A create and `POST /v1/run` also take `placement`, a JSON object such as `{"zone": "a"}` that a fleet of kumobad hosts uses to pick a host. A single kumobad accepts and ignores it, so the same request works against either; anything other than an object is 400 `invalid_request`.
+
 Returns a summary, `"state": "started"` with `start` and `"stopped"` without:
 
 ```json
@@ -158,7 +160,7 @@ A bare `argv[0]` such as `python3` is looked up on the guest's `PATH` through `/
 
 ### One-shot
 
-`POST /v1/run` takes the exec fields plus the create fields (`image`, default `"default"`, `cpu`, `memoryMib`, `labels`, `network`, `waitMs`). Like a create with `start`, it holds a running slot before it copies the disk, so at the limit it answers 429 `capacity` at once. It creates a sandbox, starts it, streams the command's events exactly like exec, and deletes the sandbox when the command ends or the client disconnects, including a disconnect while the sandbox is still booting. The stream starts with `{"type":"sandbox","id":"..."}`. The sandbox's summary carries `"ephemeral": true` while it exists, and if kumobad stops during a run it deletes that sandbox when it starts again.
+`POST /v1/run` takes the exec fields plus the create fields (`image`, default `"default"`, `cpu`, `memoryMib`, `labels`, `network`, `waitMs`, `placement`). Like a create with `start`, it holds a running slot before it copies the disk, so at the limit it answers 429 `capacity` at once. It creates a sandbox, starts it, streams the command's events exactly like exec, and deletes the sandbox when the command ends or the client disconnects, including a disconnect while the sandbox is still booting. The stream starts with `{"type":"sandbox","id":"..."}`. The sandbox's summary carries `"ephemeral": true` while it exists, and if kumobad stops during a run it deletes that sandbox when it starts again.
 
 ## Shell
 

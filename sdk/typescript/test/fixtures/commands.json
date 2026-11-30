@@ -74,6 +74,7 @@
         "labels": "body",
         "memoryMib": "body",
         "network": "body",
+        "placement": "body",
         "timeoutMs": "body",
         "user": "body",
         "waitMs": "body"
@@ -157,6 +158,11 @@
             },
             "type": "object"
           },
+          "placement": {
+            "additionalProperties": true,
+            "description": "Where a kumobad fleet should place the sandbox, such as {\"zone\": \"a\"}; a single kumobad accepts and ignores it",
+            "type": "object"
+          },
           "timeoutMs": {
             "default": 600000,
             "description": "Kill the command after this many milliseconds",
@@ -198,6 +204,7 @@
         "labels": "body",
         "memoryMib": "body",
         "network": "body",
+        "placement": "body",
         "start": "body",
         "waitMs": "body"
       },
@@ -271,6 +278,11 @@
                 "type": "string"
               }
             },
+            "type": "object"
+          },
+          "placement": {
+            "additionalProperties": true,
+            "description": "Where a kumobad fleet should place the sandbox, such as {\"zone\": \"a\"}; a single kumobad accepts and ignores it",
             "type": "object"
           },
           "start": {

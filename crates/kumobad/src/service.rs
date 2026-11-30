@@ -1194,6 +1194,7 @@ mod tests {
                     network: crate::model::NetworkSpec::default(),
                     start: false,
                     wait_ms: 0,
+                    placement: serde_json::Map::new(),
                 },
                 false,
             )

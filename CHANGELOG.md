@@ -14,6 +14,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 - kumobad re-reads its TLS certificate, key and client CA and its token file on `SIGHUP` (`systemctl reload` with `ExecReload=/bin/kill -HUP $MAINPID`), so certificates and tokens can be replaced without stopping sandboxes. New handshakes and requests use the new files while open connections, shells and live views carry on. A file that fails to load keeps the old value, and each reload logs `tls_reloaded` and `token_reloaded` with `ok` and, on failure, the reason, never the values.
 - `KUMOBAD_TOKEN_FILE_NEXT` names a second token kumobad accepts beside the current one, so clients can move to a new token with no moment when they are refused. A missing file means no second token.
 - kumobad logs `token_file_readable` with the path and mode, at startup and after each reload, when a token file is readable by its group or others.
+- `POST /v1/sandboxes` and `POST /v1/run` take a `placement` object, such as `{"zone": "a"}`, for a fleet of kumobad hosts to pick a host by. A single kumobad accepts and ignores it, so one request works against both.
 
 ### Changed
 

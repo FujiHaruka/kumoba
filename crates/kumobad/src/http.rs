@@ -2486,6 +2486,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_create_takes_and_ignores_fleet_placement() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let (mut sender, _connection) = connect(service).await;
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request(
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","placement":{"zone":"a","weights":{"gpu":2}}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.get("placement").is_none(), "{body}");
+        for (path, request) in [
+            (
+                "/v1/sandboxes",
+                r#"{"image":"default","placement":"zone=a"}"#,
+            ),
+            ("/v1/sandboxes", r#"{"image":"default","placment":{}}"#),
+            ("/v1/run", r#"{"argv":["true"],"placement":["a"]}"#),
+        ] {
+            let (status, _, body) = reply(&mut sender, json_request("POST", path, request)).await;
+            assert_eq!(status, 400, "{request}: {body}");
+        }
+        let run: crate::model::RunRequest =
+            serde_json::from_str(r#"{"argv":["true"],"placement":{"zone":"a"}}"#).unwrap();
+        assert_eq!(run.split().0.placement["zone"], "a");
+    }
+
+    #[tokio::test]
     async fn create_with_start_waits_for_a_slot_when_asked() {
         let daemon = crate::testing::Daemon::new();
         let runtime = daemon.runtime_with(Duration::from_secs(60), 1).await;
