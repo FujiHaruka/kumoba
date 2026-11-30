@@ -210,6 +210,7 @@ fn punch(file: &File, offset: u64, length: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
 
     #[repr(C, packed(4))]
     struct Log2Phys {
@@ -249,20 +250,29 @@ mod tests {
             .open(path)
             .unwrap();
         file.set_len((blocks + 64) * BLOCK).unwrap();
-        let mut order: Vec<u64> = (0..blocks).filter(|block| block % 7 != 3).collect();
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        for index in (1..order.len()).rev() {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            order.swap(index, usize::try_from(state % (index as u64 + 1)).unwrap());
-        }
-        for block in order {
+        let data = || (0..blocks).filter(|block| block % 7 != 3);
+        for block in data() {
             let fill = (block % 251) as u8 + 1;
             file.write_all_at(&vec![fill; usize::try_from(BLOCK).unwrap()], block * BLOCK)
                 .unwrap();
         }
         file.sync_all().unwrap();
+        let clone = path.with_extension("clone");
+        let source = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let target = std::ffi::CString::new(clone.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), 0) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        for block in data().filter(|block| block % 2 == 0) {
+            let fill = (block % 241) as u8 + 7;
+            file.write_all_at(&vec![fill; usize::try_from(BLOCK).unwrap()], block * BLOCK)
+                .unwrap();
+        }
+        file.sync_all().unwrap();
+        std::fs::remove_file(clone).unwrap();
         std::fs::read(path).unwrap()
     }
 
@@ -273,6 +283,10 @@ mod tests {
         let original = fragmented(&disk, 8192);
         let allocated = std::fs::metadata(&disk).unwrap().blocks();
         let before = physical_extents(&disk);
+        assert!(
+            before > 64,
+            "the test file has only {before} extents to start with"
+        );
         let size = std::fs::metadata(&disk).unwrap().len();
         let layout = data_runs(&File::open(&disk).unwrap(), 0, size).unwrap();
         compact_chunks(&disk, 4 << 20, usize::MAX).unwrap();
