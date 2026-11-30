@@ -179,14 +179,21 @@ impl TestFleet {
                 .body(Full::new(body.clone()))
                 .unwrap()
         };
+        read(self.send(request).await).await
+    }
+
+    async fn send(
+        &mut self,
+        request: impl Fn() -> Request<Full<Bytes>>,
+    ) -> hyper::Response<hyper::body::Incoming> {
         if self.sender.ready().await.is_err() {
             self.sender = connect(self.fleet.clone(), Listener::Api).await;
         }
         match self.sender.send_request(request()).await {
-            Ok(response) => read(response).await,
+            Ok(response) => response,
             Err(error) if error.is_canceled() => {
                 self.sender = connect(self.fleet.clone(), Listener::Api).await;
-                reply(&mut self.sender, request()).await
+                self.sender.send_request(request()).await.unwrap()
             }
             Err(error) => panic!("{error}"),
         }
@@ -964,7 +971,7 @@ async fn previews_go_to_their_host_with_websockets_and_redirects() {
     assert!(rendered.headers().get("set-cookie").is_none());
     assert!(rendered.headers().get("content-disposition").is_none());
     let _ = rendered.into_body().collect().await;
-    let neutral = fleet.sender.send_request(get(&page_path)).await.unwrap();
+    let neutral = fleet.send(|| get(&page_path)).await;
     assert_eq!(neutral.status(), 200);
     assert_eq!(
         neutral.headers()["content-type"],
@@ -1301,13 +1308,15 @@ async fn a_shell_is_forwarded_as_an_upgrade() {
         .await
         .unwrap();
     let id = format!("{}.{}", host.id, summary.meta.id);
-    let request = Request::post(format!("/v1/sandboxes/{id}/shell"))
-        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
-        .header("connection", "upgrade")
-        .header("upgrade", crate::terminal::PROTOCOL)
-        .body(Full::new(Bytes::from_static(b"{}")))
-        .unwrap();
-    let (status, _, body) = reply(&mut fleet.sender, request).await;
+    let request = || {
+        Request::post(format!("/v1/sandboxes/{id}/shell"))
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .header("connection", "upgrade")
+            .header("upgrade", crate::terminal::PROTOCOL)
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap()
+    };
+    let (status, _, body) = read(fleet.send(request).await).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (422, Some("guest_error")),
@@ -2934,18 +2943,22 @@ async fn stopped_sandboxes_move_between_hosts_with_their_labels() {
     }
     assert_eq!(first.sandboxes(), 2);
 
-    let request = Request::get(format!("/v1/sandboxes/{}.{}/export", first.id, ids[0]))
-        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let response = fleet.sender.send_request(request).await.unwrap();
+    let request = || {
+        Request::get(format!("/v1/sandboxes/{}.{}/export", first.id, ids[0]))
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let response = fleet.send(request).await;
     assert_eq!(response.status(), 200);
     let archive = response.into_body().collect().await.unwrap().to_bytes();
-    let request = Request::post(format!("/v1/sandboxes/import?host={}", second.id))
-        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
-        .body(Full::new(archive))
-        .unwrap();
-    let (status, _, copied) = reply(&mut fleet.sender, request).await;
+    let request = || {
+        Request::post(format!("/v1/sandboxes/import?host={}", second.id))
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .body(Full::new(archive.clone()))
+            .unwrap()
+    };
+    let (status, _, copied) = read(fleet.send(request).await).await;
     assert_eq!(status, 200, "{copied}");
     assert!(
         copied["id"]
@@ -3175,11 +3188,13 @@ async fn an_import_the_fleet_refuses_answers_while_the_body_is_still_coming() {
         format!("/v1/sandboxes/import?host={}", first.id),
         "/v1/sandboxes/import".to_string(),
     ] {
-        let request = Request::post(path.as_str())
-            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
-            .body(Full::new(Bytes::from(vec![7u8; 8 * 1024 * 1024])))
-            .unwrap();
-        let (status, _, body) = reply(&mut fleet.sender, request).await;
+        let request = || {
+            Request::post(path.as_str())
+                .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+                .body(Full::new(Bytes::from(vec![7u8; 8 * 1024 * 1024])))
+                .unwrap()
+        };
+        let (status, _, body) = read(fleet.send(request).await).await;
         assert_eq!(
             (status, body["error"].as_str()),
             (409, Some("draining")),
