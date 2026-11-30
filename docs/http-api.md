@@ -26,6 +26,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 426 | `upgrade_required` | A `shell` request without the `kumoba-shell.v1` upgrade |
 | 429 | `capacity` | Every running slot is in use: `KUMOBAD_MAX_RUNNING` sandboxes are running or starting, or two macOS sandboxes already run. The reply carries `Retry-After: 5` |
 | 500 | `internal` | The daemon failed, such as a guest connection that broke |
+| 503 | `host_unavailable` | From a [fleet](#fleet) only: the sandbox's host did not answer, failed its health checks, or is refused, or no host is available |
 | 502 | `bad_gateway` | A preview's port or live view in the sandbox could not be reached, or sent a reply kumobad cannot read |
 | 504 | `gateway_timeout` | A preview's app sent no response headers within 30 s |
 
@@ -258,3 +259,39 @@ Every connection the egress proxy handled, in the order it was recorded (close t
 ## Health
 
 `GET /healthz` → `{"ok": true}`, no authentication, on every listener. kumobad closes the connection after this reply, after a 401, after a preview link it refuses (403) and after the preview listener's 404, so a client without a token or a valid link cannot hold a connection open.
+
+## Fleet
+
+`kumobad fleet` ([Run a fleet of hosts](/guide/fleet)) answers this API for many hosts, with these differences:
+
+- **Ids.** Sandbox ids are `<hostId>.<sandboxId>`, in every reply that carries one: summaries, lists, the `sandbox` event of `/v1/run` and `sandboxId` in the access log. Every call on an id goes to that host. An id without a known host answers 404 `not_found`; a host that does not answer, failed its last health checks or is refused answers 503 `host_unavailable`.
+- **Placement.** `POST /v1/sandboxes` and `POST /v1/run` take an optional `"placement": {"key": "value"}`. With `start`, and for `/v1/run`, the fleet picks among hosts that are healthy, not draining, on an accepted version, serve the image and carry every placement label, the one with the most free slots; on a host's 429 it tries the next one. When all are full it answers 429 `capacity` with `Retry-After: 5`, or keeps trying until `waitMs` has passed. A create without `start` goes to the host with the most free slots. When no host serves the image it answers 400 `invalid_request`, when none carries the labels 409 `conflict`, when all that could are draining 409 `draining`, and when no host is available 503 `host_unavailable`.
+- **Previews.** Preview paths are `/v1/preview/<hostId>/<token>/...` on the fleet's own listeners. The fleet forwards them to the host's preview URL, WebSocket upgrades included, without the fleet's token, and rewrites the host's redirects to keep the host in the path. `expose` and `desktop` return `path`, `url`, `watchPath` and `watchUrl` in that shape, with `url` under the fleet's preview URL.
+- **`GET /v1/capacity`** sums `running` and `maxRunning` (and the macOS pair) over healthy hosts, sets `draining` when no healthy host is active, and lists every host under `hosts` with its `hostId`, `state` and its own capacity fields.
+- **`GET /v1/sandboxes`** asks every host with the same filters and merges the answers newest first, cut to `limit`. `truncated` is also true when a host did not answer; those hosts are listed in `unavailableHosts`.
+- **`GET /v1/access-log`** merges every host's page. `nextCursor` holds a position per host, so pages never skip or repeat entries, and each host contributes up to `limit` entries per page. Entries come host by host, in each host's recorded order, not sorted by time across hosts. Hosts that did not answer are listed in `unavailableHosts` and left out of later pages.
+- **`POST /v1/secrets/delete`** goes to every host and answers 503 `host_unavailable` when one did not answer.
+- **`GET /v1/images`** lists every image a healthy host serves.
+- **`GET /v1/info`, `POST /v1/drain` and `DELETE /v1/drain`** answer 400 `invalid_request`. Read the hosts with `GET /v1/fleet/hosts` instead, and drain one with `kumobad fleet drain`.
+- **`GET /v1/fleet/hosts`** (fleet only) → `{"hosts": [...]}`, one entry per host:
+
+```json
+{
+  "hostId": "d371e8385e751d26",
+  "url": "https://host-a.example.com:7788",
+  "previewUrl": "https://host-a.example.com:7789",
+  "labels": {"zone": "a", "rack": "r1"},
+  "state": "active",
+  "version": "0.10.0",
+  "guestProtocolVersion": 3,
+  "hypervisorAvailable": true,
+  "images": ["default"],
+  "draining": false,
+  "drainStrict": false,
+  "capacity": {"running": 1, "maxRunning": 4},
+  "lastError": null
+}
+```
+
+`state` is `active`, `draining`, `unhealthy` (its last health checks failed) or `refused` (a version the fleet does not take, a different `hostId` than when it was added, or credentials it cannot read). `labels` are the host's own merged with the fleet's, the fleet's winning.
+

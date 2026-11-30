@@ -1,0 +1,98 @@
+# Run a fleet of hosts
+
+One kumobad runs as many sandboxes as one machine can hold. When you need more, or your application runs where there is no `/dev/kvm`, run kumobad on several machines and put `kumobad fleet` in front of them. The fleet serves kumobad's own HTTP API, so the CLI and the SDKs work against it once you change their URL. It picks a host for each new sandbox, tries the next one when a host is full, and forwards every later call and preview to the host that runs the sandbox.
+
+```
+your app ──(kumobad API)──> kumobad fleet ──TLS, client certificate, token──> each host's API (7788)
+browser ──(previews)──────> kumobad fleet ──TLS, preview token only─────────> each host's previews (7789)
+```
+
+The fleet keeps no table of sandboxes. Each sandbox id names its host, so several fleet processes can serve the same hosts without talking to each other. The only state is the hosts file.
+
+## Get each host ready
+
+Run kumobad on each machine so the fleet machine can reach it, as [Run sandboxes on another machine](/guide/remote-daemon) shows: a TLS certificate, `KUMOBAD_LISTEN` and `KUMOBAD_PREVIEW_LISTEN` on an address the fleet reaches, and mutual TLS with `KUMOBAD_TLS_CLIENT_CA` if you want hosts to accept only the fleet. Optionally give each host labels for placement:
+
+```sh
+KUMOBAD_HOST_LABELS=zone=a,gpu=none kumobad
+```
+
+A kumobad on the fleet's own machine can be a host over its Unix socket, so one machine can be a fleet of one.
+
+Hosts must run the fleet's kumoba version or the one before it (for example 0.10.x and 0.9.x under a 0.10 fleet), and a release that has `GET /v1/info`. The fleet refuses other hosts and says which versions it takes.
+
+## Add the hosts
+
+On the fleet machine, give each host's API URL and token. Trust the host's certificate with its CA (`--ca`) or by its SHA-256 fingerprint (`--fingerprint`), and present a client certificate with `--cert` and `--key` when the host asks for one:
+
+```sh
+kumobad fleet add --url https://host-a.example.com:7788 \
+  --preview-url https://host-a.example.com:7789 \
+  --token-file host-a.token --ca host-ca.pem \
+  --cert fleet.pem --key fleet.key --label rack=r1
+kumobad fleet add --url unix:///home/me/.kumoba/kumobad.sock \
+  --token-file ~/.kumoba/token
+```
+
+`fleet add` asks the host for its `/v1/info` first, checks its version, and saves it under the `hostId` it reports. It refuses a host whose id is already in the fleet. That happens when one machine's state directory was copied to another (a cloned VM or machine image): delete `host-id` in the copy's `KUMOBAD_STATE_DIR` and restart it. Labels given to `--label` are merged with the host's own labels; the fleet's win when both set a key.
+
+The hosts file is `~/.kumoba/fleet/hosts.json` (`KUMOBA_FLEET_HOSTS`). Tokens, client keys and certificates in it are encrypted with ChaCha20-Poly1305 under the key in `~/.kumoba/fleet/key` (`KUMOBA_FLEET_KEY_FILE`, created on first use, mode 0600). Keep that key out of backups of the hosts file, or set `KUMOBA_FLEET_KEY_FILE` to a file on another volume or from your secret store: the hosts file alone reveals no credentials. Without the key the saved hosts can't be used, and you add them again.
+
+## Start the fleet
+
+```sh
+kumobad fleet
+```
+
+With nothing set it listens on `~/.kumoba/fleet.sock`, on `127.0.0.1:7798` for the API and `127.0.0.1:7799` for previews, so it runs beside a local kumobad. The settings follow kumobad's with `KUMOBA_FLEET_` in place of `KUMOBAD_`: `KUMOBA_FLEET_SOCKET`, `KUMOBA_FLEET_LISTEN`, `KUMOBA_FLEET_PREVIEW_LISTEN`, `KUMOBA_FLEET_PREVIEW_URL` and `KUMOBA_FLEET_TLS_CERT`, `KUMOBA_FLEET_TLS_KEY`, `KUMOBA_FLEET_TLS_CLIENT_CA`; an address other than loopback needs TLS. The fleet's own token is `~/.kumoba/fleet/token` (`KUMOBA_FLEET_TOKEN_FILE`), apart from any host's. `SIGHUP` re-reads it and the TLS files.
+
+Point clients at it:
+
+```sh
+export KUMOBA_URL=unix://$HOME/.kumoba/fleet.sock
+export KUMOBA_TOKEN_FILE=~/.kumoba/fleet/token
+kumoba create --image default --start
+```
+
+`kumobad fleet add` and `remove` change the hosts file, and a running fleet picks the change up at its next health check, with no restart.
+
+## How the fleet places sandboxes
+
+A create with `"start": true` and `POST /v1/run` go to a host that:
+
+- answered its last health checks, is not draining and runs a version the fleet takes;
+- serves the image;
+- carries every label in the request's `placement`, such as `"placement": {"zone": "a"}`.
+
+Among those it takes the one with the most free running slots. When that host answers 429 because it filled up meanwhile, the fleet tries the next one at once. When all are full it answers 429 `capacity` with `Retry-After: 5`, or, with `waitMs`, keeps trying every 250 ms until then (with a single matching host it hands `waitMs` to that host, which serves waiting requests in order). A create without `start` goes to the host with the most free slots. macOS images are placed the same way; a host whose two macOS slots are taken answers 429 and the fleet moves on.
+
+## Health, drain and versions
+
+The fleet checks every host on `/healthz`, `/v1/capacity` and `/v1/info` every 2 s (`KUMOBA_FLEET_POLL_MS`). After 3 failed checks in a row (`KUMOBA_FLEET_UNHEALTHY_AFTER`) a host gets no new sandboxes, and calls on its sandboxes answer 503 `host_unavailable` until it answers again. A call to a host that stopped answering between checks answers the same right away. The fleet logs `fleet_host` each time a host changes state.
+
+To take a host out of service, for an upgrade or to retire it:
+
+```sh
+kumobad fleet drain HOST_ID        # add --strict to refuse starts of stopped sandboxes too
+kumobad fleet undrain HOST_ID
+```
+
+This drains the host itself, so it refuses new sandboxes from every client, not only from this fleet; running sandboxes carry on. For a rolling upgrade, drain a host, wait until its running count reaches 0 in `kumobad fleet list`, upgrade and restart it (with `KUMOBAD_DRAIN_ON_START=1` if you want to check it first), then undrain it.
+
+`kumobad fleet list` prints each host's state (`active`, `draining`, `unhealthy` or `refused`), version, labels, images, capacity and last error as JSON; `GET /v1/fleet/hosts` on a running fleet returns the same. `kumobad fleet check` prints one line per host and exits 1 when one is not usable:
+
+```
+d371e8385e751d26 https://host-a.example.com:7788: active tls version=0.10.0 guest=3 hypervisor=yes images=default running=1/4
+345f7ed97ec0b278 https://host-b.example.com:7788: FAIL unhealthy (host 345f7ed97ec0b278 is unavailable: connecting timed out)
+```
+
+A host whose `/v1/info` reports a different `hostId` than the one it was added with is `refused`, and calls on its ids answer `host_unavailable`, because the machine at that address is no longer the one the fleet knew. Remove and add it again.
+
+## What differs from one kumobad
+
+The fleet answers kumobad's API with these differences; the [HTTP API](/http-api#fleet) lists them in full.
+
+- Sandbox ids are `<hostId>.<sandboxId>`.
+- Preview paths are `/v1/preview/<hostId>/<token>/...`, and `expose` and `desktop` links point at the fleet's preview listener, which forwards them to the host, WebSockets included.
+- `GET /v1/capacity` sums the hosts and lists them under `hosts`; `GET /v1/sandboxes` and `GET /v1/access-log` merge all hosts and name those that did not answer in `unavailableHosts`.
+- `GET /v1/info`, `POST /v1/drain` and `DELETE /v1/drain` answer 400: read hosts with `GET /v1/fleet/hosts` and drain them with `kumobad fleet drain`.
