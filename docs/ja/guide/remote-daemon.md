@@ -1,0 +1,88 @@
+# 別のマシンでサンドボックスを動かす
+
+kumobadにはハードウェア仮想化が必要です。Linuxでは`/dev/kvm`、MacではApple silicon。サンドボックスを操作するアプリケーションがそれのない環境(クラウドのVMや、ネストした仮想化のないVMwareのゲストなど)で動くときは、仮想化のある2台目のマシンでkumobadを動かし、TLSで接続します。信頼できないコードを、アプリケーションやそのデータとは別のホストで動かせるという利点もあります。
+
+以下では、マシンAでアプリケーションを、マシンB(`sandboxes.example.com`)でkumobadを動かします。
+
+## マシンBの証明書を作る
+
+AがBに接続するときの名前を含む証明書なら、どれでも使えます。社内のCA、公開CA、このために作ったCAのどれで署名したものでも構いません。`openssl`で作る例です:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+  -subj "/CN=kumoba CA" -keyout ca.key -out ca.pem \
+  -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -subj "/CN=sandboxes.example.com" -keyout server.key -out server.csr
+printf 'subjectAltName=DNS:sandboxes.example.com,IP:192.0.2.10\nextendedKeyUsage=serverAuth\n' > server.ext
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 825 \
+  -extfile server.ext -out server.pem
+```
+
+`subjectAltName`には、Aが使う名前とアドレスを入れます。必要な証明書に署名したら、`ca.key`はどちらのマシンにも置かないでください。
+
+## マシンBでkumobadを起動する
+
+```sh
+KUMOBAD_TLS_CERT=/etc/kumoba/server.pem \
+KUMOBAD_TLS_KEY=/etc/kumoba/server.key \
+KUMOBAD_LISTEN=0.0.0.0:7788 \
+KUMOBAD_PREVIEW_LISTEN=0.0.0.0:7789 \
+KUMOBAD_PREVIEW_URL=https://sandboxes.example.com:7789 \
+kumobad
+```
+
+これで2つのTCPリスナーが、この証明書でTLSを話します。起動時のreadyの行には`"tls":"server"`と出ます。APIの呼び出しには引き続きベアラートークンが必要です。Bの`~/.kumoba/token`をAにコピーするか、`KUMOBAD_TOKEN_FILE`を指定します。証明書は起動時に1回だけ読むので、差し替えたらkumobadを再起動します。systemdのユニットでの設定は[kumobadをサービスとして動かす](/service)(英語)にあります。
+
+## マシンAから接続する
+
+```sh
+export KUMOBA_URL=https://sandboxes.example.com:7788
+export KUMOBA_TOKEN_FILE=$HOME/.kumoba/b-token
+export KUMOBA_CA_FILE=$HOME/.kumoba/ca.pem
+kumoba run -- uname -a
+```
+
+`KUMOBA_CA_FILE`はプライベートCAのときだけ必要です。指定すると、クライアントは公開CAの代わりにそのCAを信頼します。TypeScript SDKも同じ環境変数を読みます。オプションで渡すこともできます:
+
+```ts
+import { readFileSync } from "node:fs";
+import { Kumoba } from "kumoba";
+
+const kumoba = new Kumoba({
+  url: "https://sandboxes.example.com:7788",
+  token: readFileSync("/etc/app/kumoba-token", "utf8").trim(),
+  ca: readFileSync("/etc/app/kumoba-ca.pem"),
+});
+await kumoba.run("echo hello from B");
+```
+
+## クライアント証明書を必須にする
+
+`KUMOBAD_TLS_CLIENT_CA`を指定すると、APIのリスナーは、そのファイルにあるCAのどれかが署名した証明書を出すクライアントだけを受け付けます。クライアント証明書はサーバーの証明書と同じ手順で、`extendedKeyUsage=clientAuth`にして署名します:
+
+```sh
+# マシンB
+KUMOBAD_TLS_CLIENT_CA=/etc/kumoba/clients-ca.pem kumobad   # 上の設定に加えて
+
+# マシンA
+export KUMOBA_CERT_FILE=$HOME/.kumoba/client.pem
+export KUMOBA_KEY_FILE=$HOME/.kumoba/client.key
+kumoba list
+```
+
+SDKでは`ca`と同じように`cert`と`key`を渡します。証明書のないクライアントや、別のCAが署名した証明書を出すクライアントは、kumobadがリクエストを読む前のTLSハンドシェイクで拒否され、kumobadは`tls_refused`を記録します。この場合もトークンは必要です。
+
+## プレビューとライブビューを開く
+
+`expose`と`desktop`のリンクは`KUMOBAD_PREVIEW_URL`、ここでは`https://sandboxes.example.com:7789`を指します。開くブラウザがその証明書を信頼している必要があります。プライベートCAなら、`ca.pem`をブラウザかシステムの信頼する証明書に追加します。ブラウザは普通クライアント証明書を持たないので、プレビューのリスナーはクライアント証明書を求めません。リンクには署名があり、1つのサンドボックスとポートに限られ、期限が切れます。パスワードと同じように扱って共有してください。
+
+プレビューのポートに届く人なら誰でもリンクを試せますが、開けるのは有効で期限内のリンクだけです。それでも、ファイアウォールやセキュリティグループで、ポート7788と7789に届くマシンを必要なものだけに絞ってください。詳しくは[セキュリティモデル](/security)(英語)を参照してください。
+
+## kumobadが拒否する設定
+
+- TLSが無効なときの、ループバック以外の`KUMOBAD_LISTEN`や`KUMOBAD_PREVIEW_LISTEN`。kumobadは起動時に止まり、`KUMOBAD_TLS_CERT`と`KUMOBAD_TLS_KEY`を指定するよう表示します。
+- `KUMOBAD_TLS_CERT`と`KUMOBAD_TLS_KEY`の片方だけ、証明書と合わない鍵、それらのない`KUMOBAD_TLS_CLIENT_CA`。
+- `KUMOBAD_PREVIEW_URL`のない、`0.0.0.0`や`[::]`のプレビューのリスナー。リンクにはブラウザが開けるアドレスが必要だからです。
+
+TLSの設定がなければ何も変わりません。Unixソケット、`127.0.0.1:7788`、`127.0.0.1:7789`は、このマシンだけにプレーンなHTTPで応答します。TLSの設定があっても、UnixソケットはプレーンなHTTPのままで、ソケットを開けるユーザーだけが使えます。

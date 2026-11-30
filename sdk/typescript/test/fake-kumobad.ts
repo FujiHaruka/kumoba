@@ -1,7 +1,9 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createTlsServer } from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import { encodeFrame, FrameParser } from "../src/terminal.js";
 
 const catalogFixture = JSON.parse(
@@ -54,6 +56,8 @@ export type FakeAccessEntry = {
 export type FakeKumobad = {
   url: string;
   httpUrl: string;
+  httpsUrl: string;
+  mtlsUrl: string;
   previewUrl: string | null | undefined;
   token: string;
   sandboxes: Map<string, FakeSandbox>;
@@ -124,6 +128,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
   const fake: FakeKumobad = {
     url: `unix://${socketPath}`,
     httpUrl: "",
+    httpsUrl: "",
+    mtlsUrl: "",
     previewUrl: "http://127.0.0.1:7789",
     token: "fake-token-0123456789abcdef0123456789",
     sandboxes: new Map(),
@@ -144,10 +150,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     onExec: () => ({ stdout: "", exitCode: 0 }),
     close: async () => {
       const closed = Promise.all(
-        [server, tcp].map((each) => new Promise<void>((resolve) => each.close(() => resolve())))
+        [server, ...tcps].map((each) => new Promise<void>((resolve) => each.close(() => resolve())))
       );
       server.closeAllConnections();
-      tcp.closeAllConnections();
+      for (const each of tcps) each.closeAllConnections();
       await closed;
       rmSync(directory, { recursive: true, force: true });
     },
@@ -455,12 +461,28 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     socket.on("data", handle);
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
-  const tcp: Server = createServer((request, response) =>
-    server.emit("request", request, response)
-  );
-  await new Promise<void>((resolve) => tcp.listen(0, "127.0.0.1", resolve));
-  const address = tcp.address();
-  if (address === null || typeof address === "string") throw new Error("no tcp address");
-  fake.httpUrl = `http://127.0.0.1:${String(address.port)}`;
+  const forward = (each: Server): Server =>
+    each
+      .on("request", (request: IncomingMessage, response: ServerResponse) =>
+        server.emit("request", request, response)
+      )
+      .on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) =>
+        server.emit("upgrade", request, socket, head)
+      );
+  const pem = (name: string) => readFileSync(new URL(`./fixtures/tls/${name}`, import.meta.url));
+  const identity = { cert: pem("server.pem"), key: pem("server-key.pem") };
+  const tcps = [
+    forward(createServer()),
+    forward(createTlsServer(identity)),
+    forward(createTlsServer({ ...identity, ca: pem("ca.pem"), requestCert: true })),
+  ];
+  const urls: string[] = [];
+  for (const [index, each] of tcps.entries()) {
+    await new Promise<void>((resolve) => each.listen(0, "127.0.0.1", resolve));
+    const address = each.address();
+    if (address === null || typeof address === "string") throw new Error("no tcp address");
+    urls.push(`${index === 0 ? "http" : "https"}://127.0.0.1:${String(address.port)}`);
+  }
+  [fake.httpUrl, fake.httpsUrl, fake.mtlsUrl] = urls as [string, string, string];
   return fake;
 }

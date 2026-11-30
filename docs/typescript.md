@@ -24,6 +24,20 @@ const kumoba = new Kumoba({
 });
 ```
 
+For a daemon on another machine, use its `https://` URL. `ca` trusts a private CA instead of the public ones, and `cert` and `key` present a client certificate when the daemon requires mutual TLS. Each defaults to the file `KUMOBA_CA_FILE`, `KUMOBA_CERT_FILE` or `KUMOBA_KEY_FILE` names. See [Run sandboxes on another machine](/guide/remote-daemon).
+
+```ts
+import { readFileSync } from "node:fs";
+
+const remote = new Kumoba({
+  url: "https://sandboxes.example.com:7788",
+  token: "...",
+  ca: readFileSync("ca.pem"),
+  cert: readFileSync("client.pem"),
+  key: readFileSync("client.key"),
+});
+```
+
 ## Run code once
 
 ```ts

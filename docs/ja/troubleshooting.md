@@ -34,6 +34,14 @@ kumobadは初回の起動時に`~/.kumoba/token`を作ります。一度起動�
 
 ポート7789を別のプログラムが使っているため、ブラウザ用のリンクを提供できません。ポートを空けるか、別のポートを指定します: `KUMOBAD_PREVIEW_LISTEN=127.0.0.1:7790 kumobad`。ポート7788が使われているときは`listen_skipped`が記録されますが、CLIとSDKはソケット経由で動作し続けます。
 
+## `is not a loopback address, so kumobad serves it only over TLS`と表示される
+
+kumobadがループバック以外のアドレスで待ち受けるのはTLSのときだけです。`KUMOBAD_TLS_CERT`と`KUMOBAD_TLS_KEY`を指定するか、`127.0.0.1`で待ち受けます。[別のマシンでサンドボックスを動かす](/ja/guide/remote-daemon)を参照してください。
+
+## `TLS with kumobad ... failed`や`closed the TLS connection`と表示される
+
+`invalid peer certificate: UnknownIssuer`(TypeScript SDKでは`unable to verify the first certificate`)は、クライアントがデーモンの証明書を信頼していないという意味です。署名したCAを`KUMOBA_CA_FILE`に指定します。証明書に含まれない名前やアドレスで接続したときも同じように失敗します。`CertificateRequired`や`UnknownCA`は、デーモンがクライアント証明書を求めているという意味です。`KUMOBAD_TLS_CLIENT_CA`のCAが署名した証明書と鍵を、`KUMOBA_CERT_FILE`と`KUMOBA_KEY_FILE`に指定します。kumobadは拒否したハンドシェイクを`tls_refused`として記録します。
+
 ## `stop the sandbox before changing its network`と表示される
 
 ネットワークの設定は起動時に適用されます。`kumoba stop <id>`、`kumoba update`、`kumoba start <id>`の順に実行してください。

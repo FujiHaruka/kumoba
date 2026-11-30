@@ -46,6 +46,9 @@ tokio-stream = "0.1"
 tokio-util = "0.7"
 url = "2"
 schemars.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -58,6 +61,7 @@ dispatch2 = "0.3"
 [dev-dependencies]
 kumoba-view = { path = "../kumoba-view" }
 tempfile.workspace = true
+rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
