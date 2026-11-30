@@ -35,9 +35,9 @@ Update it, started or stopped:
 kumoba update "$id" --network.mode allowlist --network.hosts pypi.org
 ```
 
-On a started sandbox the new policy applies at once, without a restart: new connections follow it, and open connections it no longer allows are closed. A sandbox started with `blocked` has no proxy to update, so turning its network on needs a stop and start. See [Change the network of a started sandbox](/http-api#change-the-network-of-a-started-sandbox).
+On a started sandbox the new policy applies without a restart: new connections follow it, and open connections it no longer allows are closed promptly and logged as `revoked`. A sandbox started with `blocked` has no proxy to update, so turning its network on needs a stop and start. See [Change the network of a started sandbox](/http-api#change-the-network-of-a-started-sandbox).
 
-A sandbox with secrets can't switch to `blocked`, because secrets are injected by the HTTPS proxy. Remove its secrets first with `kumoba set-secrets "$id" secrets='[]'`.
+A stopped sandbox with secrets can't switch to `blocked`, because secrets are injected by the HTTPS proxy; remove its secrets first with `kumoba set-secrets "$id" secrets='[]'`. A started one can, to cut its network at once, but it won't start again until its network is opened or its secrets are removed.
 
 ## See what a sandbox connected to
 

@@ -1009,7 +1009,12 @@ impl Service {
             if let Some(minutes) = request.auto_delete_minutes {
                 meta.auto_delete_minutes = minutes;
             }
-            self.persist(&meta)?;
+            if let Err(error) = self.persist(&meta).or_else(|_| self.persist(&meta)) {
+                if request.network.is_none() {
+                    return Err(error);
+                }
+                log("network_persist_failed", id, Some(error));
+            }
         }
         self.summary(&entry)
     }
@@ -1547,6 +1552,28 @@ mod tests {
         assert!(!adopted.meta().ephemeral);
         let summary = serde_json::to_value(service.summary(&adopted).unwrap()).unwrap();
         assert!(summary.get("ephemeral").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_network_change_in_force_is_answered_even_when_its_metadata_cannot_be_saved() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let request = serde_json::from_str(r#"{"image":"default"}"#).unwrap();
+        let id = service.create(request, false).await.unwrap().meta.id;
+        let path = daemon.meta_dir().join(format!("{id}.json"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("occupied"), b"x").unwrap();
+        let labels = serde_json::from_str(r#"{"labels":{"team":"a"}}"#).unwrap();
+        assert!(service.update(&id, labels).await.is_err());
+        let network = serde_json::from_str(r#"{"network":{"mode":"blocked"}}"#).unwrap();
+        let summary = service.update(&id, network).await.unwrap();
+        assert_eq!(summary.meta.network.mode, NetworkMode::Blocked);
+        let failed = crate::stderr::recorded::matching(|line| {
+            line["event"] == "network_persist_failed" && line["sandboxId"] == id.as_str()
+        });
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["level"], "error");
     }
 
     #[tokio::test]

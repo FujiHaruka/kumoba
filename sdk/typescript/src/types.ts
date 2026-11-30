@@ -253,7 +253,13 @@ export type DisplayInfo = { width: number; height: number };
  * What happened to a proxied connection. Newer daemons may report values this SDK does
  * not know yet; those come through as plain strings.
  */
-export type AccessDecision = "allowed" | "denied" | "failed" | "dropped" | (string & {});
+export type AccessDecision =
+  | "allowed"
+  | "denied"
+  | "failed"
+  | "revoked"
+  | "dropped"
+  | (string & {});
 
 /** One proxied connection attempt, as recorded by kumobad's egress broker. */
 export type AccessEntry = {
@@ -266,6 +272,7 @@ export type AccessEntry = {
    * `denied` covers allowlist misses and attempts at private or metadata addresses.
    * `failed` means the destination was allowed but could not be reached: the DNS lookup
    * failed or timed out, or the connection or the upstream proxy failed.
+   * `revoked` means it was allowed, then closed because the sandbox's network changed.
    * `dropped` is a marker, not a connection: `dropped` says how many records from this
    * sandbox were not kept because it exceeded 10000 per hour or the daemon fell behind.
    */

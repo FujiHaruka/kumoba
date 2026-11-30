@@ -484,9 +484,15 @@ impl Sandbox {
         };
         let mut next = self.manifest.config.clone();
         next.network = network;
-        next.validate()?;
-        if live.is_some() {
-            self.inner.validate_secrets(&next)?;
+        if live.is_some() && matches!(next.network, Network::Disabled) {
+            let mut check = next.clone();
+            check.secrets.clear();
+            check.validate()?;
+        } else {
+            next.validate()?;
+            if live.is_some() {
+                self.inner.validate_secrets(&next)?;
+            }
         }
         let policy = match &next.network {
             Network::HttpConnect(policy) => Some(policy.clone()),
@@ -1112,6 +1118,71 @@ mod tests {
         sandbox.set_network(Network::Disabled).unwrap();
         assert_eq!(saved_network(&sandbox), Network::Disabled);
         sandbox.phase = Phase::Stopped;
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocking_a_started_sandbox_works_with_secrets_and_explains_itself_at_start() {
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"image").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let first =
+            HttpConnectPolicy::new([crate::EgressEndpoint::new("first.example", 443).unwrap()])
+                .unwrap();
+        let store = crate::SecretStore::new();
+        let secret = store
+            .create(
+                "token",
+                crate::SecretValue::new("token-value-123").unwrap(),
+                first.clone(),
+            )
+            .unwrap();
+        let mut runtime_config =
+            crate::RuntimeConfig::new(&exe, &exe, &exe, state.path().join("state"));
+        runtime_config.secret_store = Some(store);
+        let runtime = crate::Runtime::open(runtime_config).await.unwrap();
+        let mut config = crate::SandboxConfig::new(&image);
+        config.network = Network::HttpConnect(first.clone());
+        config.secrets = [("TOKEN".to_string(), secret.id)].into();
+        let mut sandbox = runtime.create(config).await.unwrap();
+
+        assert!(matches!(
+            sandbox.set_network(Network::Disabled),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(saved_network(&sandbox), Network::HttpConnect(first.clone()));
+
+        let sockets = tempfile::tempdir().unwrap();
+        let path = sockets.path().join("egress.sock");
+        let mut broker =
+            crate::egress::Broker::bind(&path, first.clone(), None, None, Arc::default())
+                .await
+                .unwrap();
+        let (host, _guest) = UnixStream::pair().unwrap();
+        let mut fake = running(host);
+        fake.vm.egress = Some(broker.policy());
+        sandbox.phase = Phase::Running(Box::new(fake.vm));
+
+        let elsewhere = HttpConnectPolicy::allowlist(["second.example"]).unwrap();
+        assert!(matches!(
+            sandbox.set_network(Network::HttpConnect(elsewhere)),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(saved_network(&sandbox), Network::HttpConnect(first.clone()));
+
+        sandbox.set_network(Network::Disabled).unwrap();
+        assert_eq!(saved_network(&sandbox), Network::Disabled);
+        assert_eq!(
+            connect_status(&path, "first.example:443").await,
+            "HTTP/1.1 403"
+        );
+
+        sandbox.phase = Phase::Stopped;
+        let Err(Error::InvalidInput(message)) = sandbox.start().await else {
+            panic!("a blocked sandbox with secrets must not start");
+        };
+        assert!(message.contains("remove its secrets"), "{message}");
         broker.shutdown().await.unwrap();
     }
 

@@ -814,6 +814,7 @@ pub enum AccessDecision {
     Allowed,
     Denied,
     Failed,
+    Revoked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -888,6 +889,7 @@ pub(crate) struct AccessScope {
     sink: Option<AccessSink>,
     counters: Arc<Counters>,
     started: SystemTime,
+    revoked: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AccessScope {
@@ -896,13 +898,23 @@ impl AccessScope {
             sink,
             counters: Arc::new(Counters::default()),
             started: SystemTime::now(),
+            revoked: Arc::default(),
         }
     }
     pub(crate) fn counters(&self) -> Arc<Counters> {
         self.counters.clone()
     }
+    fn revocation(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.revoked.clone()
+    }
     pub(crate) fn record(&self, host: &str, port: u16, decision: AccessDecision) {
         let Some(sink) = &self.sink else { return };
+        let decision = match decision {
+            AccessDecision::Allowed if self.revoked.load(Ordering::SeqCst) => {
+                AccessDecision::Revoked
+            }
+            decision => decision,
+        };
         sink(AccessRecord {
             host: host.chars().take(253).collect(),
             port,
@@ -1188,12 +1200,17 @@ async fn response(stream: &mut UnixStream, status: &'static [u8]) -> io::Result<
     timeout(SETUP_TIMEOUT, stream.write_all(status)).await?
 }
 
-async fn revoked(policies: &mut Policies, keep: impl Fn(Option<&HttpConnectPolicy>) -> bool) {
+async fn revoked(
+    policies: &mut Policies,
+    revocation: Arc<std::sync::atomic::AtomicBool>,
+    keep: impl Fn(Option<&HttpConnectPolicy>) -> bool,
+) {
     loop {
         if policies.changed().await.is_err() {
             return std::future::pending().await;
         }
         if !keep(policies.borrow_and_update().as_deref()) {
+            revocation.store(true, Ordering::SeqCst);
             return;
         }
     }
@@ -1216,9 +1233,11 @@ async fn connection(
         Ok(Ok((head, pending))) => match parse_headers(&head) {
             Ok(target) => (target, pending),
             Err(error) if error.kind() == io::ErrorKind::Unsupported && web(policy.as_deref()) => {
+                let revocation = scope.revocation();
                 return tokio::select! {
+                    biased;
+                    () = revoked(&mut policies, revocation, web) => Ok(()),
                     result = crate::public_http::serve(client, head, pending, scope, egress) => result,
-                    () = revoked(&mut policies, web) => Ok(()),
                 };
             }
             Err(error) => {
@@ -1307,8 +1326,9 @@ async fn connection(
         .fetch_add(pending.len() as u64, Ordering::Relaxed);
     let client = Counted::new(client, scope.counters());
     let result = tokio::select! {
+        biased;
+        () = revoked(&mut policies, scope.revocation(), allows) => Ok(()),
         result = tunnel(client, pending, remote, web(policy.as_deref()), inspection) => result,
-        () = revoked(&mut policies, allows) => Ok(()),
     };
     scope.record(&host, port, AccessDecision::Allowed);
     result
@@ -3676,19 +3696,19 @@ mod tests {
 
         let seen = settled(&records, 9).await;
         broker.shutdown().await.unwrap();
-        use AccessDecision::{Allowed, Denied};
+        use AccessDecision::{Allowed, Denied, Revoked};
         assert_eq!(
             seen,
             [
                 ("93.184.216.90".to_string(), 443, Allowed),
-                ("93.184.216.90".to_string(), 443, Allowed),
                 ("93.184.216.90".to_string(), 443, Denied),
                 ("93.184.216.90".to_string(), 443, Denied),
-                ("93.184.216.91".to_string(), 443, Allowed),
-                ("93.184.216.91".to_string(), 443, Allowed),
+                ("93.184.216.90".to_string(), 443, Revoked),
                 ("93.184.216.91".to_string(), 443, Denied),
-                ("web.swap.example".to_string(), 443, Allowed),
+                ("93.184.216.91".to_string(), 443, Revoked),
+                ("93.184.216.91".to_string(), 443, Revoked),
                 ("web.swap.example".to_string(), 443, Denied),
+                ("web.swap.example".to_string(), 443, Revoked),
             ]
         );
     }
@@ -3842,7 +3862,7 @@ mod tests {
             "plain.swap.example",
             Some(vec![Ipv4Addr::new(93, 184, 216, 97)]),
         );
-        let (mut broker, directory, _records) =
+        let (mut broker, directory, records) =
             broker_with(HttpConnectPolicy::public_web(), EgressConfig::default()).await;
         let switch = broker.policy();
         let path = directory.path().join("egress.sock");
@@ -3878,7 +3898,23 @@ mod tests {
         ));
         assert!(closed(&mut cut).await);
         assert!(closed(&mut kept).await);
+        let seen = settled(&records, 2).await;
         broker.shutdown().await.unwrap();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "plain.swap.example".to_string(),
+                    80,
+                    AccessDecision::Revoked
+                ),
+                (
+                    "plain.swap.example".to_string(),
+                    80,
+                    AccessDecision::Revoked
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
