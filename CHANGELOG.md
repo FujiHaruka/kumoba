@@ -6,7 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
-- `POST /v1/sandboxes/{id}/stop?ifIdleForMs=n` (`kumoba stop <id> --if-idle-for-ms n`) stops a sandbox only if it has no open operation and no activity for `n` ms when the stop takes it, the test of `?idle=true` and auto-stop, and otherwise answers 409 with the new error code `not_idle` and leaves it running. A client freeing a slot no longer cuts off a command, transfer or preview that began after it listed the idle sandboxes.
+- `POST /v1/sandboxes/{id}/stop?ifIdleForMs=n` (`kumoba stop <id> --if-idle-for-ms n`, `sandbox.stop({ ifIdleForMs })` in the TypeScript SDK) stops a sandbox only if it has no open operation and no activity for `n` ms when the stop takes it, the test of `?idle=true` and auto-stop, and otherwise answers 409 with the new error code `not_idle` and leaves it running. A client freeing a slot no longer cuts off a command, transfer or preview that began after it listed the idle sandboxes.
 
 ## [0.10.0] - 2026-11-30
 

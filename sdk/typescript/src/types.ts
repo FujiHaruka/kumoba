@@ -125,6 +125,16 @@ export type HostInfo = {
   drainStrict?: boolean | undefined;
 };
 
+export type StopOptions = CallOptions & {
+  /**
+   * Stop only if the sandbox has no open operation and no activity for this many
+   * milliseconds when kumobad takes it, the test `list({ idle: true })` uses. Otherwise
+   * the call throws a `KumobaError` with code `not_idle`, which is not retryable, and the
+   * sandbox keeps running. kumobad 0.10 and earlier refuse it with `invalid_request`.
+   */
+  ifIdleForMs?: number;
+};
+
 export type ListOptions = CallOptions & {
   labels?: Record<string, string>;
   limit?: number;
