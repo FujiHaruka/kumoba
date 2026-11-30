@@ -66,7 +66,11 @@ fn request_body(payload: crate::args::Payload) -> Result<(RequestBody, Option<u6
             let file = std::fs::File::open(&path).map_err(|error| {
                 Failure::Usage(format!("cannot read {}: {error}", path.display()))
             })?;
-            let length = file.metadata().ok().map(|metadata| metadata.len());
+            let length = file
+                .metadata()
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|metadata| metadata.len());
             (streamed(tokio::fs::File::from_std(file)), length)
         }
         crate::args::Payload::Stdin => (streamed(tokio::io::stdin()), None),
@@ -496,7 +500,39 @@ pub async fn copy_body(
 
 #[cfg(test)]
 mod tests {
-    use super::{Connection, Endpoint, Failure, check_size, declared_size, endpoint};
+    use super::{Connection, Endpoint, Failure, check_size, declared_size, endpoint, request_body};
+    use crate::args::Payload;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn a_file_payload_streams_and_a_pipe_has_no_declared_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive");
+        let content: Vec<u8> = (0..3_000_000u32)
+            .map(|byte| byte.to_le_bytes()[0])
+            .collect();
+        std::fs::write(&file, &content).unwrap();
+        let Ok((body, length)) = request_body(Payload::File(file)) else {
+            panic!("the file opens");
+        };
+        assert_eq!(length, Some(content.len() as u64));
+        assert_eq!(body.collect().await.unwrap().to_bytes(), content);
+
+        let fifo = dir.path().join("pipe");
+        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let writer = {
+            let fifo = fifo.clone();
+            let content = content.clone();
+            std::thread::spawn(move || std::fs::write(fifo, content).unwrap())
+        };
+        let Ok((body, length)) = request_body(Payload::File(fifo)) else {
+            panic!("the pipe opens");
+        };
+        assert_eq!(length, None);
+        assert_eq!(body.collect().await.unwrap().to_bytes(), content);
+        writer.join().unwrap();
+    }
     use rcgen::{
         BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
         KeyPair,
