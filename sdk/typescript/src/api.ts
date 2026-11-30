@@ -72,7 +72,11 @@ const previewSchema = z.object({
   path: z.string(),
   expiresAtMs: z.number(),
 });
-const desktopSchema = previewSchema.extend({ viewer: z.enum(["stream", "vnc"]) });
+const desktopSchema = previewSchema.extend({
+  viewer: z.enum(["stream", "vnc"]),
+  watchUrl: z.string().nullish(),
+  watchPath: z.string().optional(),
+});
 const mountedSchema = z.object({ mountedEnvVars: z.array(z.string()) });
 const deletedSchema = z.object({ deletedNames: z.array(z.string()) });
 const anySchema = z.unknown();
@@ -258,12 +262,17 @@ export class Api {
     id: string,
     ttlSeconds: number,
     viewer?: "stream" | "vnc",
-    signal?: AbortSignal
-  ): Promise<{ path: string; expiresAtMs: number; viewer: "stream" | "vnc" }> {
+    signal?: AbortSignal,
+    user?: string
+  ): Promise<z.infer<typeof desktopSchema>> {
     return this.http.json(desktopSchema, {
       method: "POST",
       path: sandboxPath(id, "/desktop"),
-      json: { ttlSeconds, ...(viewer === undefined ? {} : { viewer }) },
+      json: {
+        ttlSeconds,
+        ...(viewer === undefined ? {} : { viewer }),
+        ...(user === undefined ? {} : { user }),
+      },
       signal,
     });
   }

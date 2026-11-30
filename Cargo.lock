@@ -640,6 +640,7 @@ dependencies = [
  "hyper-util",
  "kumoba",
  "kumoba-protocol",
+ "kumoba-view",
  "libc",
  "libloading",
  "objc2",

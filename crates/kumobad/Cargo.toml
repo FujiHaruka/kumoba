@@ -59,6 +59,7 @@ block2 = "0.6"
 dispatch2 = "0.3"
 
 [dev-dependencies]
+kumoba-view = { path = "../kumoba-view" }
 tempfile.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

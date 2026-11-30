@@ -550,11 +550,7 @@ fn unusable(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn guard_for(
-    address: SocketAddr,
-    token: Option<&str>,
-    watch: Option<&str>,
-) -> io::Result<(Guard, bool)> {
+fn check_tokens(token: Option<&str>, watch: Option<&str>) -> io::Result<()> {
     if token.is_some_and(|token| !valid_token(token)) {
         return Err(unusable(
             "the token must be letters, digits, '.', '_', '~' or '-'",
@@ -568,6 +564,29 @@ fn guard_for(
     if token.is_some() && token == watch {
         return Err(unusable("the watch token must differ from the token"));
     }
+    Ok(())
+}
+
+fn unix_guard(token: Option<&str>, watch: Option<&str>) -> io::Result<Guard> {
+    check_tokens(token, watch)?;
+    match (token, watch) {
+        (None, None) => Ok(Guard::Private),
+        (Some(token), watch) => Ok(Guard::Token {
+            control: token.into(),
+            watch: watch.map(Arc::from),
+        }),
+        (None, Some(_)) => Err(unusable(
+            "a watch token on a unix: socket needs the token as well",
+        )),
+    }
+}
+
+fn guard_for(
+    address: SocketAddr,
+    token: Option<&str>,
+    watch: Option<&str>,
+) -> io::Result<(Guard, bool)> {
+    check_tokens(token, watch)?;
     let watch = watch.map(Arc::from);
     match token {
         Some(token) => Ok((
@@ -598,19 +617,12 @@ pub fn serve(
     source: &Source,
 ) -> io::Result<()> {
     if let Some(path) = listen.strip_prefix("unix:") {
-        if watch.is_some() {
-            return Err(unusable(
-                "a watch token needs a TCP address; a unix: socket takes no token",
-            ));
-        }
+        let guard = unix_guard(token, watch)?;
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         println!("kumoba-view listening on {path}");
-        accept(
-            listener.incoming(),
-            &shared(Guard::Private, settings, source, WAITS),
-        );
+        accept(listener.incoming(), &shared(guard, settings, source, WAITS));
         return Ok(());
     }
     let listener = TcpListener::bind(listen)?;
@@ -888,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn a_unix_socket_refuses_a_watch_token_it_could_not_enforce() {
+    fn a_unix_socket_refuses_a_watch_token_without_the_token() {
         let settings = Settings {
             fps: 30,
             max_mbps: 10,
@@ -902,6 +914,27 @@ mod tests {
             &Source::Remote("/nonexistent/view.sock".into()),
         );
         assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_unix_socket_with_tokens_lets_each_open_the_stream_its_own_way() {
+        assert!(matches!(unix_guard(None, None).unwrap(), Guard::Private));
+        let guard = unix_guard(Some("s3cret"), Some("look")).unwrap();
+        let stream = |query: &str| Request {
+            query: query.into(),
+            ..request(&[("host", "sandbox.example")])
+        };
+        let page = Request {
+            path: "/".into(),
+            ..stream("")
+        };
+        assert_eq!(guard.admits(&stream("token=s3cret")), Some(Access::Control));
+        assert_eq!(guard.admits(&stream("token=look")), Some(Access::Watch));
+        assert_eq!(guard.admits(&stream("token=nope")), None);
+        assert_eq!(guard.admits(&stream("")), None);
+        assert_eq!(guard.admits(&page), Some(Access::Control));
+        assert!(unix_guard(Some("same"), Some("same")).is_err());
+        assert!(unix_guard(Some("bad token"), None).is_err());
     }
 
     #[test]

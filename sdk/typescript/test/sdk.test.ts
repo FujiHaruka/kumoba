@@ -634,6 +634,36 @@ describe("Sandbox extras", () => {
   });
 });
 
+describe("Desktop.liveView watchOnly", () => {
+  it("returns the watch link kumobad signed, even where the desktop helper runs", async () => {
+    fake.watchLinks = true;
+    fake.onExec = () => ({ stdout: '{"running":true}\n' });
+    const sandbox = await kumoba.create({ user: "kumoba" });
+    const view = await sandbox.desktop.liveView({ watchOnly: true, ttlSeconds: 90 });
+    expect(fake.desktopRequests).toEqual([{ ttlSeconds: 90, user: "kumoba" }]);
+    expect(view).toMatchObject({
+      path: "/v1/preview/token-watch/",
+      url: "http://127.0.0.1:7789/v1/preview/token-watch/",
+      viewer: "stream",
+    });
+    expect(await sandbox.desktop.liveView()).toMatchObject({ path: "/v1/preview/token-6090/" });
+  });
+
+  it("refuses rather than hand back a link that controls the desktop", async () => {
+    fake.watchLinks = false;
+    const sandbox = await kumoba.create();
+    const error = await sandbox.desktop
+      .liveView({ watchOnly: true })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(KumobaError);
+    expect(error).toMatchObject({ code: "upgrade_required" });
+    const vnc = await sandbox.desktop
+      .liveView({ watchOnly: true, viewer: "vnc" })
+      .catch((caught: unknown) => caught);
+    expect(vnc).toMatchObject({ code: "invalid_request" });
+  });
+});
+
 describe("Sandbox.update", () => {
   it("changes the network policy of a stopped sandbox", async () => {
     const sandbox = await kumoba.create({ start: false });
