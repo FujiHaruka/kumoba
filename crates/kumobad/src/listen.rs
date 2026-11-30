@@ -1,8 +1,9 @@
-use crate::{Network, http, service::Service, tls::Tls, tokens::Tokens};
-use hyper::service::service_fn;
+use crate::{http, tls::Tls};
+use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
-    path::PathBuf,
+    ffi::OsString,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -13,6 +14,130 @@ use tokio::{
     net::{TcpListener, TcpStream, UnixListener},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
+
+pub struct Settings {
+    pub prefix: &'static str,
+    pub name: &'static str,
+    pub socket: &'static str,
+    pub listen: &'static str,
+    pub preview_listen: &'static str,
+    pub host_files: bool,
+}
+
+pub const KUMOBAD: Settings = Settings {
+    prefix: "KUMOBAD",
+    name: "kumobad",
+    socket: "kumobad.sock",
+    listen: "127.0.0.1:7788",
+    preview_listen: "127.0.0.1:7789",
+    host_files: true,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Network {
+    pub socket: Option<PathBuf>,
+    pub listen: Option<String>,
+    pub listen_is_default: bool,
+    pub preview_listen: Option<String>,
+    pub preview_url: Option<String>,
+    pub tls: Option<crate::tls::TlsFiles>,
+}
+
+fn listen_address(
+    settings: &Settings,
+    address: &str,
+    variable: &str,
+    tls: bool,
+) -> Result<String, String> {
+    let Settings { prefix, name, .. } = settings;
+    let parsed: std::net::SocketAddr = address
+        .parse()
+        .map_err(|_| format!("invalid {variable} {address}"))?;
+    if !tls && !parsed.ip().is_loopback() {
+        return Err(format!(
+            "{variable} {address} is not a loopback address, so {name} serves it only over TLS: set {prefix}_TLS_CERT and {prefix}_TLS_KEY, or listen on 127.0.0.1"
+        ));
+    }
+    Ok(address.to_string())
+}
+
+pub fn network(
+    settings: &Settings,
+    lookup: impl Fn(&str) -> Option<OsString>,
+    home: &Path,
+) -> Result<Network, String> {
+    let Settings { prefix, name, .. } = settings;
+    let variable = |suffix: &str| format!("{prefix}_{suffix}");
+    let text = |suffix: &str| lookup(&variable(suffix)).and_then(|value| value.into_string().ok());
+    let path = |suffix: &str| lookup(&variable(suffix)).map(PathBuf::from);
+    let tls = crate::tls::files(
+        prefix,
+        path("TLS_CERT"),
+        path("TLS_KEY"),
+        path("TLS_CLIENT_CA"),
+    )?;
+    let host_files = crate::host_tls::HostFiles::in_home(home);
+    let host = match tls {
+        None if settings.host_files && host_files.configured() => Some(host_files.config()?),
+        _ => None,
+    };
+    let tls = tls.or_else(|| host.as_ref().map(|_| host_files.tls_files()));
+    let listen = text("LISTEN")
+        .or_else(|| {
+            host.as_ref()
+                .map(|_| crate::host_tls::DEFAULT_HOST_LISTEN.to_string())
+        })
+        .map(|address| listen_address(settings, &address, &variable("LISTEN"), tls.is_some()))
+        .transpose()?;
+    let explicit_socket = path("SOCKET");
+    let listen_is_default = listen.is_none() && explicit_socket.is_none();
+    let socket = explicit_socket
+        .or_else(|| (listen.is_none() || host.is_some()).then(|| home.join(settings.socket)));
+    let listen = if listen_is_default {
+        Some(settings.listen.to_string())
+    } else {
+        listen
+    };
+    let preview_listen = text("PREVIEW_LISTEN")
+        .or_else(|| {
+            host.as_ref()
+                .map(|_| crate::host_tls::DEFAULT_HOST_PREVIEW_LISTEN.to_string())
+        })
+        .map(|address| {
+            listen_address(
+                settings,
+                &address,
+                &variable("PREVIEW_LISTEN"),
+                tls.is_some(),
+            )
+        })
+        .transpose()?;
+    let preview_url = text("PREVIEW_URL").or_else(|| {
+        host.as_ref()
+            .zip(preview_listen.as_ref())
+            .map(|(host, listen)| crate::host_tls::https_url(&host.address, listen))
+    });
+    if let Some(address) = &preview_listen
+        && preview_url.is_none()
+        && address
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|parsed| parsed.ip().is_unspecified())
+    {
+        return Err(format!(
+            "{prefix}_PREVIEW_LISTEN {address} listens on every address, so {name} can't tell browsers which one to open: set {prefix}_PREVIEW_URL to the URL they reach it at"
+        ));
+    }
+    let preview_listen =
+        preview_listen.or_else(|| listen_is_default.then(|| settings.preview_listen.to_string()));
+    Ok(Network {
+        socket,
+        listen,
+        listen_is_default,
+        preview_listen,
+        preview_url,
+        tls,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -171,18 +296,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Permitted<S> {
     }
 }
 
-pub fn serve<S>(
-    stream: S,
-    service: Arc<Service>,
-    tokens: Arc<Tokens>,
-    listener: http::Listener,
-    limits: Limits,
-) where
+pub trait Handler: Send + Sync + 'static {
+    fn handle(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+        listener: http::Listener,
+    ) -> impl Future<Output = Response<http::Body>> + Send;
+}
+
+pub fn serve<S, H: Handler>(stream: S, handler: Arc<H>, listener: http::Listener, limits: Limits)
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         let handler = service_fn(move |request| {
-            http::handle(request, service.clone(), tokens.clone(), listener)
+            let handler = handler.clone();
+            async move { Ok::<_, std::convert::Infallible>(handler.handle(request, listener).await) }
         });
         let _ = hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
@@ -202,11 +331,10 @@ pub fn keep_alive(stream: &TcpStream) -> std::io::Result<()> {
     socket2::SockRef::from(stream).set_tcp_keepalive(&KEEPALIVE)
 }
 
-fn accept(
+fn accept<H: Handler>(
     stream: TcpStream,
     tcp: &Tcp,
-    service: Arc<Service>,
-    tokens: Arc<Tokens>,
+    handler: Arc<H>,
     limits: Limits,
     permit: OwnedSemaphorePermit,
     refusals: Arc<RefusalLog>,
@@ -216,7 +344,7 @@ fn accept(
     let _ = keep_alive(&stream);
     let stream = Permitted::new(stream, permit);
     let Some(tls) = &tcp.tls else {
-        serve(stream, service, tokens, listener, limits);
+        serve(stream, handler, listener, limits);
         return;
     };
     let acceptors = tls.acceptors();
@@ -234,7 +362,7 @@ fn accept(
                     } else {
                         listener
                     };
-                    return serve(stream, service, tokens, listener, limits);
+                    return serve(stream, handler, listener, limits);
                 }
                 Ok(Err(error)) => error.to_string(),
                 Err(_) => "the TLS handshake timed out".to_string(),
@@ -417,10 +545,10 @@ impl Listening {
             .map(|tcp| tcp.as_ref().and_then(|tcp| tcp.listener.local_addr().ok()))
     }
 
-    pub fn serve(self, service: Arc<Service>, tokens: Arc<Tokens>, limits: Limits) -> Serving {
+    pub fn serve<H: Handler>(self, handler: Arc<H>, limits: Limits) -> Serving {
         let mut tasks = Vec::new();
         if let Some(listener) = self.unix {
-            let (service, tokens) = (service.clone(), tokens.clone());
+            let handler = handler.clone();
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             tasks.push(tokio::spawn(async move {
@@ -430,8 +558,7 @@ impl Listening {
                     match listener.accept().await {
                         Ok((stream, _)) => serve(
                             Permitted::new(stream, permit),
-                            service.clone(),
-                            tokens.clone(),
+                            handler.clone(),
                             http::Listener::Api,
                             limits,
                         ),
@@ -442,7 +569,7 @@ impl Listening {
         }
         let refusals = Arc::new(RefusalLog::new(REFUSAL_LOG_INTERVAL));
         for tcp in [self.api, self.preview].into_iter().flatten() {
-            let (service, tokens, refusals) = (service.clone(), tokens.clone(), refusals.clone());
+            let (handler, refusals) = (handler.clone(), refusals.clone());
             let permits = Arc::new(Semaphore::new(limits.connections));
             let full = RefusalLog::new(REFUSAL_LOG_INTERVAL);
             let name = match tcp.kind {
@@ -457,8 +584,7 @@ impl Listening {
                             accept(
                                 stream,
                                 &tcp,
-                                service.clone(),
-                                tokens.clone(),
+                                handler.clone(),
                                 limits,
                                 permit,
                                 refusals.clone(),

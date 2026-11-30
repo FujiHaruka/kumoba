@@ -2,6 +2,8 @@
 mod args;
 #[path = "kumoba/client.rs"]
 mod client;
+#[path = "../dial.rs"]
+mod dial;
 #[path = "kumoba/session.rs"]
 mod session;
 #[path = "../terminal.rs"]

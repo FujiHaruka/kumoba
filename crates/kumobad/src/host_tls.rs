@@ -88,6 +88,7 @@ impl HostFiles {
 
     pub fn tls_files(&self) -> crate::tls::TlsFiles {
         crate::tls::TlsFiles {
+            prefix: "KUMOBAD",
             cert: self.server_cert(),
             key: self.server_key(),
             client_ca: Some(self.client_ca()),

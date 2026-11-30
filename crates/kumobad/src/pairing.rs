@@ -568,7 +568,12 @@ mod listener_tests {
             ("KUMOBAD_PREVIEW_LISTEN", "127.0.0.1:0".into()),
             ("KUMOBAD_SOCKET", socket.clone().into()),
         ]);
-        let network = crate::network(|name| env.get(name).cloned(), home.path()).unwrap();
+        let network = crate::listen::network(
+            &crate::listen::KUMOBAD,
+            |name| env.get(name).cloned(),
+            home.path(),
+        )
+        .unwrap();
         let listening = crate::listen::prepare(network)
             .unwrap()
             .bind()
@@ -579,8 +584,10 @@ mod listener_tests {
         let [api, preview] = listening.addresses().map(Option::unwrap);
         service.set_pairing(Pairing::new(files.clone(), home.path().join("state")));
         let _serving = listening.serve(
-            service.clone(),
-            Arc::new(crate::tokens::Tokens::fixed(b"token")),
+            Arc::new(crate::http::Api {
+                service: service.clone(),
+                tokens: Arc::new(crate::tokens::Tokens::fixed(b"token")),
+            }),
             crate::listen::Limits::default(),
         );
         Host {
