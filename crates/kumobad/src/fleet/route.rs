@@ -54,7 +54,15 @@ impl crate::listen::Handler for Fleet {
         if !crate::http::authorized(&request, &self.tokens) {
             return closing(json_response(401, json!({"error": "unauthorized"})));
         }
-        route(&self, request).await.unwrap_or_else(error_response)
+        if path == "/metrics" && request.method() == hyper::Method::GET {
+            return super::merge::metrics(&self).await;
+        }
+        let response = route(&self, request).await.unwrap_or_else(error_response);
+        if response.status() == 429 {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        response
     }
 }
 

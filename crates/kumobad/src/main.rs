@@ -9,6 +9,7 @@ mod hourly;
 mod http;
 mod listen;
 mod max_running;
+mod metrics;
 mod model;
 mod pairing;
 mod preview;

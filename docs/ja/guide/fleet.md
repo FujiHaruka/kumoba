@@ -104,6 +104,21 @@ d371e8385e751d26 https://host-a.example.com:7788: active tls version=0.10.0 gues
 
 `/v1/info`が追加時と違う`hostId`を返すホストは`refused`になり、そのIDへの呼び出しは`host_unavailable`を返します。そのアドレスのマシンが、フリートの知っているマシンではなくなったためです。削除して追加し直してください。
 
+## メトリクス
+
+フリートの`GET /metrics`は、フリートのトークンで呼ぶと、activeかdrainingの各ホスト自身のメトリクスに`host`ラベルをつけて返し、各ホストの状態、ドレイン、実行枠も加えます。フリートにPrometheusのジョブを1つ向ければ、ホストをまたいで容量、起動時間、拒否をグラフにできます:
+
+```yaml
+scrape_configs:
+  - job_name: kumobad-fleet
+    authorization:
+      credentials_file: /etc/prometheus/kumobad-fleet.token
+    static_configs:
+      - targets: ["127.0.0.1:7798"]
+```
+
+フリートが読めなかったホストは`kumobad_fleet_host_metrics_up`が0になり、その理由は`kumobad_fleet_host_state`でわかります。各系列は[メトリクス](/http-api#metrics)(英語)を参照してください。
+
 ## 1つのkumobadとの違い
 
 フリートはkumobadのAPIに次の違いを加えて応えます。詳しくは[HTTP API](/http-api#fleet)を参照してください。

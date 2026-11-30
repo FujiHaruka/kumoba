@@ -36,6 +36,7 @@ pub struct Fleet {
     unhealthy_after: u32,
     read_timeout: Duration,
     public_url: RwLock<Option<String>>,
+    refused: std::sync::atomic::AtomicU64,
 }
 
 impl Fleet {
@@ -46,6 +47,7 @@ impl Fleet {
             unhealthy_after,
             read_timeout: upstream::READ_TIMEOUT,
             public_url: RwLock::new(None),
+            refused: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

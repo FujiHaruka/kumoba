@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `GET /metrics` serves Prometheus metrics with the bearer token, on the listeners the API already has: running and maximum slots, running and stopped sandboxes, open operations and previews, drain state and free disk in the state directory; counters of creates, starts, stops by reason (crashes included), deletes, 429 `capacity` refusals and boot failures; and histograms of boot time and disk copy time. No metric names a sandbox. Under `kumobad fleet`, `/metrics` relays every reachable host's metrics with a `host` label and adds each host's state, drain, running slots and whether its metrics could be read, so one scrape of the fleet graphs every host. See "Metrics" in the HTTP API docs.
+
 ## [0.10.0] - 2026-11-30
 
 Upgrade notes: kumobad now refuses to start when `KUMOBAD_MAX_RUNNING` is neither a whole number from 1 to 1024 nor `auto` (it used to fall back to 4); `SIGHUP` reloads TLS files and tokens instead of stopping kumobad, sandbox VMs run in their own process group, so Ctrl-C stops them cleanly and closing the terminal of a foreground kumobad leaves it and its sandboxes running; add `KillMode=mixed` and `TimeoutStopSec=90` to a systemd unit so `systemctl stop` records `shutdown` rather than `crash` (see the service guide); while shutting down, kumobad answers create and start with 503 `unavailable`; and in the Rust crate `RuntimeConfig` has a new public field, `exit_sink`, so struct literals need `..Default::default()` or the field.

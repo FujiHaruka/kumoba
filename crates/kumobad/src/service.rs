@@ -383,6 +383,7 @@ pub struct Service {
     host_id: String,
     digests: crate::host::ImageDigests,
     drain: tokio::sync::watch::Sender<Drain>,
+    pub metrics: crate::metrics::Metrics,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
 }
@@ -459,6 +460,7 @@ impl Service {
             host_id,
             digests,
             drain,
+            metrics: crate::metrics::Metrics::default(),
             #[cfg(test)]
             copy_gate: RwLock::new(()),
         });
@@ -505,6 +507,7 @@ impl Service {
     }
 
     fn record(&self, event: Event) {
+        self.metrics.record(&event);
         self.events.record(event, now_ms());
     }
 
@@ -799,6 +802,10 @@ impl Service {
             .map(|base| format!("{base}{path}"))
     }
 
+    pub fn state_dir(&self) -> &std::path::Path {
+        &self.config.state_dir
+    }
+
     pub fn max_running_source(&self) -> crate::max_running::Source {
         self.config.max_running_source
     }
@@ -938,7 +945,9 @@ impl Service {
         let config = self.sandbox_config(&request)?;
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
+        let copying = std::time::Instant::now();
         let sandbox = self.runtime.create(config).await?;
+        self.metrics.disk_copied(copying.elapsed());
         let meta = Meta {
             id: sandbox.id().to_string(),
             image: request.image,
@@ -1044,14 +1053,24 @@ impl Service {
             let mut sandbox = entry.sandbox.lock().await;
             if self.observe(&entry, &mut sandbox)? != State::Running {
                 self.admit_lifecycle()?;
-                match reservation {
-                    Some(reservation) => sandbox.start_reserved(reservation).await?,
+                let booting = std::time::Instant::now();
+                let booted = match reservation {
+                    Some(reservation) => sandbox.start_reserved(reservation).await,
                     None if self.drain().is_strict() => {
                         return Err(ApiError::draining(
                             "kumobad is draining strictly and starts no stopped sandboxes",
                         ));
                     }
-                    None => sandbox.start().await?,
+                    None => sandbox.start().await,
+                };
+                match booted {
+                    Ok(()) => self.metrics.booted(booting.elapsed()),
+                    Err(error) => {
+                        if boot_was_tried(&error) {
+                            self.metrics.boot_failed();
+                        }
+                        return Err(error.into());
+                    }
                 }
             }
             if !entry.meta.lock().expect("meta lock").running() {
@@ -1400,6 +1419,17 @@ fn unique_suffix() -> String {
     format!("{:x}{:x}", now_ms(), COUNTER.fetch_add(1, Ordering::SeqCst))
 }
 
+fn boot_was_tried(error: &kumoba::Error) -> bool {
+    !matches!(
+        error,
+        kumoba::Error::Capacity
+            | kumoba::Error::Busy
+            | kumoba::Error::InUse
+            | kumoba::Error::Deleted
+            | kumoba::Error::InvalidInput(_)
+    )
+}
+
 pub(crate) fn log(event: &str, id: &str, error: Option<ApiError>) {
     let line = serde_json::json!({
         "type": "kumobad",
@@ -1631,6 +1661,35 @@ mod tests {
     }
 
     const PROMPTLY: Duration = Duration::from_millis(500);
+
+    fn scraped(text: crate::metrics::Text) -> String {
+        let text = text.into_string();
+        crate::metrics::tests::check_format(&text);
+        text
+    }
+
+    #[tokio::test]
+    async fn a_scrape_does_not_wait_for_a_boot_and_a_failed_boot_is_counted() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, id) = booting_service(root.path(), Duration::from_millis(300)).await;
+        let booting = begin_boot(&service, &id).await;
+        let during = tokio::time::timeout(PROMPTLY, crate::metrics::host(&service))
+            .await
+            .expect("the scrape waited for the boot");
+        let during = scraped(during);
+        assert!(!booting.is_finished());
+        assert!(during.contains("\nkumobad_running 1\n"), "{during}");
+        assert!(during.contains("\nkumobad_boot_failures_total 0\n"));
+        assert!(booting.await.unwrap().is_err());
+        let after = scraped(crate::metrics::host(&service).await);
+        assert!(
+            after.contains("\nkumobad_boot_failures_total 1\n"),
+            "{after}"
+        );
+        assert!(after.contains("\nkumobad_boot_seconds_count 0\n"));
+        assert!(after.contains("\nkumobad_sandboxes_started_total 0\n"));
+        assert!(after.contains("\nkumobad_disk_copy_seconds_count 1\n"));
+    }
 
     #[tokio::test]
     async fn listing_and_reaping_do_not_wait_for_a_boot() {

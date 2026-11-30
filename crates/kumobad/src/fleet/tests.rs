@@ -2404,3 +2404,132 @@ async fn an_image_only_an_unhealthy_host_serves_is_host_unavailable() {
         "{body}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fleet_metrics_show_each_host_and_relay_what_the_hosts_report() {
+    let full = TestHost::new(1, &[]).await;
+    let gone = TestHost::new(1, &[]).await;
+    let (socket, _dir) = fake_host(
+        Some(json!({
+            "hostId": "older", "version": super::health::VERSION,
+            "images": [{"name": "default"}], "labels": {}, "draining": false
+        })),
+        503,
+    )
+    .await;
+    let older = NewHost {
+        host_id: "older".into(),
+        url: format!("unix://{}", socket.display()),
+        preview_url: None,
+        labels: BTreeMap::new(),
+        credentials: Credentials {
+            token: "t".into(),
+            ..Credentials::default()
+        },
+    };
+    let mut fleet = TestFleet::new(&[full.new_host(None), older, gone.new_host(None)]).await;
+    gone.stop();
+    fleet.poll().await;
+    fleet.poll().await;
+    let _slot = full
+        .runtime
+        .reserve(
+            &kumoba::SandboxConfig::new(full.daemon.image()),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    fleet.poll().await;
+    let (status, _, refused) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "start": true}),
+        )
+        .await;
+    assert_eq!(status, 429, "{refused}");
+
+    let mut stranger = connect(fleet.fleet.clone(), Listener::Api).await;
+    let unauthorized = Request::get("/metrics")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(reply(&mut stranger, unauthorized).await.0, 401);
+    let (status, _, text) = fleet.call("GET", "/metrics", Value::Null).await;
+    assert_eq!(status, 200);
+    let text = text.as_str().unwrap().to_string();
+    crate::metrics::tests::check_format(&text);
+    let samples: BTreeMap<&str, &str> = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.rsplit_once(' ').unwrap())
+        .collect();
+    let (full_id, gone_id) = (full.id.as_str(), gone.id.as_str());
+    for (series, value) in [
+        (
+            format!("kumobad_fleet_host_state{{host=\"{full_id}\",state=\"active\"}}"),
+            "1",
+        ),
+        (
+            format!("kumobad_fleet_host_state{{host=\"{full_id}\",state=\"unhealthy\"}}"),
+            "0",
+        ),
+        (
+            format!("kumobad_fleet_host_state{{host=\"{gone_id}\",state=\"unhealthy\"}}"),
+            "1",
+        ),
+        (
+            "kumobad_fleet_host_state{host=\"older\",state=\"active\"}".into(),
+            "1",
+        ),
+        (
+            format!("kumobad_fleet_host_running{{host=\"{full_id}\"}}"),
+            "1",
+        ),
+        (
+            format!("kumobad_fleet_host_max_running{{host=\"{full_id}\"}}"),
+            "1",
+        ),
+        (
+            format!("kumobad_fleet_host_draining{{host=\"{full_id}\"}}"),
+            "0",
+        ),
+        ("kumobad_fleet_host_max_running{host=\"older\"}".into(), "4"),
+        (
+            format!("kumobad_fleet_host_metrics_up{{host=\"{full_id}\"}}"),
+            "1",
+        ),
+        ("kumobad_fleet_host_metrics_up{host=\"older\"}".into(), "0"),
+        (
+            format!("kumobad_fleet_host_metrics_up{{host=\"{gone_id}\"}}"),
+            "0",
+        ),
+        ("kumobad_fleet_capacity_refusals_total".into(), "1"),
+        (format!("kumobad_running{{host=\"{full_id}\"}}"), "1"),
+        (
+            format!("kumobad_capacity_refusals_total{{host=\"{full_id}\"}}"),
+            "1",
+        ),
+        (
+            format!("kumobad_sandboxes_stopped_total{{host=\"{full_id}\",reason=\"crash\"}}"),
+            "0",
+        ),
+        (
+            format!("kumobad_boot_seconds_bucket{{host=\"{full_id}\",le=\"+Inf\"}}"),
+            "0",
+        ),
+    ] {
+        assert_eq!(
+            samples.get(series.as_str()),
+            Some(&value),
+            "{series} in {text}"
+        );
+    }
+    for series in [
+        "kumobad_running{host=\"older\"}".to_string(),
+        format!("kumobad_running{{host=\"{gone_id}\"}}"),
+        format!("kumobad_fleet_host_running{{host=\"{gone_id}\"}}"),
+        format!("kumobad_fleet_host_max_running{{host=\"{gone_id}\"}}"),
+    ] {
+        assert!(!samples.contains_key(series.as_str()), "{series} in {text}");
+    }
+}

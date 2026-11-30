@@ -298,6 +298,38 @@ Every sandbox being created, started, stopped or deleted, in the order kumobad r
 
 `GET /healthz` → `{"ok": true}`, no authentication, on every listener. kumobad closes the connection after this reply, after a 401, after a preview link it refuses (403) and after the preview listener's 404, so a client without a token or a valid link cannot hold a connection open.
 
+## Metrics
+
+`GET /metrics` → the host's metrics in the Prometheus text format (`text/plain; version=0.0.4`). It needs the bearer token like every other call, so it is served on the same listeners with the same rules: loopback TCP and the Unix socket by default, and TLS on any other address. Point Prometheus at the API listener with the token in a file:
+
+```yaml
+scrape_configs:
+  - job_name: kumobad
+    authorization:
+      credentials_file: /etc/prometheus/kumobad.token
+    static_configs:
+      - targets: ["127.0.0.1:7788"]
+```
+
+With TLS, add `scheme: https` and a `tls_config` with `ca_file`, and with client certificates `cert_file` and `key_file` too.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `kumobad_info{version, host_id}` | gauge | Always 1 |
+| `kumobad_running`, `kumobad_max_running` | gauge | Running slots in use and the limit, as in `/v1/capacity` (macOS adds `kumobad_macos_running` and `kumobad_macos_max_running`) |
+| `kumobad_sandboxes{state}` | gauge | Sandboxes by `state`: `running` or `stopped` |
+| `kumobad_active_operations`, `kumobad_open_previews` | gauge | The sums of every sandbox's `activeOperations` and `openPreviews` |
+| `kumobad_draining`, `kumobad_drain_strict` | gauge | 1 while the host drains, and while that drain is strict |
+| `kumobad_disk_free_bytes`, `kumobad_disk_total_bytes` | gauge | Free and total bytes of the filesystem that holds `KUMOBAD_STATE_DIR`; absent when it cannot be read |
+| `kumobad_sandboxes_created_total`, `kumobad_sandboxes_started_total`, `kumobad_sandboxes_deleted_total` | counter | The `created`, `started` and `deleted` events of the event feed |
+| `kumobad_sandboxes_stopped_total{reason}` | counter | `stopped` events by `reason`: `api`, `auto_stop`, `guest_exit`, `crash` or `shutdown`. Crashes are `reason="crash"` |
+| `kumobad_capacity_refusals_total` | counter | Requests answered 429 `capacity` |
+| `kumobad_boot_failures_total` | counter | Starts that failed while booting the guest, such as a boot timeout. A start refused before it booted (429, a pending disk operation) is not counted |
+| `kumobad_boot_seconds` | histogram | From the start of a boot to a running guest, for starts that succeeded |
+| `kumobad_disk_copy_seconds` | histogram | Preparing a new sandbox's disk from its image, for every create. A create with `start` takes this plus a boot |
+
+Counters start at 0 when kumobad starts. No metric carries a sandbox id or a sandbox's labels.
+
 ## Fleet
 
 `kumobad fleet` ([Run a fleet of hosts](/guide/fleet)) answers this API for many hosts, with these differences:
@@ -312,6 +344,12 @@ Every sandbox being created, started, stopped or deleted, in the order kumobad r
 - **`POST /v1/secrets/delete`** goes to every host. When one did not answer it answers 503 `host_unavailable` with `deletedNames`, `deletedOnHosts` and `failedHosts` (each with `hostId` and `message`); repeat the call to delete the rest.
 - **Merged reads** (`/v1/capacity`, `/v1/sandboxes`, `/v1/access-log`, `/v1/events`, `/v1/secrets/delete`) wait at most 30 s for each host, and treat a host that has not answered by then as unavailable.
 - **`GET /v1/images`** lists every image a healthy host serves.
+- **`GET /metrics`** reads every active or draining host's `/metrics` (5 s per host) and serves those series with a `host` label, the host's id, beside the fleet's own:
+  - `kumobad_fleet_host_state{host, state}`: 1 for the host's current state (`active`, `draining`, `unhealthy` or `refused`) and 0 for the others.
+  - `kumobad_fleet_host_running`, `kumobad_fleet_host_max_running` and `kumobad_fleet_host_draining`: each active or draining host's capacity and drain as of its last health check, so they are there for hosts that serve no `/metrics` too.
+  - `kumobad_fleet_host_metrics_up{host}`: 1 when the fleet read that host's `/metrics` for this scrape. A host on 0.10.0 has none, and an unhealthy or refused one is not asked.
+  - `kumobad_fleet_capacity_refusals_total`: requests the fleet itself answered 429 `capacity`. A host's own `kumobad_capacity_refusals_total` also counts the 429s it gave the fleet before the fleet placed the sandbox on another host.
+  - `kumobad_fleet_info{version}`: always 1.
 - **`GET /v1/info`, `POST /v1/drain` and `DELETE /v1/drain`** answer 400 `invalid_request`. Read the hosts with `GET /v1/fleet/hosts` instead, and drain one with `kumobad fleet drain`.
 - **`GET /v1/fleet/hosts`** (fleet only) → `{"hosts": [...]}`, one entry per host:
 
