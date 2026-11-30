@@ -175,9 +175,8 @@ pub async fn main(args: &[String]) -> i32 {
     }
 }
 
-fn host_level(state: State, error: &Value) -> Level {
+fn host_level(state: State) -> Level {
     match state {
-        _ if !error.is_null() => Level::Error,
         State::Active | State::Draining => Level::Info,
         State::Unhealthy | State::Refused => Level::Warn,
     }
@@ -694,14 +693,13 @@ async fn serve(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<i32, String
             for host in poller.registry.hosts().iter() {
                 let state = host.state(poller.unhealthy_after);
                 if states.insert(host.record.host_id.clone(), state) != Some(state) {
-                    let error = host.describe(poller.unhealthy_after)["lastError"].clone();
                     crate::stderr::event(
-                        host_level(state, &error),
+                        host_level(state),
                         "fleet_host",
                         json!({
                             "hostId": host.record.host_id,
                             "state": state,
-                            "error": error,
+                            "error": host.describe(poller.unhealthy_after)["lastError"],
                         }),
                     );
                 }

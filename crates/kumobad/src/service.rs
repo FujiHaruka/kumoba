@@ -1408,7 +1408,7 @@ fn unique_suffix() -> String {
 
 pub(crate) fn log(event: &str, id: &str, error: Option<ApiError>) {
     crate::stderr::event(
-        Level::Info.unless_failed(error.as_ref()),
+        Level::Info,
         event,
         serde_json::json!({
             "sandboxId": id,

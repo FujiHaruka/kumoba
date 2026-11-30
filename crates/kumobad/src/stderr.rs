@@ -10,12 +10,6 @@ pub enum Level {
     Info,
 }
 
-impl Level {
-    pub fn unless_failed<E>(self, error: Option<&E>) -> Level {
-        if error.is_some() { Level::Error } else { self }
-    }
-}
-
 pub fn event(level: Level, event: &str, fields: Value) {
     let line = structured(level, event, fields);
     #[cfg(test)]
@@ -28,6 +22,10 @@ fn structured(level: Level, event: &str, fields: Value) -> Value {
     let mut line = match fields {
         Value::Object(fields) => fields,
         _ => Map::new(),
+    };
+    let level = match line.get("error") {
+        Some(error) if !error.is_null() => Level::Error,
+        _ => level,
     };
     line.insert("type".into(), "kumobad".into());
     line.insert("level".into(), serde_json::json!(level));
@@ -109,10 +107,18 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_is_an_error_whatever_the_line_would_otherwise_be() {
-        for otherwise in [Level::Error, Level::Warn, Level::Info] {
-            assert_eq!(otherwise.unless_failed(Some(&"broke")), Level::Error);
-            assert_eq!(otherwise.unless_failed::<&str>(None), otherwise);
+    fn a_line_with_an_error_is_an_error_whatever_level_it_was_given() {
+        for (level, name) in [
+            (Level::Error, "error"),
+            (Level::Warn, "warn"),
+            (Level::Info, "info"),
+        ] {
+            let failed = structured(level, "auto_stop", json!({"error": "broke"}));
+            assert_eq!(failed["level"], "error");
+            assert_eq!(failed["error"], "broke");
+            let fine = structured(level, "auto_stop", json!({"error": null}));
+            assert_eq!(fine["level"], name);
+            assert_eq!(structured(level, "ready", json!({}))["level"], name);
         }
     }
 
