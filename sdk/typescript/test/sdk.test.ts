@@ -961,6 +961,63 @@ describe("Kumoba.accessLog", () => {
   });
 });
 
+describe("Kumoba.events", () => {
+  it("reads pages with the cursor the daemon returns and keeps it when caught up", async () => {
+    fake.events = [
+      { type: "created", sandboxId: "sbx-1", labels: { team: "a" }, atMs: 10 },
+      { type: "started", sandboxId: "sbx-1", labels: { team: "a" }, atMs: 20 },
+      {
+        type: "stopped",
+        sandboxId: "sbx-1",
+        labels: { team: "a" },
+        atMs: 30,
+        reason: "auto_stop",
+      },
+      { type: "resized", sandboxId: "sbx-1", labels: {}, atMs: 35 },
+      { type: "dropped", sandboxId: "sbx-2", labels: {}, atMs: 40, dropped: 3 },
+    ];
+    const first = await kumoba.events({ limit: 2 });
+    expect(first.events.map((event) => [event.type, event.at])).toEqual([
+      ["created", new Date(10)],
+      ["started", new Date(20)],
+    ]);
+    expect(first.events[0]).not.toHaveProperty("reason");
+    expect(first.truncated).toBe(true);
+    const rest = await kumoba.events({ cursor: first.nextCursor ?? "", limit: 10 });
+    expect(rest.events.map((event) => [event.type, event.reason, event.dropped])).toEqual([
+      ["stopped", "auto_stop", undefined],
+      ["resized", undefined, undefined],
+      ["dropped", undefined, 3],
+    ]);
+    expect(rest.truncated).toBe(false);
+    const idle = await kumoba.events({ cursor: rest.nextCursor ?? "" });
+    expect(idle).toEqual({
+      events: [],
+      truncated: false,
+      nextCursor: rest.nextCursor,
+      reset: false,
+      gap: false,
+    });
+    expect(fake.eventQueries).toEqual([
+      "?limit=2",
+      `?cursor=${first.nextCursor}&limit=10`,
+      `?cursor=${rest.nextCursor}`,
+    ]);
+    const expired = await kumoba.events({ cursor: "gone", limit: 1 });
+    expect([expired.gap, expired.reset]).toEqual([true, false]);
+  });
+
+  it("reports when a stopped sandbox stopped", async () => {
+    const sandbox = await kumoba.create();
+    const stored = fake.sandboxes.get(sandbox.id);
+    if (!stored) throw new Error("missing");
+    Object.assign(stored, { startedAtMs: 5, stoppedAtMs: 9 });
+    const info = (await kumoba.get(sandbox.id)).info;
+    expect([info.startedAt, info.stoppedAt]).toEqual([new Date(5), new Date(9)]);
+    expect(sandbox.info).not.toHaveProperty("stoppedAt");
+  });
+});
+
 describe("cancellation and timeouts", () => {
   type Call = { signal?: AbortSignal; timeoutMs?: number };
   type Target = { sandbox: Sandbox; local: string };
@@ -987,6 +1044,7 @@ describe("cancellation and timeouts", () => {
         for await (const _entry of kumoba.accessLog(o));
       },
     ],
+    ["kumoba.events", (_t, o) => kumoba.events(o)],
     ["kumoba.deleteSecrets", (_t, o) => kumoba.deleteSecrets(["TOKEN"], o)],
     ["sandbox.refresh", (t, o) => t.sandbox.refresh(o)],
     ["sandbox.start", (t, o) => t.sandbox.start(o)],

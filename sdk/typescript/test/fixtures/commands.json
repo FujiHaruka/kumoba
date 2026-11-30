@@ -974,6 +974,34 @@
       "positional": [],
       "rest": null,
       "summary": "Show proxied network connections: allowed, denied, or allowed but failed to connect"
+    },
+    {
+      "in": {
+        "cursor": "query",
+        "limit": "query"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "nextCursor from the previous page; leave it out to start from the oldest kept event",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum events in this page (default 1000, at most 10000)",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "events",
+      "output": "json",
+      "path": "/v1/events",
+      "positional": [],
+      "rest": null,
+      "summary": "Show sandboxes being created, started, stopped and deleted, oldest first; pass nextCursor to read on from where the last page ended"
     }
   ]
 }

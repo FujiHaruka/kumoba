@@ -163,7 +163,14 @@ async fn real_vm_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
     drop(stream);
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
     assert!(sandbox.exec(Command::new("/bin/sh").args(["-c",&format!("test ! -e {host_home} && test ! -e /var/run/docker.sock && ! wget -T 1 -q -O - http://169.254.169.254/")])).await?.success());
+    let before_stop = std::time::SystemTime::now();
     assert_eq!(sandbox.stop().await?, StopOutcome::Graceful);
+    let exit = sandbox
+        .take_exit()
+        .expect("a graceful stop records its exit");
+    assert!(exit.clean(), "{exit:?}");
+    assert!(exit.at >= before_stop && exit.at <= std::time::SystemTime::now());
+    assert!(sandbox.take_exit().is_none());
     let snapshot = sandbox.snapshot().await?;
     sandbox.start().await?;
     assert_eq!(
@@ -372,6 +379,10 @@ async fn unexpected_worker_exit_releases_capacity() -> Result<(), Box<dyn std::e
             .success()
     );
     assert!(matches!(first.snapshot().await, Err(Error::NotClean)));
+    let exit = first
+        .take_exit()
+        .expect("the killed worker's exit was recorded");
+    assert!(!exit.clean(), "{exit:?}");
     first.delete().await?;
     second.delete().await?;
     eprintln!("unexpected worker SIGKILL: replacement started with dead handle retained");

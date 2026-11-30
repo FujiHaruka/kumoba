@@ -54,6 +54,15 @@ export type FakeAccessEntry = {
   dropped?: number;
 };
 
+export type FakeEvent = {
+  type: string;
+  sandboxId: string;
+  labels: Record<string, string>;
+  atMs: number;
+  reason?: string;
+  dropped?: number;
+};
+
 export type FakeKumobad = {
   url: string;
   httpUrl: string;
@@ -65,6 +74,8 @@ export type FakeKumobad = {
   sandboxes: Map<string, FakeSandbox>;
   accessEntries: FakeAccessEntry[];
   accessPageSize: number;
+  events: FakeEvent[];
+  eventQueries: string[];
   execs: FakeExecCall[];
   listFilters: string[][];
   listLimits: (string | null)[];
@@ -162,6 +173,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     sandboxes: new Map(),
     accessEntries: [],
     accessPageSize: 1000,
+    events: [],
+    eventQueries: [],
     execs: [],
     listFilters: [],
     listLimits: [],
@@ -225,6 +238,21 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           entries: page.map(({ entry }) => entry),
           truncated,
           nextCursor: truncated ? String(page.at(-1)?.index) : null,
+        });
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/events") {
+        fake.eventQueries.push(url.search);
+        const cursor = url.searchParams.get("cursor");
+        const limit = Number(url.searchParams.get("limit") ?? 1000);
+        const start = cursor === null ? 0 : Number(cursor) + 1;
+        const page = fake.events.slice(start, start + limit);
+        const last = start + page.length - 1;
+        send(response, 200, {
+          events: page,
+          truncated: start + limit < fake.events.length,
+          nextCursor: last >= 0 ? String(last) : cursor,
+          ...(cursor === "gone" ? { gap: true } : {}),
         });
         return;
       }

@@ -5,7 +5,7 @@ use kumoba_protocol::{
     receive, send,
 };
 use serde::Serialize;
-use std::{path::PathBuf, process::ExitStatus, time::Duration};
+use std::{path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     net::UnixStream,
@@ -17,7 +17,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(600);
 const EXEC_GRACE: Duration = Duration::from_secs(5);
 
-type Exit = watch::Receiver<Option<std::result::Result<ExitStatus, String>>>;
+type Exit = watch::Receiver<Option<crate::VmExit>>;
 
 #[derive(Clone)]
 pub struct Agent {
@@ -421,7 +421,7 @@ mod tests {
         agent: Agent,
         frames: mpsc::UnboundedReceiver<(usize, Option<Value>)>,
         _dir: tempfile::TempDir,
-        _exit: watch::Sender<Option<std::result::Result<ExitStatus, String>>>,
+        _exit: watch::Sender<Option<crate::VmExit>>,
     }
 
     fn fake_guest(staged_uploads: bool) -> FakeGuest {
