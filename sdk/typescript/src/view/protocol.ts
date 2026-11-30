@@ -103,6 +103,31 @@ function utf8(text: string): Uint8Array {
   return bytes.subarray(0, end);
 }
 
+function utf8Length(codePoint: number): number {
+  if (codePoint < 0x80) return 1;
+  if (codePoint < 0x800) return 2;
+  return codePoint < 0x10000 ? 3 : 4;
+}
+
+export function splitText(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let bytes = 0;
+  for (let index = 0; index < text.length; ) {
+    const codePoint = text.codePointAt(index) ?? 0;
+    const size = utf8Length(codePoint);
+    if (bytes + size > MAX_TEXT_BYTES) {
+      parts.push(text.slice(start, index));
+      start = index;
+      bytes = 0;
+    }
+    bytes += size;
+    index += codePoint > 0xffff ? 2 : 1;
+  }
+  if (start < text.length) parts.push(text.slice(start));
+  return parts;
+}
+
 function message(type: number, length: number): { buffer: ArrayBuffer; view: DataView } {
   const buffer = new ArrayBuffer(1 + length);
   const view = new DataView(buffer);

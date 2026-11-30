@@ -6,6 +6,7 @@ import {
   keyCode,
   MAX_TEXT_BYTES,
   parseMessage,
+  splitText,
 } from "../../src/view/protocol.js";
 
 function bytes(...values: number[]) {
@@ -123,6 +124,30 @@ describe("encodeMessage", () => {
     expect(message.length - 1).toBeLessThanOrEqual(MAX_TEXT_BYTES);
     expect((message.length - 1) % 3).toBe(0);
     expect(new TextDecoder("utf-8", { fatal: true }).decode(message.subarray(1))).toMatch(/^あ+$/);
+  });
+});
+
+describe("splitText", () => {
+  it("returns pieces that fit one message and join back to the text", () => {
+    const encoder = new TextEncoder();
+    for (const text of [
+      "",
+      "short",
+      "é".repeat(MAX_TEXT_BYTES),
+      `a${"\ud83d".repeat(MAX_TEXT_BYTES / 2)}`,
+      `${"a".repeat(MAX_TEXT_BYTES - 3)}😀😀`,
+    ]) {
+      const pieces = splitText(text);
+      expect(pieces.join("")).toBe(text);
+      for (const piece of pieces) {
+        expect(piece.length).toBeGreaterThan(0);
+        expect(encoder.encode(piece).length).toBeLessThanOrEqual(MAX_TEXT_BYTES);
+      }
+    }
+    expect(splitText(`${"a".repeat(MAX_TEXT_BYTES - 3)}😀😀`)).toEqual([
+      `${"a".repeat(MAX_TEXT_BYTES - 3)}`,
+      "😀😀",
+    ]);
   });
 });
 

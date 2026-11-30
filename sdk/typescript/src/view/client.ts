@@ -6,6 +6,7 @@ import {
   keyCode,
   MODIFIER_KEYS,
   parseMessage,
+  splitText,
 } from "./protocol.js";
 
 export type ViewerCursor = { image: ImageData; hotX: number; hotY: number };
@@ -524,7 +525,9 @@ export function connectViewer(
       if (event.type === "keyup") keyUp(event);
       else keyDown(event);
     },
-    typeText: (text) => send({ type: "text", text }),
+    typeText: (text) => {
+      for (const part of splitText(text)) send({ type: "text", text: part });
+    },
     paste: (text, shift = false) => {
       if (viewOnly) return;
       releaseModifiers();

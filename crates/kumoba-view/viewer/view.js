@@ -101,6 +101,29 @@ function utf8(text) {
   while (end > 0 && ((bytes[end] ?? 0) & 192) === 128) end--;
   return bytes.subarray(0, end);
 }
+function utf8Length(codePoint) {
+  if (codePoint < 128) return 1;
+  if (codePoint < 2048) return 2;
+  return codePoint < 65536 ? 3 : 4;
+}
+function splitText(text) {
+  const parts = [];
+  let start = 0;
+  let bytes = 0;
+  for (let index = 0; index < text.length; ) {
+    const codePoint = text.codePointAt(index) ?? 0;
+    const size = utf8Length(codePoint);
+    if (bytes + size > MAX_TEXT_BYTES) {
+      parts.push(text.slice(start, index));
+      start = index;
+      bytes = 0;
+    }
+    bytes += size;
+    index += codePoint > 65535 ? 2 : 1;
+  }
+  if (start < text.length) parts.push(text.slice(start));
+  return parts;
+}
 function message(type, length) {
   const buffer = new ArrayBuffer(1 + length);
   const view = new DataView(buffer);
@@ -752,7 +775,9 @@ function connectViewer(canvas, url, options = {}) {
       if (event.type === "keyup") keyUp(event);
       else keyDown(event);
     },
-    typeText: (text) => send({ type: "text", text }),
+    typeText: (text) => {
+      for (const part of splitText(text)) send({ type: "text", text: part });
+    },
     paste: (text, shift = false) => {
       if (viewOnly) return;
       releaseModifiers();

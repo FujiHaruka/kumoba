@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectViewer, type ViewerOptions } from "../../src/view/index.js";
+import { MAX_TEXT_BYTES } from "../../src/view/protocol.js";
 
 const fake = vi.hoisted(() => ({
   sockets: [] as FakeSocket[],
@@ -539,6 +540,27 @@ describe("viewer input", () => {
     const { socket, client } = await liveControl();
     client.typeText("日本");
     expect(socket.input()).toEqual([[8, ...new TextEncoder().encode("日本")]]);
+  });
+
+  it("types text longer than one message in full, cut only between characters", async () => {
+    const { socket, client } = await liveControl();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    for (const text of [
+      "a".repeat(MAX_TEXT_BYTES * 2 + 5),
+      `a${"あ".repeat(MAX_TEXT_BYTES / 2)}`,
+      `abc${"😀".repeat(MAX_TEXT_BYTES / 2)}`,
+      `${"x".repeat(MAX_TEXT_BYTES - 1)}\r\n${"y".repeat(10)}`,
+    ]) {
+      socket.sent.length = 0;
+      client.typeText(text);
+      const pieces = socket.input().map((message) => new Uint8Array(message));
+      expect(pieces.length).toBeGreaterThan(1);
+      for (const piece of pieces) {
+        expect(piece[0]).toBe(8);
+        expect(piece.length - 1).toBeLessThanOrEqual(MAX_TEXT_BYTES);
+      }
+      expect(pieces.map((piece) => decoder.decode(piece.subarray(1))).join("")).toBe(text);
+    }
   });
 
   it("releases held keys and buttons before going view-only", async () => {
