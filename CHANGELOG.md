@@ -8,6 +8,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 - `GET /v1/info` (`kumoba info`, `kumoba.info()` in the TypeScript SDK) describes the host for a client that manages several: a stable `hostId` kept in `KUMOBAD_STATE_DIR`, the hostname, the kumoba version and guest protocol version, every image with a `sha256:` digest of its content, the platform (OS, architecture, whether KVM or Hypervisor.framework is usable, CPUs, memory), the running limits, the create defaults and maximums, and the host's labels. kumobad hashes images in the background and keeps the digests across restarts, so a digest reads `null` only until its image is first hashed.
 - `KUMOBAD_HOST_LABELS=zone=a,proxy=corp` sets the labels `/v1/info` reports. A key follows the sandbox label rules; a malformed value stops kumobad at startup.
+- Rust crates: `kumoba::MACHINE_FILES` names the files a macOS image boots from, and `kumoba_protocol::VCPU_RANGE` and `MEMORY_MIB_RANGE` the vCPU and memory a sandbox may have.
 
 ## [0.9.0] - 2026-11-30
 

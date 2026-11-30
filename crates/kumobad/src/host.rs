@@ -77,7 +77,10 @@ pub fn hostname() -> String {
     if result != 0 {
         return String::new();
     }
-    let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(0);
+    let end = buffer
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(buffer.len());
     String::from_utf8_lossy(&buffer[..end]).into_owned()
 }
 
