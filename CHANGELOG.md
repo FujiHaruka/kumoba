@@ -4,6 +4,11 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- `kumobad` can serve the API, previews and the live view to other machines over TLS, so your application can run on a host without `/dev/kvm` and drive sandboxes on one that has it. Set `KUMOBAD_TLS_CERT` and `KUMOBAD_TLS_KEY` (PEM files) and both TCP listeners speak TLS; `KUMOBAD_LISTEN` and `KUMOBAD_PREVIEW_LISTEN` then take any address, such as `0.0.0.0:7788`. Without TLS an address other than loopback still fails at startup, and the error now names the variables to set. `KUMOBAD_TLS_CLIENT_CA` turns on mutual TLS for the API: a client without a certificate one of those CAs signed is refused during the handshake. The bearer token stays required either way, preview links ask for no client certificate, and the default preview URL becomes `https://` with TLS. A preview listener on `0.0.0.0` or `[::]` needs `KUMOBAD_PREVIEW_URL`. The Unix socket and the loopback defaults behave as before. See "Run sandboxes on another machine" in the docs.
+- CLI and TypeScript SDK: `KUMOBA_URL` (or `url`) takes `https://host:port`. `KUMOBA_CA_FILE` (or `ca`) trusts a private CA instead of the public ones, and `KUMOBA_CERT_FILE` with `KUMOBA_KEY_FILE` (or `cert` and `key`) presents a client certificate. `Api` takes these as an optional third argument, and the type is exported as `TlsOptions`.
+
 ## [0.7.1] - 2026-11-26
 
 ### Changed

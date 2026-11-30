@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { Api, toInfo } from "./api.js";
 import { KumobaError } from "./errors.js";
-import { CLEANUP_TIMEOUT_MS, deadline, withDeadline } from "./http.js";
+import { CLEANUP_TIMEOUT_MS, deadline, type TlsOptions, withDeadline } from "./http.js";
 import { toNetwork } from "./network.js";
 import { collectRun, execRequest, Sandbox, type SandboxContext } from "./sandbox.js";
 import type {
@@ -23,7 +23,8 @@ export type ListPage = { sandboxes: Sandbox[]; truncated: boolean };
 
 export type KumobaOptions = {
   /**
-   * `unix:///path/to/kumobad.sock` or `http://127.0.0.1:<port>`.
+   * `unix:///path/to/kumobad.sock`, `http://127.0.0.1:<port>`, or `https://<host>:<port>` for a
+   * kumobad on another machine that serves TLS.
    * Defaults to `KUMOBA_URL`, then the socket of a zero-config kumobad in `~/.kumoba`.
    */
   url?: string;
@@ -32,6 +33,18 @@ export type KumobaOptions = {
    * Defaults to `KUMOBA_TOKEN`, `KUMOBA_TOKEN_FILE`, then `~/.kumoba/token`.
    */
   token?: string;
+  /**
+   * PEM certificates of the CA that signed an `https://` daemon's certificate, trusted instead of
+   * the public CAs. Defaults to the contents of the file `KUMOBA_CA_FILE` names.
+   */
+  ca?: string | Buffer;
+  /**
+   * PEM client certificate for a daemon that requires mutual TLS. Defaults to the contents of the
+   * file `KUMOBA_CERT_FILE` names.
+   */
+  cert?: string | Buffer;
+  /** PEM private key of `cert`. Defaults to the contents of the file `KUMOBA_KEY_FILE` names. */
+  key?: string | Buffer;
   /**
    * Base URL browsers reach kumobad's preview listener at, used for `expose()` and `liveView()` links
    * instead of the link kumobad returns. Defaults to `KUMOBA_PUBLIC_URL` when `url` is not passed either.
@@ -48,7 +61,28 @@ export type GetOptions = CallOptions & {
   user?: string;
 };
 
-type ResolvedOptions = { url: string; token: string; publicUrl?: string; defaultUser?: string };
+type ResolvedOptions = {
+  url: string;
+  token: string;
+  tls: TlsOptions;
+  publicUrl?: string;
+  defaultUser?: string;
+};
+
+function pemFile(
+  given: string | Buffer | undefined,
+  variable: string,
+  env: NodeJS.ProcessEnv
+): string | Buffer | undefined {
+  if (given !== undefined) return given;
+  const file = env[variable];
+  if (!file) return undefined;
+  try {
+    return readFileSync(file);
+  } catch (cause) {
+    throw new KumobaError(`Cannot read ${variable} ${file}`, { code: "config_invalid", cause });
+  }
+}
 
 function kumobaHome(env: NodeJS.ProcessEnv): string {
   return env.KUMOBA_HOME ?? join(homedir(), ".kumoba");
@@ -69,9 +103,23 @@ export function resolveOptions(options: KumobaOptions): ResolvedOptions {
   const publicUrl =
     options.publicUrl ?? (options.url === undefined ? env.KUMOBA_PUBLIC_URL : undefined);
   const defaultUser = options.defaultUser ?? env.KUMOBA_USER;
+  const tls: TlsOptions = url.startsWith("https://")
+    ? {
+        ca: pemFile(options.ca, "KUMOBA_CA_FILE", env),
+        cert: pemFile(options.cert, "KUMOBA_CERT_FILE", env),
+        key: pemFile(options.key, "KUMOBA_KEY_FILE", env),
+      }
+    : {};
+  if ((tls.cert === undefined) !== (tls.key === undefined)) {
+    throw new KumobaError(
+      "A client certificate needs both cert and key (KUMOBA_CERT_FILE and KUMOBA_KEY_FILE)",
+      { code: "config_invalid" }
+    );
+  }
   return {
     url,
     token,
+    tls,
     ...(publicUrl ? { publicUrl } : {}),
     ...(defaultUser ? { defaultUser } : {}),
   };
@@ -89,7 +137,7 @@ export class Kumoba {
    */
   constructor(options: KumobaOptions = {}) {
     const resolved = resolveOptions(options);
-    this.api = new Api(resolved.url, resolved.token);
+    this.api = new Api(resolved.url, resolved.token, resolved.tls);
     this.defaultUser = resolved.defaultUser;
     this.publicUrl = resolved.publicUrl ?? null;
   }

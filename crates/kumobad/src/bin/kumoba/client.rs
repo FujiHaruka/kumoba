@@ -2,7 +2,12 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, body::Incoming};
 use hyper_util::rt::TokioIo;
-use std::path::PathBuf;
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+};
+use std::{path::PathBuf, sync::Arc};
+use tokio_rustls::TlsConnector;
 
 pub enum Failure {
     Usage(String),
@@ -29,7 +34,14 @@ impl Failure {
 enum Endpoint {
     Unix(PathBuf),
     Tcp(String),
+    Tls {
+        address: String,
+        name: ServerName<'static>,
+        connector: TlsConnector,
+    },
 }
+
+type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
 
 pub struct Connection {
     endpoint: Endpoint,
@@ -56,9 +68,11 @@ impl Connection {
             Endpoint::Unix(PathBuf::from(path))
         } else if let Some(address) = url.strip_prefix("http://") {
             Endpoint::Tcp(address.trim_end_matches('/').to_string())
+        } else if url.starts_with("https://") {
+            tls_endpoint(&url, |name| std::env::var_os(name))?
         } else {
             return Err(Failure::Usage(format!(
-                "KUMOBA_URL must be unix:///path/to/kumobad.sock or http://127.0.0.1:port, got {url}"
+                "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got {url}"
             )));
         };
         let token_file =
@@ -81,32 +95,71 @@ impl Connection {
         })
     }
 
-    pub async fn send(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<(&'static str, Vec<u8>)>,
-    ) -> Result<Response<Incoming>, Failure> {
+    fn closed(&self, error: &hyper::Error) -> Failure {
+        if !matches!(self.endpoint, Endpoint::Tls { .. }) {
+            return Failure::Api(format!("kumobad closed the connection: {error}"));
+        }
+        let mut reason = error.to_string();
+        let mut source = std::error::Error::source(error);
+        while let Some(cause) = source {
+            reason.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+        Failure::Unreachable(format!(
+            "kumobad at {} closed the TLS connection: {reason}. If it requires a client certificate, set KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to one its CA signed",
+            self.display
+        ))
+    }
+
+    async fn connect(&self) -> Result<(String, Sender), Failure> {
         let unreachable = |error: std::io::Error| {
             Failure::Unreachable(format!(
                 "Cannot reach kumobad at {}: {error}. Start it with `kumobad`, or point KUMOBA_URL at a running daemon",
                 self.display
             ))
         };
-        let (host, mut sender) = match &self.endpoint {
+        match &self.endpoint {
             Endpoint::Unix(path) => {
                 let stream = tokio::net::UnixStream::connect(path)
                     .await
                     .map_err(unreachable)?;
-                ("kumobad".to_string(), handshake(stream).await?)
+                Ok(("kumobad".to_string(), handshake(stream).await?))
             }
             Endpoint::Tcp(address) => {
                 let stream = tokio::net::TcpStream::connect(address)
                     .await
                     .map_err(unreachable)?;
-                (address.clone(), handshake(stream).await?)
+                Ok((address.clone(), handshake(stream).await?))
             }
-        };
+            Endpoint::Tls {
+                address,
+                name,
+                connector,
+            } => {
+                let stream = tokio::net::TcpStream::connect(address)
+                    .await
+                    .map_err(unreachable)?;
+                let stream = connector
+                    .connect(name.clone(), stream)
+                    .await
+                    .map_err(|error| {
+                        Failure::Unreachable(format!(
+                            "TLS with kumobad at {} failed: {error}. For a certificate from a private CA, set KUMOBA_CA_FILE",
+                            self.display
+                        ))
+                    })?;
+                Ok((address.clone(), handshake(stream).await?))
+            }
+        }
+    }
+
+    pub async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<(&'static str, Vec<u8>)>,
+    ) -> Result<Response<Incoming>, Failure> {
+        let (host, mut sender) = self.connect().await?;
         let mut request = Request::builder()
             .method(method)
             .uri(path)
@@ -125,7 +178,7 @@ impl Connection {
         let response = sender
             .send_request(request)
             .await
-            .map_err(|error| Failure::Api(format!("kumobad closed the connection: {error}")))?;
+            .map_err(|error| self.closed(&error))?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -149,9 +202,92 @@ impl Connection {
     }
 }
 
-async fn handshake<S>(
-    stream: S,
-) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>, Failure>
+fn read_pem<T>(
+    lookup: &impl Fn(&str) -> Option<std::ffi::OsString>,
+    variable: &str,
+    read: impl FnOnce(&PathBuf) -> Result<T, rustls::pki_types::pem::Error>,
+) -> Result<Option<T>, Failure> {
+    let Some(path) = lookup(variable).map(PathBuf::from) else {
+        return Ok(None);
+    };
+    read(&path).map(Some).map_err(|error| {
+        Failure::Usage(format!(
+            "cannot read {variable} {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn certificates(
+    path: &PathBuf,
+) -> Result<Vec<CertificateDer<'static>>, rustls::pki_types::pem::Error> {
+    CertificateDer::pem_file_iter(path)?.collect()
+}
+
+fn tls_endpoint(
+    url: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Endpoint, Failure> {
+    let invalid = || {
+        Failure::Usage(format!(
+            "KUMOBA_URL {url} is not a valid https://host:port URL"
+        ))
+    };
+    let parsed = url::Url::parse(url).map_err(|_| invalid())?;
+    let host = parsed.host().ok_or_else(invalid)?;
+    let name = match &host {
+        url::Host::Domain(domain) => {
+            ServerName::try_from(domain.to_string()).map_err(|_| invalid())?
+        }
+        url::Host::Ipv4(ip) => ServerName::from(std::net::IpAddr::V4(*ip)),
+        url::Host::Ipv6(ip) => ServerName::from(std::net::IpAddr::V6(*ip)),
+    };
+    let address = format!("{host}:{}", parsed.port_or_known_default().unwrap_or(443));
+    let roots = match read_pem(&lookup, "KUMOBA_CA_FILE", certificates)? {
+        Some(certificates) => {
+            let mut roots = RootCertStore::empty();
+            let (added, _) = roots.add_parsable_certificates(certificates);
+            if added == 0 {
+                return Err(Failure::Usage(
+                    "KUMOBA_CA_FILE holds no PEM certificate".into(),
+                ));
+            }
+            roots
+        }
+        None => RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    };
+    let builder =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| Failure::Usage(error.to_string()))?
+            .with_root_certificates(roots);
+    let cert = read_pem(&lookup, "KUMOBA_CERT_FILE", certificates)?;
+    let key = read_pem(&lookup, "KUMOBA_KEY_FILE", |path| {
+        PrivateKeyDer::from_pem_file(path)
+    })?;
+    let mut config = match (cert, key) {
+        (Some(cert), Some(key)) => builder.with_client_auth_cert(cert, key).map_err(|error| {
+            Failure::Usage(format!(
+                "KUMOBA_CERT_FILE and KUMOBA_KEY_FILE do not form a usable pair: {error}"
+            ))
+        })?,
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(Failure::Usage(
+                "set both KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to present a client certificate"
+                    .into(),
+            ));
+        }
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Endpoint::Tls {
+        address,
+        name,
+        connector: TlsConnector::from(Arc::new(config)),
+    })
+}
+
+async fn handshake<S>(stream: S) -> Result<Sender, Failure>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -169,26 +305,7 @@ impl Connection {
         body: Vec<u8>,
         protocol: &str,
     ) -> Result<hyper::upgrade::Upgraded, Failure> {
-        let unreachable = |error: std::io::Error| {
-            Failure::Unreachable(format!(
-                "Cannot reach kumobad at {}: {error}. Start it with `kumobad`, or point KUMOBA_URL at a running daemon",
-                self.display
-            ))
-        };
-        let (host, mut sender) = match &self.endpoint {
-            Endpoint::Unix(socket) => {
-                let stream = tokio::net::UnixStream::connect(socket)
-                    .await
-                    .map_err(unreachable)?;
-                ("kumobad".to_string(), handshake(stream).await?)
-            }
-            Endpoint::Tcp(address) => {
-                let stream = tokio::net::TcpStream::connect(address)
-                    .await
-                    .map_err(unreachable)?;
-                (address.clone(), handshake(stream).await?)
-            }
-        };
+        let (host, mut sender) = self.connect().await?;
         let request = Request::builder()
             .method("POST")
             .uri(path)
@@ -202,7 +319,7 @@ impl Connection {
         let response = sender
             .send_request(request)
             .await
-            .map_err(|error| Failure::Api(format!("kumobad closed the connection: {error}")))?;
+            .map_err(|error| self.closed(&error))?;
         if response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
             return hyper::upgrade::on(response)
                 .await
@@ -279,7 +396,195 @@ pub async fn copy_body(
 
 #[cfg(test)]
 mod tests {
-    use super::{check_size, declared_size};
+    use super::{Connection, Endpoint, Failure, check_size, declared_size, tls_endpoint};
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
+        KeyPair,
+    };
+    use std::{collections::HashMap, ffi::OsString, path::Path, sync::Arc};
+
+    fn issuer() -> CertifiedIssuer<'static, KeyPair> {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+    }
+
+    fn leaf(
+        issuer: &CertifiedIssuer<'static, KeyPair>,
+        usage: ExtendedKeyUsagePurpose,
+    ) -> (rcgen::Certificate, KeyPair) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.extended_key_usages = vec![usage];
+        (params.signed_by(&key, issuer).unwrap(), key)
+    }
+
+    fn write(dir: &Path, name: &str, contents: &str) -> OsString {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.into_os_string()
+    }
+
+    fn connection(url: &str, files: &[(&str, OsString)]) -> Result<Connection, Failure> {
+        let env: HashMap<&str, OsString> = files.iter().cloned().collect();
+        Ok(Connection {
+            endpoint: tls_endpoint(url, |name| env.get(name).cloned())?,
+            token: "token".into(),
+            display: url.into(),
+        })
+    }
+
+    async fn daemon(ca: &CertifiedIssuer<'static, KeyPair>) -> u16 {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let (cert, key) = leaf(ca, ExtendedKeyUsagePurpose::ServerAuth);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let service =
+                        hyper::service::service_fn(|request: hyper::Request<_>| async move {
+                            let authorized = request.headers().get("authorization")
+                                == Some(&hyper::header::HeaderValue::from_static("Bearer token"));
+                            hyper::Response::builder()
+                                .status(if authorized { 200 } else { 401 })
+                                .body(http_body_util::Full::new(bytes::Bytes::from_static(b"{}")))
+                        });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn over_https_the_cli_trusts_the_ca_file_and_presents_its_client_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = issuer();
+        let port = daemon(&ca).await;
+        let url = format!("https://localhost:{port}");
+        let (client, client_key) = leaf(&ca, ExtendedKeyUsagePurpose::ClientAuth);
+        let ca_file = ("KUMOBA_CA_FILE", write(dir.path(), "ca.pem", &ca.pem()));
+        let identity = [
+            (
+                "KUMOBA_CERT_FILE",
+                write(dir.path(), "client.pem", &client.pem()),
+            ),
+            (
+                "KUMOBA_KEY_FILE",
+                write(dir.path(), "client.key", &client_key.serialize_pem()),
+            ),
+        ];
+        let full = [ca_file.clone(), identity[0].clone(), identity[1].clone()];
+        let response = connection(&url, &full)
+            .ok()
+            .unwrap()
+            .send("GET", "/v1/images", None)
+            .await;
+        assert_eq!(
+            response.ok().map(|response| response.status().as_u16()),
+            Some(200)
+        );
+
+        let refused = connection(&url, &[ca_file])
+            .ok()
+            .unwrap()
+            .send("GET", "/v1/images", None)
+            .await;
+        let message = refused
+            .err()
+            .map(|failure| (failure.exit_code(), failure.message().to_string()));
+        assert!(
+            message.as_ref().is_some_and(|(code, text)| *code == 3
+                && text.contains("closed the TLS connection")
+                && text.contains("KUMOBA_CERT_FILE")),
+            "{message:?}"
+        );
+
+        let untrusted = connection(&url, &identity)
+            .ok()
+            .unwrap()
+            .send("GET", "/v1/images", None)
+            .await;
+        let message = untrusted.err().map(|failure| failure.message().to_string());
+        assert!(
+            message.as_deref().is_some_and(
+                |text| text.contains("UnknownIssuer") && text.contains("KUMOBA_CA_FILE")
+            ),
+            "{message:?}"
+        );
+    }
+
+    #[test]
+    fn https_urls_and_tls_files_are_checked_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let address = |url: &str| match connection(url, &[])
+            .ok()
+            .map(|connection| connection.endpoint)
+        {
+            Some(Endpoint::Tls { address, .. }) => address,
+            _ => panic!("{url} is not a TLS endpoint"),
+        };
+        assert_eq!(
+            address("https://sandboxes.example.com"),
+            "sandboxes.example.com:443"
+        );
+        assert_eq!(address("https://[fd00::1]:7788/"), "[fd00::1]:7788");
+        assert_eq!(address("https://192.0.2.10:7788"), "192.0.2.10:7788");
+        let usage = |files: &[(&str, OsString)]| {
+            connection("https://localhost:7788", files)
+                .err()
+                .map(|failure| (failure.exit_code(), failure.message().to_string()))
+        };
+        let lone = usage(&[("KUMOBA_CERT_FILE", write(dir.path(), "c.pem", ""))]);
+        assert!(
+            lone.as_ref()
+                .is_some_and(|(code, text)| *code == 2 && text.contains("KUMOBA_KEY_FILE")),
+            "{lone:?}"
+        );
+        let missing = usage(&[(
+            "KUMOBA_CA_FILE",
+            dir.path().join("none.pem").into_os_string(),
+        )]);
+        assert!(
+            missing
+                .as_ref()
+                .is_some_and(|(_, text)| text.starts_with("cannot read KUMOBA_CA_FILE")),
+            "{missing:?}"
+        );
+        let empty = usage(&[("KUMOBA_CA_FILE", write(dir.path(), "empty.pem", ""))]);
+        assert!(
+            empty
+                .as_ref()
+                .is_some_and(|(_, text)| text.contains("holds no PEM certificate")),
+            "{empty:?}"
+        );
+    }
 
     #[test]
     fn a_download_shorter_than_its_declared_size_fails() {

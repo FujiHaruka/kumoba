@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import type { Readable } from "node:stream";
 import { z } from "zod";
 import { KumobaError } from "./errors.js";
-import { type Body, checkedDownload, Http } from "./http.js";
+import { type Body, checkedDownload, Http, type TlsOptions } from "./http.js";
 import type { Network, SandboxInfo, Secret } from "./types.js";
 
 const networkSchema = z.object({
@@ -129,8 +129,8 @@ function fileQuery(path: string, user: string | undefined): URLSearchParams {
 export class Api {
   readonly http: Http;
 
-  constructor(url: string, token: string) {
-    this.http = new Http(url, token);
+  constructor(url: string, token: string, tls: TlsOptions = {}) {
+    this.http = new Http(url, token, tls);
   }
 
   async images(signal?: AbortSignal): Promise<string[]> {
