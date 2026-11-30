@@ -702,6 +702,59 @@ mod tests {
         assert_eq!(listening.tls, None);
     }
 
+    async fn closes_after_one_reply(stream: &mut tokio::net::TcpStream, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        stream
+            .write_all(format!("GET {path} HTTP/1.1\r\nhost: k\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut reply));
+        assert!(
+            read.await.is_ok(),
+            "GET {path} left the connection open: {}",
+            String::from_utf8_lossy(&reply)
+        );
+        let reply = String::from_utf8_lossy(&reply).into_owned();
+        reply.split("\r\n").next().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_client_without_a_token_or_link_cannot_keep_a_connection() {
+        let daemon = running(None).await;
+        for (address, path, status) in [
+            (daemon.api, "/v1/images", "HTTP/1.1 401 Unauthorized"),
+            (daemon.api, "/healthz", "HTTP/1.1 200 OK"),
+            (daemon.preview, "/healthz", "HTTP/1.1 200 OK"),
+            (daemon.preview, "/v1/images", "HTTP/1.1 404 Not Found"),
+            (
+                daemon.preview,
+                "/v1/preview/forged.link/",
+                "HTTP/1.1 403 Forbidden",
+            ),
+        ] {
+            let mut stream = tcp(address).await;
+            assert_eq!(closes_after_one_reply(&mut stream, path).await, status);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_authorized_client_keeps_its_connection() {
+        let daemon = running(None).await;
+        let stream = tcp(daemon.api).await;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        for _ in 0..3 {
+            let request = hyper::Request::get("/v1/images")
+                .header("authorization", "Bearer token")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            assert_eq!(sender.send_request(request).await.unwrap().status(), 200);
+        }
+    }
+
     #[tokio::test]
     async fn over_tls_the_api_answers_with_the_token_and_refuses_without_it() {
         let daemon = running(Some(false)).await;
