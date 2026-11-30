@@ -20,6 +20,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 404 | `not_found` | No such sandbox or route. The preview listener answers this for anything but a preview |
 | 408 | `request_timeout` | The request body did not arrive in time: 30 s for a JSON or preview body, and an upload that sends nothing for 60 s |
 | 409 | `conflict` | The sandbox is in the wrong state for the call: not started, busy with another operation, or started when its network is changed |
+| 409 | `draining` | The host is [draining](#drain): it creates no sandboxes, and with `strict` starts no stopped ones |
 | 413 | `request_too_large` | The request body is over its limit: 1 MiB for a JSON body, 10 MiB for a preview |
 | 422 | `guest_error` | The command or file operation failed inside the VM, or the image lacks what the call needs, such as a desktop or shell support |
 | 426 | `upgrade_required` | A `shell` request without the `kumoba-shell.v1` upgrade |
@@ -36,9 +37,9 @@ Earlier releases answered these three preview failures with `internal`. Later re
 
 ## Capacity
 
-`GET /v1/capacity` → `{"running": 3, "maxRunning": 4}`
+`GET /v1/capacity` → `{"running": 3, "maxRunning": 4, "draining": false}`
 
-`running` counts the running slots in use: sandboxes that run, boot, or have a slot held for a create with `start` that is still copying its disk. `maxRunning` is `KUMOBAD_MAX_RUNNING`. On a Mac the reply also has `macosRunning` and `macosMaxRunning` for macOS sandboxes, which take a slot of each kind. Use it to wait or queue instead of creating blindly; the numbers can change before your next call, so a create can still answer 429.
+`running` counts the running slots in use: sandboxes that run, boot, or have a slot held for a create with `start` that is still copying its disk. `maxRunning` is `KUMOBAD_MAX_RUNNING`, and `draining` says whether the host is [draining](#drain). On a Mac the reply also has `macosRunning` and `macosMaxRunning` for macOS sandboxes, which take a slot of each kind. Use it to wait or queue instead of creating blindly; the numbers can change before your next call, so a create can still answer 429.
 
 ## Host info
 
@@ -57,7 +58,8 @@ Earlier releases answered these three preview failures with `internal`. Later re
     "defaults": {"cpu": 2, "memoryMib": 4096},
     "max": {"cpu": 8, "memoryMib": 16384}
   },
-  "labels": {"zone": "a", "proxy": "corp"}
+  "labels": {"zone": "a", "proxy": "corp"},
+  "draining": false
 }
 ```
 
@@ -67,8 +69,17 @@ Earlier releases answered these three preview failures with `internal`. Later re
 - `platform.hypervisor` is `kvm` on Linux and `hvf` (Hypervisor.framework) on a Mac; `hypervisorAvailable` says whether kumobad can use it right now (`/dev/kvm` opens for reading and writing, or `kern.hv_support` is 1). `cpus` counts the CPUs kumobad may run on and `memoryMib` the host's physical memory.
 - `limits.maxRunning` is `KUMOBAD_MAX_RUNNING`; on a Mac `limits.macosMaxRunning` is the two-VM limit for macOS sandboxes. `defaults` is what a create without `cpu` or `memoryMib` gets, and `max` the most a create accepts.
 - `labels` come from `KUMOBAD_HOST_LABELS`.
+- `draining` says whether the host is [draining](#drain).
 
 A kumobad from 0.9 or earlier answers 404 `not_found`.
+
+## Drain
+
+`POST /v1/drain` → `{"draining": true, "strict": false}` takes the host out of service, for an upgrade or to retire it, whichever client asks. While it drains, `POST /v1/sandboxes` (with or without `start`) and `POST /v1/run` answer 409 `draining` at once and create nothing; a create with `start` or a run already waiting for a slot gets that answer as soon as the drain begins. Running sandboxes, their commands, shells, file transfers, previews and live views carry on, and so does a create that had already passed that point. Starting a stopped sandbox still works, unless the drain was asked with `?strict=true`; it then answers 409 `draining` too. Calling it again changes `strict`.
+
+`DELETE /v1/drain` → `{"draining": false}` puts the host back in service.
+
+A drain lasts until `DELETE /v1/drain` or until kumobad stops; it is not written to disk. To have kumobad come back draining after maintenance, start it with `KUMOBAD_DRAIN_ON_START=1`. `/v1/capacity` and `/v1/info` report `draining`. A kumobad from 0.9 or earlier answers 404 `not_found`.
 
 ## Sandboxes
 

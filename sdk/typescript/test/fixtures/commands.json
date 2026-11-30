@@ -66,6 +66,45 @@
     },
     {
       "in": {
+        "strict": "query"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "strict": {
+            "description": "Also refuse to start stopped sandboxes",
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "drain",
+      "output": "json",
+      "path": "/v1/drain",
+      "positional": [],
+      "rest": null,
+      "summary": "Stop creating sandboxes on this host; running ones are untouched"
+    },
+    {
+      "in": {},
+      "input": "none",
+      "inputSchema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "method": "DELETE",
+      "name": "undrain",
+      "output": "json",
+      "path": "/v1/drain",
+      "positional": [],
+      "rest": null,
+      "summary": "Create sandboxes on this host again"
+    },
+    {
+      "in": {
         "argv": "body",
         "cpu": "body",
         "cwd": "body",

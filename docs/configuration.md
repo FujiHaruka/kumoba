@@ -24,6 +24,7 @@ Set these in kumobad's environment. `kumobad --help` prints the same list.
 | `KUMOBAD_TLS_CLIENT_CA` | none | PEM CA certificates. The API listener then accepts only clients with a certificate one of them signed (mutual TLS). The token is still required, and previews take no client certificate |
 | `KUMOBAD_MAX_RUNNING` | `4` | Sandboxes running or booting at once. A create with `start`, and `/v1/run`, take a slot before they copy the disk and answer 429 `capacity` at once when none is free; `GET /v1/capacity` reads the count |
 | `KUMOBAD_HOST_LABELS` | none | `key=value[,key2=value2]` labels `GET /v1/info` reports for this host, for clients that place sandboxes across hosts. A key follows the sandbox label rules (not empty, no `:`); a malformed entry or a key set twice stops kumobad at startup |
+| `KUMOBAD_DRAIN_ON_START` | `0` | `1` starts kumobad [draining](/http-api#drain): it creates no sandboxes until `DELETE /v1/drain` (`kumoba undrain`). Without it a restart ends a drain |
 | `KUMOBAD_ALLOW_PRIVATE_HOSTS` | none | Intranet host names and IPv4 CIDRs sandboxes may reach |
 | `KUMOBAD_UPSTREAM_PROXY` | none | `http://[user:pass@]host[:port]` proxy for outbound traffic |
 | `KUMOBAD_NO_PROXY` | none | Host names reached directly instead of through the proxy |

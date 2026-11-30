@@ -1,4 +1,4 @@
-use crate::service::{DroppedRecords, Service, ServiceConfig};
+use crate::service::{Drain, DroppedRecords, Service, ServiceConfig};
 use kumoba::{Runtime, RuntimeConfig, SecretStore};
 use std::{
     collections::BTreeMap, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration,
@@ -51,13 +51,15 @@ impl Daemon {
     }
 
     pub async fn service(&self, runtime: Runtime) -> Arc<Service> {
-        self.service_labelled(runtime, BTreeMap::new()).await
+        self.service_with(runtime, BTreeMap::new(), Drain::Off)
+            .await
     }
 
-    pub async fn service_labelled(
+    pub async fn service_with(
         &self,
         runtime: Runtime,
         labels: BTreeMap<String, String>,
+        drain: Drain,
     ) -> Arc<Service> {
         let (_, access) = tokio::sync::mpsc::channel(1);
         Service::open(
@@ -68,6 +70,7 @@ impl Daemon {
                 images: BTreeMap::from([("default".to_string(), self.image())]),
                 view: self.root.path().join("kumoba-view"),
                 labels,
+                drain,
             },
             access,
             DroppedRecords::default(),

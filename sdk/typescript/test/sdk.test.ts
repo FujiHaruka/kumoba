@@ -183,6 +183,30 @@ describe("host info", () => {
   });
 });
 
+describe("drain", () => {
+  it("refuses new sandboxes with code draining until undrained", async () => {
+    fake.maxRunning = 3;
+    const stopped = await kumoba.create({ start: false });
+    await kumoba.drain();
+    expect(await kumoba.capacity()).toMatchObject({ draining: true });
+    expect((await kumoba.info()).draining).toBe(true);
+    for (const attempt of [() => kumoba.create(), () => kumoba.run("true")]) {
+      const refused = await attempt().catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(KumobaError);
+      expect(refused).toMatchObject({ status: 409, code: "draining", retryable: false });
+    }
+    expect(fake.sandboxes.size).toBe(1);
+    await stopped.start();
+    await stopped.stop();
+    await kumoba.drain({ strict: true });
+    await expect(stopped.start()).rejects.toMatchObject({ code: "draining" });
+    await kumoba.undrain();
+    expect(await kumoba.capacity()).toMatchObject({ draining: false });
+    await kumoba.create();
+    expect(fake.sandboxes.size).toBe(2);
+  });
+});
+
 describe("running capacity", () => {
   it("refuses a create at the running limit without creating a sandbox", async () => {
     fake.maxRunning = 1;
@@ -199,7 +223,7 @@ describe("running capacity", () => {
     fake.maxRunning = 3;
     await kumoba.create();
     await kumoba.create({ start: false });
-    expect(await kumoba.capacity()).toEqual({ running: 1, maxRunning: 3 });
+    expect(await kumoba.capacity()).toEqual({ running: 1, maxRunning: 3, draining: false });
   });
 
   it("asks only for a stopped sandbox when start is false", async () => {
