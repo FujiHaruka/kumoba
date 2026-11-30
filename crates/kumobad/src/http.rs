@@ -2584,6 +2584,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drain_and_undrain_need_the_token() {
+        for method in ["POST", "DELETE"] {
+            let request = Request::builder()
+                .method(method)
+                .uri("/v1/drain")
+                .body(http_body_util::Empty::<Bytes>::new())
+                .unwrap();
+            assert_eq!(api_error(request).await.0, 401, "{method}");
+        }
+    }
+
+    #[tokio::test]
     async fn drain_takes_only_a_boolean_strict() {
         for query in ["?strict=yes", "?strict=", "?force=true"] {
             let (status, body) =
