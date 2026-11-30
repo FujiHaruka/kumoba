@@ -47,7 +47,7 @@ kumobaはアルファ版です。HTTP API、CLI、SDK、イメージ形式はリ
 kumobad
 ```
 
-`kumobad`は`~/.kumoba/images`のイメージを読み込み、`~/.kumoba/token`にトークンを作り、`~/.kumoba/kumobad.sock`と`127.0.0.1:7788`でAPIを、`127.0.0.1:7789`でブラウザ用のリンクを提供します。止めるときはCtrl-Cを押すか、別のターミナルで`pkill -x kumobad`を実行します。
+`kumobad`は`~/.kumoba/images`のイメージを読み込み、`~/.kumoba/token`にトークンを作り、`~/.kumoba/kumobad.sock`と`127.0.0.1:7788`でAPIを、`127.0.0.1:7789`でブラウザ用のリンクを提供します。止めるときはCtrl-Cを押すか、別のターミナルで`pkill -x kumobad`を実行します。どちらでもサンドボックスをきちんと止めてから終了します。ターミナルを閉じただけでは`kumobad`もサンドボックスも止まりません。
 
 ## 3. コードを実行する
 

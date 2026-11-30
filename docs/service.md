@@ -17,7 +17,10 @@ On a server, give each setting an explicit path instead of relying on `~/.kumoba
    Environment=KUMOBAD_PREVIEW_URL=https://previews.example.com
    Environment=KUMOBAD_MAX_RUNNING=4
    ExecStart=/opt/kumoba/bin/kumobad
+   ExecReload=/bin/kill -HUP $MAINPID
    ```
+
+   `systemctl reload kumobad` then re-reads the token and TLS files without stopping sandboxes; see [Rotate certificates and tokens](/guide/remote-daemon#rotate-certificates-and-tokens).
 
    On hosts of different sizes, `Environment=KUMOBAD_MAX_RUNNING=auto` sizes the limit from memory instead, and `MemoryMax=` in the unit caps the memory it counts. [Configuration](/configuration) has the formula.
 

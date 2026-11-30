@@ -852,6 +852,7 @@ impl Service {
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
+                .process_group(0)
                 .spawn()
                 .map_err(|error| unavailable(error.to_string()))?;
             let owner = child.stdin.take();
@@ -979,7 +980,7 @@ pub(crate) fn log(event: &str, id: &str, error: Option<ApiError>) {
         "sandboxId": id,
         "error": error.map(|error| error.to_string()),
     });
-    eprintln!("{line}");
+    crate::stderr::line(line);
 }
 
 fn newest_first(mut matched: Vec<Summary>, limit: usize) -> (Vec<Summary>, bool) {
