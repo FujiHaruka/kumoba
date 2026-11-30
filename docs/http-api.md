@@ -19,7 +19,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 403 | `forbidden` | A preview token is invalid or expired |
 | 404 | `not_found` | No such sandbox or route. The preview listener answers this for anything but a preview |
 | 408 | `request_timeout` | The request body did not arrive in time: 30 s for a JSON or preview body, and an upload that sends nothing for 60 s |
-| 409 | `conflict` | The sandbox is in the wrong state for the call: not started, busy with another operation, or started when its network is changed |
+| 409 | `conflict` | The sandbox is in the wrong state for the call: not started, busy with another operation, or started with its network blocked when a network is turned on |
 | 409 | `draining` | The host is [draining](#drain): it creates no sandboxes, and with `strict` starts no stopped ones |
 | 413 | `request_too_large` | The request body is over its limit: 1 MiB for a JSON body, 10 MiB for a preview |
 | 422 | `guest_error` | The command or file operation failed inside the VM, or the image lacks what the call needs, such as a desktop or shell support |
@@ -162,7 +162,15 @@ Returns a summary, `"state": "started"` with `start` and `"stopped"` without:
 - `GET /v1/sandboxes?label=key:value&label=k2:v2&limit=100` → `{"sandboxes": [...], "truncated": false}`. Every `label` filter must match. Newest first, by creation time; with more matches than `limit` (default 1000), the newest `limit` come back and `truncated` is true. A `label` that is not `key:value` with a non-empty key, such as `key=value`, is answered with 400 `invalid_request`. So are a `limit` that is not a whole number of 0 or more and any other query parameter, such as `labels`.
 - `GET /v1/sandboxes?idle=true&idleForMs=600000` lists only started sandboxes with no open operation and no activity for at least `idleForMs` milliseconds (default 0), the same test auto-stop applies, so a client freeing a slot can pick one nobody is using. It combines with `label` and `limit`. `idle=false` lists every sandbox, as without it; `idleForMs` without `idle=true` is 400 `invalid_request`, and a kumobad from 0.9 or earlier refuses `idle` the same way.
 - `GET /v1/sandboxes/{id}` → summary.
-- `PATCH /v1/sandboxes/{id}` with `{"labels": {...}, "autoStopMinutes": 30, "network": {...}}` (all optional) → summary. `network` can only change while the sandbox is stopped (409 otherwise) and takes effect on the next start; the disk is kept.
+- `PATCH /v1/sandboxes/{id}` with `{"labels": {...}, "autoStopMinutes": 30, "network": {...}}` (all optional) → summary. `network` takes effect at once, also on a started sandbox, and is kept for later starts; nothing restarts and the disk is kept. See [Change the network of a started sandbox](#change-the-network-of-a-started-sandbox).
+
+#### Change the network of a started sandbox
+
+A `PATCH` with `network` on a started sandbox replaces the policy kumobad's egress proxy enforces for it without stopping it. The call answers once the new policy is in force: every connection the guest opens after that is checked against it alone, and its access log entries record the decision under it. A connection that was being checked while the policy changed is decided by one policy or the other, never by a mix of both, and if that was the old one and the new one denies it, it is refused or closed like any other.
+
+Open connections that the new policy no longer allows are closed at once, so an allowlist change takes away access that is already in use, not only new access. Open connections it still allows carry on. Opening up can close connections too: `open` mode allows names on port 443 only, so moving from `allowlist` to `open` closes tunnels to IP addresses and to other ports. Their access log entries, written when they end, keep `"decision": "allowed"` and the bytes they moved. In `open` mode, a plain HTTP request still in progress is closed when the sandbox leaves `open`.
+
+Switching between `open` and `allowlist`, and to `blocked`, works while started; `blocked` closes every open connection and refuses new ones. A sandbox that was started with `blocked` has no egress proxy, so turning its network on answers 409 `conflict` until it is stopped and started again (`blocked` to `blocked` succeeds). A sandbox switched to `blocked` while started can go back to `open` or `allowlist` without a restart. A sandbox with secrets still can't switch to `blocked`, and the new policy must still allow a destination of each attached secret, or the call answers 400 `invalid_request` and the old policy stays.
 - `DELETE /v1/sandboxes/{id}` → `{"deleted": true}`. Stops the VM if needed and removes its disk.
 
 ### Start and stop

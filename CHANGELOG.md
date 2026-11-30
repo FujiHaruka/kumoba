@@ -6,6 +6,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- `PATCH /v1/sandboxes/{id}` (`kumoba update`, `sandbox.update()`) changes the network of a started sandbox without stopping it. The new policy is in force when the call answers: new connections follow it, the access log records decisions under it, and open connections it no longer allows are closed. `open`, `allowlist` and `blocked` can be switched while started, except that a sandbox started with `blocked` has no egress proxy and answers 409 `conflict` until it is stopped and started. Rust crate: `Sandbox::set_network` works on a running sandbox, and a new error, `Error::NetworkOff`, reports that case.
+
 - A sandbox allowlist takes IPv4 and IPv6 addresses and CIDR ranges (`203.0.113.7`, `10.20.0.0/16`, `2001:db8::/32`) and a port on any entry (`git.example.com:7999`, `*.example.com:8443`, `10.20.0.0/16:8443`, `[2001:db8::7]:8443`); an entry without a port still means 80 and 443. Address entries match connections the guest makes to an IP address; a name is matched only by name entries, so kumobad still looks up only names the allowlist lists. Private, link-local, metadata and the host's own addresses stay blocked unless `KUMOBAD_ALLOW_PRIVATE_HOSTS` opens them, so an entry like `0.0.0.0/0` reaches public addresses only. A bad entry is 400 `invalid_request` naming it, and the access log records the address as the host for these connections. Rust crate: `HttpConnectPolicy::allowlist` parses these entries.
 
 ## [0.10.0] - 2026-11-30

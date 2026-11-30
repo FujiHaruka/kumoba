@@ -44,7 +44,9 @@ impl ApiError {
             ApiError::Sandbox(kumoba::Error::NotRunning) => 409,
             ApiError::Sandbox(kumoba::Error::Deleted) => 404,
             ApiError::Sandbox(kumoba::Error::Capacity) => 429,
-            ApiError::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => 409,
+            ApiError::Sandbox(
+                kumoba::Error::Busy | kumoba::Error::InUse | kumoba::Error::NetworkOff,
+            ) => 409,
             ApiError::Sandbox(kumoba::Error::Guest(_)) => 422,
             _ => 500,
         }
@@ -991,12 +993,6 @@ impl Service {
         if let Some(network) = &request.network {
             let policy = network_policy(network)?;
             let mut sandbox = entry.sandbox.lock().await;
-            if sandbox.state()? != State::Stopped {
-                return Err(ApiError::Status(
-                    409,
-                    "stop the sandbox before changing its network".into(),
-                ));
-            }
             sandbox.set_network(policy)?;
             entry.meta.lock().expect("meta lock").network = network.clone();
         }

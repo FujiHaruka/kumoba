@@ -46,6 +46,8 @@ pub enum Error {
     Capacity,
     #[error("sandbox has a pending disk operation")]
     Busy,
+    #[error("the sandbox started with its network blocked; stop it to turn the network on")]
+    NetworkOff,
     #[error("boot failed: {0}")]
     Boot(String),
     #[error("guest operation failed: {0}")]

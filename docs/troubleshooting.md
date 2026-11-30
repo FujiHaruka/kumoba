@@ -58,9 +58,9 @@ Paste, copy and characters outside the US layout need someone signed in to the s
 
 If the page opens and shows the macOS login window, that is the sandbox's screen: nobody is logged in yet. Sign in as `kumoba` with the password in `~/.kumoba/images/macos/password`.
 
-## `stop the sandbox before changing its network`
+## `the sandbox started with its network blocked; stop it to turn the network on`
 
-Network changes apply at boot. Run `kumoba stop <id>`, then `kumoba update`, then `kumoba start <id>`.
+A sandbox started with network `blocked` has no egress proxy, so its network can't be turned on while it runs. Run `kumoba stop <id>`, then `kumoba update`, then `kumoba start <id>`. Any other network change applies to a started sandbox at once. A kumobad from 0.10 or earlier answers every network change on a started sandbox with `stop the sandbox before changing its network`.
 
 ## `this sandbox's image has no shell support`
 
