@@ -51,6 +51,10 @@ api -X POST "http://d/v1/sandboxes/$id/exec" -H 'content-type: application/json'
 preview_path=$(api -X POST "http://d/v1/sandboxes/$id/preview" -H 'content-type: application/json' -d '{"port":8080,"ttlSeconds":60}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["path"])')
 before=$(activity); sleep 0.1
 check preview-tunnel "$(curl -sS --unix-socket "$socket" "http://d${preview_path}index.html")" preview-ok
+until_close=$(curl -sS -m 20 --unix-socket "$socket" -w ' exit=%{exitcode} time=%{time_total}' "http://d${preview_path}until-close" 2>&1 || true)
+check preview-until-close "$until_close" 'preview-ok'
+check preview-until-close-ends "$until_close" 'exit=0 '
+check preview-until-close-prompt "$(python3 -c 'import sys; print(float(sys.argv[1].rsplit("time=", 1)[1]) < 10)' "$until_close")" True
 check preview-activity "$(( $(activity) > before ))" 1
 check preview-forged "$(curl -sS --unix-socket "$socket" "http://d/v1/preview/AAAA.BBBB/index.html")" invalid
 check access-log-empty "$(api "http://d/v1/access-log?sinceMs=0&untilMs=9999999999999")" '"entries":[]'

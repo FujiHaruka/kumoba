@@ -580,6 +580,7 @@ async fn desktop(
 
 async fn run(service: Arc<Service>, body: RunRequest) -> ApiResult<Response<Body>> {
     let (create, exec_request) = body.split();
+    crate::model::check_label_keys(&create.labels).map_err(ApiError::bad_request)?;
     let (mut reply, response) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let id = match service.create(create, true).await {
@@ -1829,11 +1830,58 @@ mod tests {
         (status, serde_json::from_slice(&body).unwrap())
     }
 
+    fn json_request(method: &str, path: &str, body: &'static str) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", "Bearer token")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(body.as_bytes())))
+            .unwrap()
+    }
+
     fn get(path: &str) -> Request<http_body_util::Empty<Bytes>> {
         Request::get(path)
             .header("authorization", "Bearer token")
             .body(http_body_util::Empty::new())
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_run_and_update_refuse_a_label_key_a_filter_cannot_match() {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","labels":{"task:id":"1"}}"#,
+            ),
+            (
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","labels":{"":"1"}}"#,
+            ),
+            (
+                "POST",
+                "/v1/run",
+                r#"{"argv":["true"],"labels":{"task:id":"1"}}"#,
+            ),
+            (
+                "PATCH",
+                "/v1/sandboxes/missing",
+                r#"{"labels":{"task:id":"1"}}"#,
+            ),
+        ] {
+            let (status, reply) = api_error(json_request(method, path, body)).await;
+            assert_eq!(status, 400, "{method} {path} {body}: {reply}");
+            assert_eq!(reply["error"], "invalid_request", "{method} {path}");
+            assert!(
+                reply["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("must not be empty or contain `:`"),
+                "{reply}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1882,6 +1930,31 @@ mod tests {
             body["message"],
             "unknown query parameter usr: this route takes path, user"
         );
+    }
+
+    #[tokio::test]
+    async fn a_bad_preview_token_is_forbidden_not_internal() {
+        let request = Request::get("/v1/preview/not-a-token/")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, body) = api_error(request).await;
+        assert_eq!(status, 403);
+        assert_eq!(body["error"], "forbidden");
+    }
+
+    #[test]
+    fn gateway_statuses_have_their_own_codes() {
+        for (status, code) in [
+            (403, "forbidden"),
+            (502, "bad_gateway"),
+            (504, "gateway_timeout"),
+            (500, "internal"),
+        ] {
+            assert_eq!(
+                crate::service::ApiError::Status(status, String::new()).code(),
+                code
+            );
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 use crate::model::{
-    CreateRequest, Meta, NetworkMode, SecretSpec, Summary, UpdateRequest, labels_match,
+    CreateRequest, Meta, NetworkMode, SecretSpec, Summary, UpdateRequest, check_label_keys,
+    labels_match,
 };
 use kumoba::{
     EgressEndpoint, HttpConnectPolicy, Network, Runtime, Sandbox, SandboxConfig, SecretId,
@@ -45,6 +46,7 @@ impl ApiError {
     pub fn code(&self) -> &'static str {
         match self.status() {
             400 => "invalid_request",
+            403 => "forbidden",
             404 => "not_found",
             408 => "request_timeout",
             409 => "conflict",
@@ -52,6 +54,8 @@ impl ApiError {
             422 => "guest_error",
             426 => "upgrade_required",
             429 => "capacity",
+            502 => "bad_gateway",
+            504 => "gateway_timeout",
             _ => "internal",
         }
     }
@@ -502,6 +506,7 @@ impl Service {
     }
 
     pub async fn create(&self, request: CreateRequest, ephemeral: bool) -> ApiResult<Summary> {
+        check_label_keys(&request.labels).map_err(ApiError::bad_request)?;
         let image = self.image_path(&request.image)?;
         let mut config = SandboxConfig::new(image);
         config.vcpus = request.cpu;
@@ -545,6 +550,9 @@ impl Service {
     }
 
     pub async fn update(&self, id: &str, request: UpdateRequest) -> ApiResult<Summary> {
+        if let Some(labels) = &request.labels {
+            check_label_keys(labels).map_err(ApiError::bad_request)?;
+        }
         let entry = self.entry(id).await?;
         if let Some(network) = &request.network {
             let policy = network_policy(network)?;
