@@ -26,7 +26,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 422 | `guest_error` | The command or file operation failed inside the VM, or the image lacks what the call needs, such as a desktop or shell support |
 | 426 | `upgrade_required` | A `shell` request without the `kumoba-shell.v1` upgrade |
 | 429 | `capacity` | Every running slot is in use: `KUMOBAD_MAX_RUNNING` sandboxes are running or starting, two macOS sandboxes already run, or, with `KUMOBAD_ADMIT_BY_MEMORY=1`, the new sandbox's memory does not fit in the memory budget. The reply carries `Retry-After: 5` |
-| 507 | `disk_full` | A create, a create with `start`, `/v1/run` or a snapshot would leave less free disk than `KUMOBAD_MIN_FREE_DISK_MIB`, or does not fit at all. Nothing was copied. It does not go away on its own: delete or [prune](#prune-stopped-sandboxes) stopped sandboxes, or free space on the host |
+| 507 | `disk_full` | A create, a create with `start` or `/v1/run` would leave less free disk than `KUMOBAD_MIN_FREE_DISK_MIB`, or does not fit at all. Nothing was copied. It does not go away on its own: delete or [prune](#prune-stopped-sandboxes) stopped sandboxes, or free space on the host |
 | 500 | `internal` | The daemon failed, such as a guest connection that broke |
 | 503 | `host_unavailable` | From a [fleet](#fleet) only: the sandbox's host did not answer, failed its health checks, or is refused, or no host is available |
 | 502 | `bad_gateway` | A preview's port or live view in the sandbox could not be reached, or sent a reply kumobad cannot read |
@@ -160,7 +160,7 @@ Returns a summary, `"state": "started"` with `start` and `"stopped"` without:
 {"dryRun": false, "sandboxes": [{"id": "...", "createdAtMs": 1764460800000, "stoppedAtMs": 1764464400000, "bytes": 10737418240}], "freedBytes": 10737418240}
 ```
 
-listing what it deleted, with `bytes` as `stoppedSandboxBytes` counts them. It deletes your data, so it only runs when asked: `olderThanMs` is required (`0` takes every stopped sandbox), and `dryRun=true` lists what it would delete without deleting anything. It leaves running and booting sandboxes alone, those busy with another call, and a create with `start` or a `/v1/run` that has not answered yet. Each deleted sandbox gets a `deleted` event, as a `DELETE` does. It needs the token like every other call; a fleet refuses it with 400, so prune on each host. `kumoba prune-stopped --older-than-ms 86400000 --dry-run` is the CLI form. A kumobad from 0.10 or earlier answers 404 `not_found`.
+listing what it deleted, with `bytes` as `stoppedSandboxBytes` counts them; on a filesystem with clones `bytes` and `freedBytes` are an upper bound, since blocks a sandbox shares with its image stay in use. It deletes your data, so it only runs when asked: `olderThanMs` is required (`0` takes every stopped sandbox), and `dryRun=true` lists what it would delete without deleting anything. It leaves running and booting sandboxes alone, those busy with another call, and a create with `start` or a `/v1/run` that has not answered yet. Each deleted sandbox gets a `deleted` event, as a `DELETE` does. It needs the token like every other call; a fleet refuses it with 400, so prune on each host. `kumoba prune-stopped --older-than-ms 86400000 --dry-run` is the CLI form. A kumobad from 0.10 or earlier answers 404 `not_found`.
 
 ### Start and stop
 

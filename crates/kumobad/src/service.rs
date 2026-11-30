@@ -1442,14 +1442,16 @@ impl Service {
             sandboxes: Vec::new(),
             freed_bytes: 0,
         };
-        for (_, id, entry) in stale {
+        for (since, id, entry) in stale {
             let meta = entry.meta();
             let bytes = entry.stopped_disk_bytes.load(Ordering::SeqCst);
             if !dry_run {
                 let deleted = self
                     .delete_if_stopped(&id, &entry, |entry| {
                         let meta = entry.meta();
-                        !meta.ephemeral && !meta.running()
+                        !meta.ephemeral
+                            && !meta.running()
+                            && meta.stopped_at_ms.unwrap_or(meta.created_at_ms) == since
                     })
                     .await;
                 match deleted {
