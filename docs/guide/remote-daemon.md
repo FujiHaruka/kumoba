@@ -43,7 +43,7 @@ export KUMOBA_CA_FILE=$HOME/.kumoba/ca.pem
 kumoba run -- uname -a
 ```
 
-`KUMOBA_CA_FILE` is needed only for a private CA. When it is set, the client trusts that CA instead of the public ones. The TypeScript SDK reads the same variables, or takes the values as options:
+`KUMOBA_CA_FILE` is needed only for a private CA. When it is set, the client trusts that CA instead of the public ones. It and the client certificate variables below apply only to an `https://` URL, and the clients refuse `http://` to any host but `127.0.0.1` or `localhost`, so the token never crosses the network unencrypted. The TypeScript SDK reads the same variables, or takes the values as options:
 
 ```ts
 import { readFileSync } from "node:fs";
@@ -71,7 +71,9 @@ export KUMOBA_KEY_FILE=$HOME/.kumoba/client.key
 kumoba list
 ```
 
-The SDK takes `cert` and `key` the same way it takes `ca`. A client without a certificate, or with one another CA signed, is refused during the TLS handshake, before kumobad reads the request, and kumobad logs `tls_refused`. The token is still required.
+The SDK takes `cert` and `key` the same way it takes `ca`. A client without a certificate, or with one another CA signed, is refused during the TLS handshake, before kumobad reads the request, and kumobad logs `tls_refused` (at most once every 10 seconds, with a count of the refusals it left out). The token is still required.
+
+kumobad does not check certificate revocation lists. To revoke a client certificate, issue the clients you keep certificates from a new CA, point `KUMOBAD_TLS_CLIENT_CA` at that CA and restart kumobad. A revoked client still needs the token as well; if the token may have leaked along with the certificate, replace the token file and restart too.
 
 ## Open previews and the live view
 

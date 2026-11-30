@@ -43,7 +43,7 @@ export KUMOBA_CA_FILE=$HOME/.kumoba/ca.pem
 kumoba run -- uname -a
 ```
 
-`KUMOBA_CA_FILE`はプライベートCAのときだけ必要です。指定すると、クライアントは公開CAの代わりにそのCAを信頼します。TypeScript SDKも同じ環境変数を読みます。オプションで渡すこともできます:
+`KUMOBA_CA_FILE`はプライベートCAのときだけ必要です。指定すると、クライアントは公開CAの代わりにそのCAを信頼します。この変数と下のクライアント証明書の変数は`https://`のURLでだけ使えます。クライアントは`127.0.0.1`と`localhost`以外への`http://`を拒否するので、トークンが暗号化されずにネットワークを通ることはありません。TypeScript SDKも同じ環境変数を読みます。オプションで渡すこともできます:
 
 ```ts
 import { readFileSync } from "node:fs";
@@ -71,7 +71,9 @@ export KUMOBA_KEY_FILE=$HOME/.kumoba/client.key
 kumoba list
 ```
 
-SDKでは`ca`と同じように`cert`と`key`を渡します。証明書のないクライアントや、別のCAが署名した証明書を出すクライアントは、kumobadがリクエストを読む前のTLSハンドシェイクで拒否され、kumobadは`tls_refused`を記録します。この場合もトークンは必要です。
+SDKでは`ca`と同じように`cert`と`key`を渡します。証明書のないクライアントや、別のCAが署名した証明書を出すクライアントは、kumobadがリクエストを読む前のTLSハンドシェイクで拒否され、kumobadは`tls_refused`を記録します(10秒に1行までで、記録しなかった拒否の数も出します)。この場合もトークンは必要です。
+
+kumobadは証明書失効リストを確認しません。クライアント証明書を失効させるには、残すクライアントに新しいCAで証明書を発行し、`KUMOBAD_TLS_CLIENT_CA`をそのCAにしてkumobadを再起動します。失効させたクライアントもトークンがなければ接続できません。証明書と一緒にトークンが漏れたおそれがあるときは、トークンファイルも置き換えて再起動します。
 
 ## プレビューとライブビューを開く
 

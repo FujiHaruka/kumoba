@@ -1897,11 +1897,12 @@ mod tests {
         let runtime = daemon.runtime().await;
         let service = daemon.service(runtime.clone()).await;
         let (server, client) = UnixStream::pair().unwrap();
-        crate::serve(
+        crate::listen::serve(
             server,
             service,
             Arc::new(b"token".to_vec()),
             super::Listener::Api,
+            crate::listen::Limits::default(),
         );
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client))
             .await
@@ -1954,11 +1955,12 @@ mod tests {
         let daemon = crate::testing::Daemon::new();
         let service = daemon.service(daemon.runtime().await).await;
         let (server, client) = UnixStream::pair().unwrap();
-        crate::serve(
+        crate::listen::serve(
             server,
             service,
             Arc::new(b"token".to_vec()),
             super::Listener::Api,
+            crate::listen::Limits::default(),
         );
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client))
             .await
@@ -2243,11 +2245,12 @@ mod tests {
                 access: Access::Watch,
             });
             let (server, client) = UnixStream::pair().unwrap();
-            crate::serve(
+            crate::listen::serve(
                 server,
                 service.clone(),
                 Arc::new(b"token".to_vec()),
                 super::Listener::Browser,
+                crate::listen::Limits::default(),
             );
             let (mut sender, connection) =
                 hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client))

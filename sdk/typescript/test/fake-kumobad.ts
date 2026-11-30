@@ -4,6 +4,7 @@ import { createServer as createTlsServer } from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Duplex } from "node:stream";
+import type { TLSSocket } from "node:tls";
 import { encodeFrame, FrameParser } from "../src/terminal.js";
 
 const catalogFixture = JSON.parse(
@@ -58,6 +59,7 @@ export type FakeKumobad = {
   httpUrl: string;
   httpsUrl: string;
   mtlsUrl: string;
+  tlsRefusals: string[];
   previewUrl: string | null | undefined;
   token: string;
   sandboxes: Map<string, FakeSandbox>;
@@ -130,6 +132,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     httpUrl: "",
     httpsUrl: "",
     mtlsUrl: "",
+    tlsRefusals: [],
     previewUrl: "http://127.0.0.1:7789",
     token: "fake-token-0123456789abcdef0123456789",
     sandboxes: new Map(),
@@ -474,7 +477,23 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
   const tcps = [
     forward(createServer()),
     forward(createTlsServer(identity)),
-    forward(createTlsServer({ ...identity, ca: pem("ca.pem"), requestCert: true })),
+    forward(
+      createTlsServer({
+        ...identity,
+        ca: pem("ca.pem"),
+        requestCert: true,
+        rejectUnauthorized: false,
+      })
+    ).on("secureConnection", (socket: TLSSocket) => {
+      if (socket.authorized) return;
+      const presented = Object.keys(socket.getPeerCertificate()).length > 0;
+      fake.tlsRefusals.push(
+        presented
+          ? `untrusted client certificate: ${String(socket.authorizationError)}`
+          : "no client certificate"
+      );
+      socket.destroy();
+    }),
   ];
   const urls: string[] = [];
   for (const [index, each] of tcps.entries()) {

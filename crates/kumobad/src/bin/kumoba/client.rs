@@ -64,17 +64,7 @@ impl Connection {
         let home = home();
         let url = std::env::var("KUMOBA_URL")
             .unwrap_or_else(|_| format!("unix://{}", home.join("kumobad.sock").display()));
-        let endpoint = if let Some(path) = url.strip_prefix("unix://") {
-            Endpoint::Unix(PathBuf::from(path))
-        } else if let Some(address) = url.strip_prefix("http://") {
-            Endpoint::Tcp(address.trim_end_matches('/').to_string())
-        } else if url.starts_with("https://") {
-            tls_endpoint(&url, |name| std::env::var_os(name))?
-        } else {
-            return Err(Failure::Usage(format!(
-                "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got {url}"
-            )));
-        };
+        let endpoint = endpoint(&url, |name| std::env::var_os(name))?;
         let token_file =
             std::env::var_os("KUMOBA_TOKEN_FILE").map_or_else(|| home.join("token"), PathBuf::from);
         let token = match std::env::var("KUMOBA_TOKEN") {
@@ -106,8 +96,9 @@ impl Connection {
             source = cause.source();
         }
         Failure::Unreachable(format!(
-            "kumobad at {} closed the TLS connection: {reason}. If it requires a client certificate, set KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to one its CA signed",
-            self.display
+            "kumobad at {} closed the TLS connection: {reason}{}",
+            self.display,
+            tls_hint(error)
         ))
     }
 
@@ -144,8 +135,9 @@ impl Connection {
                     .await
                     .map_err(|error| {
                         Failure::Unreachable(format!(
-                            "TLS with kumobad at {} failed: {error}. For a certificate from a private CA, set KUMOBA_CA_FILE",
-                            self.display
+                            "TLS with kumobad at {} failed: {error}{}",
+                            self.display,
+                            tls_hint(&error)
                         ))
                     })?;
                 Ok((address.clone(), handshake(stream).await?))
@@ -202,6 +194,43 @@ impl Connection {
     }
 }
 
+fn rustls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(found) = error.downcast_ref::<rustls::Error>().or_else(|| {
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        }) {
+            return Some(found);
+        }
+        cause = error.source();
+    }
+    None
+}
+
+fn tls_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    use rustls::{AlertDescription as Alert, CertificateError, Error};
+    match rustls_error(error) {
+        Some(Error::AlertReceived(
+            Alert::CertificateRequired
+            | Alert::UnknownCA
+            | Alert::BadCertificate
+            | Alert::UnsupportedCertificate
+            | Alert::CertificateRevoked
+            | Alert::CertificateExpired
+            | Alert::CertificateUnknown,
+        )) => {
+            ". kumobad refused the client certificate: set KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to one its KUMOBAD_TLS_CLIENT_CA signed"
+        }
+        Some(Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
+            ". For a certificate from a private CA, set KUMOBA_CA_FILE"
+        }
+        _ => "",
+    }
+}
+
 fn read_pem<T>(
     lookup: &impl Fn(&str) -> Option<std::ffi::OsString>,
     variable: &str,
@@ -224,8 +253,55 @@ fn certificates(
     CertificateDer::pem_file_iter(path)?.collect()
 }
 
+const TLS_FILES: [&str; 3] = ["KUMOBA_CA_FILE", "KUMOBA_CERT_FILE", "KUMOBA_KEY_FILE"];
+
+fn endpoint(
+    url: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Endpoint, Failure> {
+    let unknown = || {
+        Failure::Usage(format!(
+            "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got {url}"
+        ))
+    };
+    let parsed = match url.strip_prefix("unix://") {
+        Some(_) => None,
+        None => Some(url::Url::parse(url).map_err(|_| unknown())?),
+    };
+    if let Some(parsed) = parsed.as_ref().filter(|parsed| parsed.scheme() == "https") {
+        return tls_endpoint(url, parsed, lookup);
+    }
+    if let Some(variable) = TLS_FILES.into_iter().find(|name| lookup(name).is_some()) {
+        return Err(Failure::Usage(format!(
+            "{variable} is set, but it applies only to an https:// KUMOBA_URL, and KUMOBA_URL is {url}: use https:// or unset {variable}"
+        )));
+    }
+    let Some(parsed) = parsed else {
+        return Ok(Endpoint::Unix(PathBuf::from(&url["unix://".len()..])));
+    };
+    if parsed.scheme() != "http" {
+        return Err(unknown());
+    }
+    let host = parsed.host().ok_or_else(unknown)?;
+    let loopback = match &host {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    if !loopback {
+        return Err(Failure::Usage(format!(
+            "KUMOBA_URL {url} would send the token unencrypted to another machine: use https://host:port (kumobad serves it with KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY), or http:// only to 127.0.0.1 or localhost"
+        )));
+    }
+    Ok(Endpoint::Tcp(format!(
+        "{host}:{}",
+        parsed.port_or_known_default().unwrap_or(80)
+    )))
+}
+
 fn tls_endpoint(
     url: &str,
+    parsed: &url::Url,
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<Endpoint, Failure> {
     let invalid = || {
@@ -233,7 +309,6 @@ fn tls_endpoint(
             "KUMOBA_URL {url} is not a valid https://host:port URL"
         ))
     };
-    let parsed = url::Url::parse(url).map_err(|_| invalid())?;
     let host = parsed.host().ok_or_else(invalid)?;
     let name = match &host {
         url::Host::Domain(domain) => {
@@ -396,7 +471,7 @@ pub async fn copy_body(
 
 #[cfg(test)]
 mod tests {
-    use super::{Connection, Endpoint, Failure, check_size, declared_size, tls_endpoint};
+    use super::{Connection, Endpoint, Failure, check_size, declared_size, endpoint};
     use rcgen::{
         BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
         KeyPair,
@@ -428,7 +503,7 @@ mod tests {
     fn connection(url: &str, files: &[(&str, OsString)]) -> Result<Connection, Failure> {
         let env: HashMap<&str, OsString> = files.iter().cloned().collect();
         Ok(Connection {
-            endpoint: tls_endpoint(url, |name| env.get(name).cloned())?,
+            endpoint: endpoint(url, |name| env.get(name).cloned())?,
             token: "token".into(),
             display: url.into(),
         })
@@ -482,6 +557,53 @@ mod tests {
         port
     }
 
+    async fn hanging_up_daemon(ca: &CertifiedIssuer<'static, KeyPair>) -> u16 {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let (cert, key) = leaf(ca, ExtendedKeyUsagePurpose::ServerAuth);
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(acceptor.accept(stream).await);
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_hangs_up_is_not_blamed_on_the_client_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = issuer();
+        let url = format!("https://localhost:{}", hanging_up_daemon(&ca).await);
+        let ca_file = ("KUMOBA_CA_FILE", write(dir.path(), "ca.pem", &ca.pem()));
+        let failed = connection(&url, &[ca_file])
+            .ok()
+            .unwrap()
+            .send("GET", "/v1/images", None)
+            .await;
+        let message = failed
+            .err()
+            .map(|failure| (failure.exit_code(), failure.message().to_string()));
+        assert!(
+            message.as_ref().is_some_and(|(code, text)| *code == 3
+                && text.contains("closed the TLS connection")
+                && !text.contains("certificate")),
+            "{message:?}"
+        );
+    }
+
     #[tokio::test]
     async fn over_https_the_cli_trusts_the_ca_file_and_presents_its_client_certificate() {
         let dir = tempfile::tempdir().unwrap();
@@ -522,6 +644,7 @@ mod tests {
         assert!(
             message.as_ref().is_some_and(|(code, text)| *code == 3
                 && text.contains("closed the TLS connection")
+                && text.contains("CertificateRequired")
                 && text.contains("KUMOBA_CERT_FILE")),
             "{message:?}"
         );
@@ -609,5 +732,59 @@ mod tests {
         assert_eq!(declared_size(&headers), Some(42));
         headers.insert("x-file-size", "-1".parse().unwrap());
         assert_eq!(declared_size(&headers), None);
+    }
+
+    #[test]
+    fn plain_urls_reach_only_this_machine_and_never_carry_tls_files() {
+        let tcp = |url: &str| match connection(url, &[])
+            .ok()
+            .map(|connection| connection.endpoint)
+        {
+            Some(Endpoint::Tcp(address)) => address,
+            _ => panic!("{url} is not a plain TCP endpoint"),
+        };
+        assert_eq!(tcp("http://127.0.0.1:7788"), "127.0.0.1:7788");
+        assert_eq!(tcp("http://localhost:7788/"), "localhost:7788");
+        assert_eq!(tcp("HTTP://[::1]:7788"), "[::1]:7788");
+        assert!(matches!(
+            connection("unix:///run/kumobad.sock", &[]).ok().map(|connection| connection.endpoint),
+            Some(Endpoint::Unix(path)) if path == Path::new("/run/kumobad.sock")
+        ));
+        assert!(matches!(
+            connection("HTTPS://LOCALHOST:7788", &[]).ok().map(|connection| connection.endpoint),
+            Some(Endpoint::Tls { address, .. }) if address == "localhost:7788"
+        ));
+        let usage = |url: &str, files: &[(&str, OsString)]| {
+            connection(url, files)
+                .err()
+                .map(|failure| (failure.exit_code(), failure.message().to_string()))
+        };
+        for url in [
+            "http://192.168.1.20:7788",
+            "http://sandboxes.example.com:7788",
+        ] {
+            let refused = usage(url, &[]);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_some_and(|(code, text)| *code == 2 && text.contains("unencrypted")),
+                "{refused:?}"
+            );
+        }
+        for url in ["http://127.0.0.1:7788", "unix:///run/kumobad.sock"] {
+            for variable in ["KUMOBA_CA_FILE", "KUMOBA_CERT_FILE", "KUMOBA_KEY_FILE"] {
+                let refused = usage(url, &[(variable, "/x.pem".into())]);
+                assert!(
+                    refused.as_ref().is_some_and(|(code, text)| *code == 2
+                        && text.starts_with(&format!(
+                            "{variable} is set, but it applies only to an https://"
+                        ))),
+                    "{refused:?}"
+                );
+            }
+        }
+        assert!(
+            usage("ftp://x", &[]).is_some_and(|(_, text)| text.starts_with("KUMOBA_URL must be"))
+        );
     }
 }

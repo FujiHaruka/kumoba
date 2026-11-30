@@ -252,6 +252,7 @@ describe("kumoba CLI", () => {
     const { KUMOBA_CERT_FILE: _cert, KUMOBA_KEY_FILE: _key, ...withoutIdentity } = env;
     expect(await main(["images"], io(withoutIdentity))).toBe(3);
     expect(err.join("")).toContain("Cannot reach kumobad at https://127.0.0.1:");
+    expect(fake.tlsRefusals).toEqual(["no client certificate"]);
   });
 
   it("lists by label and refuses a malformed label filter before asking the daemon", async () => {
