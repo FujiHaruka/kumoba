@@ -1047,6 +1047,24 @@ mod tests {
     }
 
     #[test]
+    fn text_sent_in_several_messages_is_typed_in_order_before_later_input() {
+        let mut session = open_with(steady(), None);
+        let first = "first part of the text\r".repeat(400);
+        let second = "\nsecond part of the text".repeat(400);
+        session.browser.write_all(&text(&first)).unwrap();
+        session.browser.write_all(&text(&second)).unwrap();
+        session
+            .browser
+            .write_all(&masked(0x2, &[CLIENT_KEY, 30, 0, 1]))
+            .unwrap();
+        answering(&session);
+        let mut expected = typed(&first);
+        expected.extend(typed(&second));
+        expected.push(Seen::Key(38, true));
+        assert_eq!(wait_for(&session, expected.len()), expected);
+    }
+
+    #[test]
     fn pointer_moves_during_long_off_layout_text_wait_for_it_and_keep_the_view_open() {
         let mut session = open_with(steady(), Some(layout()));
         let long = off_layout(5000, 100);

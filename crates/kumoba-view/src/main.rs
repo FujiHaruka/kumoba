@@ -10,13 +10,14 @@ Streams the X display named by DISPLAY to a browser.
                      than loopback, the stream needs ?token=TOKEN. The token comes from
                      KUMOBA_VIEW_TOKEN or --token-file, and is then needed on loopback too;
                      without either, one is made up and printed on a terminal, or written
-                     to ~/.kumoba-view-token-PORT. A token is letters, digits and . _ ~ -
+                     to ~/.kumoba-view-token-PORT. On a unix: socket the stream needs a
+                     token only when one is given. A token is letters, digits and . _ ~ -
   --token-file PATH  read the token from PATH
   --watch-token-file PATH
                      read a second token from PATH, or set KUMOBA_VIEW_WATCH_TOKEN. A stream
                      opened with it shows the screen and ignores keyboard, mouse and
                      clipboard. It makes a token needed on loopback too, made up as above
-                     when none is given
+                     when none is given; a unix: socket needs the token given as well
   --fps N            frames a second at most (default 60)
   --max-mbps N       megabits a second at most (default 30)";
 

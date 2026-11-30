@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use kumoba_protocol::{MAX_DATA, Request, Response, UploadInput, VERSION, receive, send};
-use std::{io, os::unix::fs::OpenOptionsExt, time::Duration};
+use std::{io, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -242,16 +242,11 @@ async fn read_file(path: &str, max: usize) -> io::Result<Vec<u8>> {
             "invalid file request",
         ));
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "only regular files are supported",
-        ));
-    }
+    let file = crate::files::open_regular(
+        std::fs::OpenOptions::new().read(true),
+        libc::O_NOFOLLOW,
+        path,
+    )?;
     let mut data = Vec::new();
     tokio::fs::File::from_std(file)
         .take((max + 1) as u64)
@@ -437,6 +432,29 @@ mod tests {
         server.await.unwrap().unwrap();
         assert!(
             matches!(reply, Response::Error(message) if message == "only regular files are supported")
+        );
+    }
+
+    #[tokio::test]
+    async fn whole_file_read_takes_only_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        assert_eq!(
+            read_file(file.to_str().unwrap(), 16).await.unwrap(),
+            b"hello"
+        );
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(read_file(link.to_str().unwrap(), 16).await.is_err());
+        let socket = dir.path().join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert_eq!(
+            read_file(socket.to_str().unwrap(), 16)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "only regular files are supported"
         );
     }
 }

@@ -41,8 +41,10 @@ Everything after -- goes to the command's trailing list, such as the program to 
 compact JSON, -o FILE writes binary output to a file, --open opens a returned url in the
 browser (desktop live views and exposed ports).
 
-Connection: KUMOBA_URL (default unix://$KUMOBA_HOME/kumobad.sock), KUMOBA_TOKEN or
-KUMOBA_TOKEN_FILE (default $KUMOBA_HOME/token), KUMOBA_HOME (default ~/.kumoba).
+Connection: KUMOBA_URL (default unix://$KUMOBA_HOME/kumobad.sock, or https://host:port for a
+daemon on another machine), KUMOBA_TOKEN or KUMOBA_TOKEN_FILE (default $KUMOBA_HOME/token),
+KUMOBA_HOME (default ~/.kumoba). Over https, KUMOBA_CA_FILE trusts a private CA instead of
+the public ones, and KUMOBA_CERT_FILE with KUMOBA_KEY_FILE presents a client certificate.
 
 Exit status: the guest command's own for exec and run, 1 when kumobad rejects a request,
 2 for a usage error, 3 when kumobad cannot be reached.`;
@@ -394,8 +396,8 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     if (first === "version" || first === "--version" || first === "-V") {
       io.stdout(`kumoba ${VERSION}\n`);
       try {
-        const { url, token } = resolveOptions({ env: io.env });
-        io.stdout(`kumobad ${(await fetchCatalog(new Http(url, token), url)).version}\n`);
+        const { url, token, tls } = resolveOptions({ env: io.env });
+        io.stdout(`kumobad ${(await fetchCatalog(new Http(url, token, tls), url)).version}\n`);
       } catch {}
       return 0;
     }
@@ -407,7 +409,7 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     try {
       const resolved = resolveOptions({ env: io.env });
       url = resolved.url;
-      http = new Http(resolved.url, resolved.token);
+      http = new Http(resolved.url, resolved.token, resolved.tls);
       catalog = await fetchCatalog(http, url);
     } catch (error) {
       if (wantsHelp && tokens.length <= 1) {

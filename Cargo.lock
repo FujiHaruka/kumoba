@@ -640,12 +640,15 @@ dependencies = [
  "hyper-util",
  "kumoba",
  "kumoba-protocol",
+ "kumoba-view",
  "libc",
  "libloading",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "objc2-virtualization",
+ "rcgen",
+ "rustls",
  "schemars",
  "serde",
  "serde_json",
@@ -654,9 +657,11 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]

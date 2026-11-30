@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import type { Readable } from "node:stream";
 import { z } from "zod";
 import { KumobaError } from "./errors.js";
-import { type Body, checkedDownload, Http } from "./http.js";
+import { type Body, checkedDownload, Http, type TlsOptions } from "./http.js";
 import type { Network, SandboxInfo, Secret } from "./types.js";
 
 const networkSchema = z.object({
@@ -72,7 +72,11 @@ const previewSchema = z.object({
   path: z.string(),
   expiresAtMs: z.number(),
 });
-const desktopSchema = previewSchema.extend({ viewer: z.enum(["stream", "vnc"]) });
+const desktopSchema = previewSchema.extend({
+  viewer: z.enum(["stream", "vnc"]),
+  watchUrl: z.string().nullish(),
+  watchPath: z.string().optional(),
+});
 const mountedSchema = z.object({ mountedEnvVars: z.array(z.string()) });
 const deletedSchema = z.object({ deletedNames: z.array(z.string()) });
 const anySchema = z.unknown();
@@ -129,8 +133,8 @@ function fileQuery(path: string, user: string | undefined): URLSearchParams {
 export class Api {
   readonly http: Http;
 
-  constructor(url: string, token: string) {
-    this.http = new Http(url, token);
+  constructor(url: string, token: string, tls: TlsOptions = {}) {
+    this.http = new Http(url, token, tls);
   }
 
   async images(signal?: AbortSignal): Promise<string[]> {
@@ -258,12 +262,17 @@ export class Api {
     id: string,
     ttlSeconds: number,
     viewer?: "stream" | "vnc",
-    signal?: AbortSignal
-  ): Promise<{ path: string; expiresAtMs: number; viewer: "stream" | "vnc" }> {
+    signal?: AbortSignal,
+    user?: string
+  ): Promise<z.infer<typeof desktopSchema>> {
     return this.http.json(desktopSchema, {
       method: "POST",
       path: sandboxPath(id, "/desktop"),
-      json: { ttlSeconds, ...(viewer === undefined ? {} : { viewer }) },
+      json: {
+        ttlSeconds,
+        ...(viewer === undefined ? {} : { viewer }),
+        ...(user === undefined ? {} : { user }),
+      },
       signal,
     });
   }

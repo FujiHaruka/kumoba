@@ -57,6 +57,11 @@ export type LiveView = Exposed & {
 export type LiveViewOptions = ExposeOptions & {
   /** `stream` is kumoba's own viewer and the default; `vnc` is the noVNC bridge. */
   viewer?: "stream" | "vnc";
+  /**
+   * A link that shows the desktop and ignores keyboard, mouse and clipboard, even from a
+   * changed page. Only the `stream` viewer has one; kumobad starts the desktop for it.
+   */
+  watchOnly?: boolean;
 };
 
 type Sh = (
@@ -274,12 +279,20 @@ export class Desktop {
    * the link is the page; an image without the stream viewer gets it, and so does
    * `viewer: "vnc"`. On a Linux sandbox the desktop must be started first. A macOS sandbox
    * has no desktop helper inside it: kumobad reads its screen on the host, and the link is
-   * always the `stream` viewer.
+   * always the `stream` viewer. `watchOnly: true` asks kumobad for a link that can only watch,
+   * and throws `upgrade_required` when the sandbox's image or kumobad has none, rather than
+   * returning a link that controls the desktop.
    */
   async liveView(options: LiveViewOptions = {}): Promise<LiveView> {
+    if (options.watchOnly === true && options.viewer === "vnc") {
+      throw new KumobaError("a watch-only live view needs the stream viewer, not vnc", {
+        code: "invalid_request",
+      });
+    }
     return withDeadline(options, async (signal) => {
       const viewer = options.viewer;
       const ttl = options.ttlSeconds === undefined ? {} : { ttlSeconds: options.ttlSeconds };
+      if (options.watchOnly === true) return this.hosted({ ...ttl, watchOnly: true, signal });
       const running = await this.running("view", signal).catch((error: unknown) => {
         if (signal?.aborted) throw error;
         return null;
