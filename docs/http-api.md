@@ -49,7 +49,7 @@ Preview requests can also fail with 403 (the token is invalid or expired), 502 (
 }
 ```
 
-Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` holds exact host names and `*.domain` wildcards (which match subdomains, not the domain itself), reachable on ports 80 and 443. `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it.
+Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` holds exact host names and `*.domain` wildcards (which match subdomains, not the domain itself), reachable on ports 80 and 443. `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it. A `labels` key must not be empty or contain `:`, since a `label` filter could never match it; create, `PATCH` and `/v1/run` answer such a key with 400 `invalid_request`.
 
 The new sandbox is **stopped**. Returns a summary:
 

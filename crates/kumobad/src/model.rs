@@ -30,7 +30,10 @@ pub struct CreateRequest {
     #[schemars(description = "Image to boot, one of the names `images` lists")]
     pub image: String,
     #[serde(default)]
-    #[schemars(description = "Free-form key=value labels to find the sandbox by later")]
+    #[schemars(
+        description = "Free-form key=value labels to find the sandbox by later; a key is not empty and has no `:`",
+        extend("propertyNames" = {"pattern": "^[^:]+$"})
+    )]
     pub labels: BTreeMap<String, String>,
     #[serde(default = "default_cpu")]
     #[schemars(description = "Virtual CPUs")]
@@ -65,7 +68,10 @@ fn default_image() -> String {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateRequest {
     #[serde(default)]
-    #[schemars(description = "Replace the labels")]
+    #[schemars(
+        description = "Replace the labels; a key is not empty and has no `:`",
+        extend("propertyNames" = {"pattern": "^[^:]+$"})
+    )]
     pub labels: Option<BTreeMap<String, String>>,
     #[serde(default)]
     #[schemars(description = "Replace the network policy; the sandbox must be stopped")]
@@ -156,7 +162,10 @@ pub struct RunRequest {
     #[schemars(description = "Outbound network policy")]
     pub network: NetworkSpec,
     #[serde(default)]
-    #[schemars(description = "Free-form key=value labels for the temporary sandbox")]
+    #[schemars(
+        description = "Free-form key=value labels for the temporary sandbox; a key is not empty and has no `:`",
+        extend("propertyNames" = {"pattern": "^[^:]+$"})
+    )]
     pub labels: BTreeMap<String, String>,
 }
 
@@ -284,6 +293,18 @@ pub fn labels_match(labels: &BTreeMap<String, String>, filter: &[(String, String
         .all(|(key, value)| labels.get(key).is_some_and(|actual| actual == value))
 }
 
+pub fn check_label_keys(labels: &BTreeMap<String, String>) -> Result<(), String> {
+    match labels
+        .keys()
+        .find(|key| key.is_empty() || key.contains(':'))
+    {
+        Some(key) => Err(format!(
+            "label key {key:?} is not valid: a key must not be empty or contain `:`"
+        )),
+        None => Ok(()),
+    }
+}
+
 pub fn label_filter<'a>(
     values: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<(String, String)>, String> {
@@ -316,6 +337,26 @@ mod tests {
             let error = label_filter(["team:a", malformed]).unwrap_err();
             assert!(error.contains("key:value"), "{malformed}: {error}");
             assert!(error.contains(malformed), "{malformed}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_label_key_is_not_empty_and_has_no_colon() {
+        let labels = |key: &str| {
+            BTreeMap::from([
+                ("team".to_string(), "a".to_string()),
+                (key.to_string(), "v".to_string()),
+            ])
+        };
+        for valid in ["task", "app.kubernetes.io/name", "a=b", "x y"] {
+            assert_eq!(check_label_keys(&labels(valid)), Ok(()), "{valid}");
+        }
+        for invalid in ["", ":", "task:id", ":task"] {
+            let error = check_label_keys(&labels(invalid)).unwrap_err();
+            assert!(
+                error.contains(&format!("{invalid:?}")),
+                "{invalid}: {error}"
+            );
         }
     }
 

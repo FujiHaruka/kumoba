@@ -86,7 +86,10 @@
               "type": "string"
             },
             "default": {},
-            "description": "Free-form key=value labels for the temporary sandbox",
+            "description": "Free-form key=value labels for the temporary sandbox; a key is not empty and has no `:`",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
             "type": "object"
           },
           "memoryMib": {
@@ -189,7 +192,10 @@
               "type": "string"
             },
             "default": {},
-            "description": "Free-form key=value labels to find the sandbox by later",
+            "description": "Free-form key=value labels to find the sandbox by later; a key is not empty and has no `:`",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
             "type": "object"
           },
           "memoryMib": {
@@ -327,7 +333,10 @@
               "type": "string"
             },
             "default": null,
-            "description": "Replace the labels",
+            "description": "Replace the labels; a key is not empty and has no `:`",
+            "propertyNames": {
+              "pattern": "^[^:]+$"
+            },
             "type": ["object", "null"]
           },
           "network": {
