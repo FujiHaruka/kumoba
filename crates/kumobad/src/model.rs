@@ -127,12 +127,55 @@ pub struct Meta {
     pub stopped_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
 }
 
 impl Meta {
     pub fn running(&self) -> bool {
         self.started_at_ms.is_some() && self.stopped_at_ms.is_none()
     }
+}
+
+pub const MAX_IMAGE_NAME: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Archived {
+    pub image: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub auto_stop_minutes: u32,
+    #[serde(default)]
+    pub auto_delete_minutes: Option<u32>,
+    #[serde(default)]
+    pub network: NetworkSpec,
+    #[serde(default)]
+    pub created_at_ms: Option<u64>,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub stopped_at_ms: Option<u64>,
+}
+
+impl Archived {
+    pub fn of(meta: &Meta) -> Self {
+        Self {
+            image: meta.image.clone(),
+            labels: meta.labels.clone(),
+            auto_stop_minutes: meta.auto_stop_minutes,
+            auto_delete_minutes: meta.auto_delete_minutes,
+            network: meta.network.clone(),
+            created_at_ms: Some(meta.created_at_ms),
+            started_at_ms: meta.started_at_ms,
+            stopped_at_ms: meta.stopped_at_ms,
+        }
+    }
+}
+
+pub fn stop_marker(meta: &Meta) -> u64 {
+    meta.stopped_at_ms.unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -387,6 +387,29 @@ export class Api {
     });
   }
 
+  async exportSandbox(id: string, signal?: AbortSignal): Promise<Readable> {
+    const response = await this.http.open({
+      method: "GET",
+      path: sandboxPath(id, "/export"),
+      signal,
+    });
+    return checkedDownload(response, signal);
+  }
+
+  async importSandbox(
+    body: Body,
+    host: string | undefined,
+    signal?: AbortSignal
+  ): Promise<Summary> {
+    const query = host === undefined ? "" : `?host=${encodeURIComponent(host)}`;
+    return this.http.json(summarySchema, {
+      method: "POST",
+      path: `/v1/sandboxes/import${query}`,
+      body,
+      signal,
+    });
+  }
+
   async delete(id: string, signal?: AbortSignal): Promise<void> {
     await this.http.json(anySchema, { method: "DELETE", path: sandboxPath(id), signal });
   }

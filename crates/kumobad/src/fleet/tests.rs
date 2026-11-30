@@ -2913,3 +2913,279 @@ fn a_host_change_is_routine_while_it_serves_and_a_warning_when_it_does_not() {
         assert_eq!(host_level(state), level, "{state:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_sandboxes_move_between_hosts_with_their_labels() {
+    let first = TestHost::new(4, &[]).await;
+    let second = TestHost::new(4, &[]).await;
+    let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let mut ids = Vec::new();
+    for team in ["a", "b"] {
+        let created = first
+            .service
+            .create(
+                serde_json::from_value(json!({"image": "default", "labels": {"team": team}}))
+                    .unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        ids.push(created.meta.id);
+    }
+    assert_eq!(first.sandboxes(), 2);
+
+    let request = Request::get(format!("/v1/sandboxes/{}.{}/export", first.id, ids[0]))
+        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = fleet.sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let archive = response.into_body().collect().await.unwrap().to_bytes();
+    let request = Request::post(format!("/v1/sandboxes/import?host={}", second.id))
+        .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+        .body(Full::new(archive))
+        .unwrap();
+    let (status, _, copied) = reply(&mut fleet.sender, request).await;
+    assert_eq!(status, 200, "{copied}");
+    assert!(
+        copied["id"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{}.", second.id))
+    );
+    assert_eq!(copied["labels"], json!({"team": "a"}));
+    assert_eq!((first.sandboxes(), second.sandboxes()), (2, 1));
+
+    for id in &ids {
+        let moved = super::relocate(
+            &fleet.fleet.registry,
+            &first.id,
+            id,
+            None,
+            &mut BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moved["from"], format!("{}.{id}", first.id));
+        assert!(
+            moved["to"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{}.", second.id))
+        );
+    }
+    assert_eq!((first.sandboxes(), second.sandboxes()), (0, 3));
+    let (status, _, listed) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
+    assert_eq!(status, 200);
+    let mut teams: Vec<&str> = listed["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|sandbox| sandbox["labels"]["team"].as_str().unwrap())
+        .collect();
+    teams.sort_unstable();
+    assert_eq!(teams, ["a", "a", "b"]);
+
+    let missing = super::relocate(
+        &fleet.fleet.registry,
+        &first.id,
+        &ids[0],
+        None,
+        &mut BTreeMap::new(),
+    )
+    .await;
+    assert!(missing.unwrap_err().contains("would not export"));
+    let onto_itself = super::relocate(
+        &fleet.fleet.registry,
+        &second.id,
+        "anything",
+        Some(&second.id),
+        &mut BTreeMap::new(),
+    )
+    .await;
+    assert!(onto_itself.unwrap_err().contains("already on"));
+}
+
+async fn exported(host: &TestHost, id: &str) -> Vec<u8> {
+    let (mut export, _operation, _) = host.service.export(id).await.unwrap();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = export.next().await {
+        bytes.extend_from_slice(&chunk.unwrap());
+    }
+    bytes
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_keeps_the_original_when_it_changed_and_finds_a_lost_copy() {
+    let first = TestHost::new(4, &[]).await;
+    let second = TestHost::new(4, &[]).await;
+    let fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let registry = &fleet.fleet.registry;
+    let created = first
+        .service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    let id = created.meta.id;
+    let key = format!("{}.{id}@0", first.id);
+    let archive = exported(&first, &id).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let copy = second
+        .service
+        .import(&archive[..], Some(key.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        super::find_copy(registry, &first.id, &key).await,
+        Some(format!("{}.{}", second.id, copy.meta.id))
+    );
+    let changed = super::settle(registry, &first.id, &id, 1, &second.id, &copy.meta.id).await;
+    assert!(changed.unwrap_err().contains("stays on"));
+    assert_eq!((first.sandboxes(), second.sandboxes()), (1, 0));
+
+    let copy = second
+        .service
+        .import(&archive[..], Some(key.clone()))
+        .await
+        .unwrap();
+    let moved = super::relocate(registry, &first.id, &id, None, &mut BTreeMap::new())
+        .await
+        .unwrap();
+    assert_eq!(moved["to"], format!("{}.{}", second.id, copy.meta.id));
+    assert_eq!((first.sandboxes(), second.sandboxes()), (0, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draining_host_is_emptied_of_stopped_sandboxes_across_the_others() {
+    let first = TestHost::new(4, &[]).await;
+    let second = TestHost::new(4, &[]).await;
+    let third = TestHost::new(4, &[]).await;
+    let fleet = TestFleet::new(&[
+        first.new_host(None),
+        second.new_host(None),
+        third.new_host(None),
+    ])
+    .await;
+    for _ in 0..4 {
+        first
+            .service
+            .create(serde_json::from_str(STOPPED).unwrap(), false)
+            .await
+            .unwrap();
+    }
+    first
+        .service
+        .set_drain(crate::service::Drain::On { strict: false });
+    fleet.poll().await;
+    let (lines, failed) = super::move_stopped_off(&fleet.fleet.registry, &first.id)
+        .await
+        .unwrap();
+    assert!(!failed, "{lines:?}");
+    assert_eq!(lines.len(), 4);
+    assert_eq!(first.sandboxes(), 0);
+    assert_eq!(second.sandboxes() + third.sandboxes(), 4);
+    assert!(
+        second.sandboxes() > 0 && third.sandboxes() > 0,
+        "the moves all went to one host"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_with_no_host_to_take_it_leaves_the_original() {
+    let first = TestHost::new(4, &[]).await;
+    let second = TestHost::new(4, &[]).await;
+    let fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let created = first
+        .service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    second
+        .service
+        .set_drain(crate::service::Drain::On { strict: false });
+    fleet.poll().await;
+    let refused = super::relocate(
+        &fleet.fleet.registry,
+        &first.id,
+        &created.meta.id,
+        None,
+        &mut BTreeMap::new(),
+    )
+    .await;
+    assert!(refused.is_err());
+    let named = super::relocate(
+        &fleet.fleet.registry,
+        &first.id,
+        &created.meta.id,
+        Some(&second.id),
+        &mut BTreeMap::new(),
+    )
+    .await;
+    assert!(named.unwrap_err().contains("stays on"));
+    assert_eq!((first.sandboxes(), second.sandboxes()), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_targets_skip_the_source_and_drained_hosts_and_spread_by_room() {
+    let first = TestHost::new(4, &[]).await;
+    let second = TestHost::new(4, &[]).await;
+    let third = TestHost::new(4, &[]).await;
+    let fleet = TestFleet::new(&[
+        first.new_host(None),
+        second.new_host(None),
+        third.new_host(None),
+    ])
+    .await;
+    let source = fleet.fleet.registry.host(&first.id).unwrap();
+    let ids = |assigned: &BTreeMap<String, u64>| -> Option<Vec<String>> {
+        let hosts = fleet.fleet.registry.hosts();
+        super::place::import_targets(&hosts, 1, Some(source.as_ref()), assigned, 0)
+            .ok()
+            .map(|targets| {
+                targets
+                    .iter()
+                    .map(|host| host.record.host_id.clone())
+                    .collect()
+            })
+    };
+    let open = ids(&BTreeMap::new()).unwrap();
+    assert_eq!(open.len(), 2);
+    assert!(!open.contains(&first.id));
+    let assigned = BTreeMap::from([(open[0].clone(), 1)]);
+    assert_eq!(ids(&assigned).unwrap(), [open[1].clone(), open[0].clone()]);
+    let full = BTreeMap::from([(open[0].clone(), u64::MAX >> 2)]);
+    assert_eq!(ids(&full).unwrap(), [open[1].clone()]);
+    for host in [&second, &third] {
+        host.service
+            .set_drain(crate::service::Drain::On { strict: false });
+    }
+    fleet.poll().await;
+    assert_eq!(ids(&BTreeMap::new()), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_the_fleet_refuses_answers_while_the_body_is_still_coming() {
+    let first = TestHost::new(4, &[]).await;
+    let mut fleet = TestFleet::new(&[first.new_host(None)]).await;
+    first
+        .service
+        .set_drain(crate::service::Drain::On { strict: false });
+    fleet.poll().await;
+    for path in [
+        format!("/v1/sandboxes/import?host={}", first.id),
+        "/v1/sandboxes/import".to_string(),
+    ] {
+        let request = Request::post(path.as_str())
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .body(Full::new(Bytes::from(vec![7u8; 8 * 1024 * 1024])))
+            .unwrap();
+        let (status, _, body) = reply(&mut fleet.sender, request).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (409, Some("draining")),
+            "{path}"
+        );
+        fleet.sender = connect(fleet.fleet.clone(), Listener::Api).await;
+    }
+    assert_eq!(first.sandboxes(), 0);
+}

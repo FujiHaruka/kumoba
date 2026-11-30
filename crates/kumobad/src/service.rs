@@ -1,7 +1,7 @@
 use crate::events::{Event, EventKind, StopReason};
 use crate::model::{
-    CreateRequest, MAX_WAIT_MS, Meta, NetworkMode, SecretSpec, Summary, UpdateRequest,
-    check_label_keys, labels_match,
+    Archived, CreateRequest, MAX_IMAGE_NAME, MAX_WAIT_MS, Meta, NetworkMode, SecretSpec, Summary,
+    UpdateRequest, check_label_keys, labels_match,
 };
 use crate::stderr::Level;
 use kumoba::{
@@ -723,6 +723,7 @@ impl Service {
         serde_json::to_writer(&mut file, meta).map_err(std::io::Error::other)?;
         file.as_file().sync_all()?;
         file.persist(&path).map_err(|error| error.error)?;
+        std::fs::File::open(path.parent().expect("meta dir"))?.sync_all()?;
         Ok(())
     }
 
@@ -1040,9 +1041,108 @@ impl Service {
             started_at_ms: None,
             stopped_at_ms: None,
             ephemeral,
+            moved_from: None,
         };
         self.persist(&meta)?;
         let entry = Entry::new(meta.clone(), sandbox, 0);
+        self.entries
+            .write()
+            .await
+            .insert(meta.id.clone(), entry.clone());
+        self.record(Event::new(
+            EventKind::Created,
+            &meta.id,
+            meta.labels,
+            meta.created_at_ms,
+        ));
+        self.summary(&entry)
+    }
+
+    pub async fn export(&self, id: &str) -> ApiResult<(kumoba::Export, OperationGuard, u64)> {
+        self.admit_lifecycle()?;
+        let entry = self.entry(id).await?;
+        let mut sandbox = entry.sandbox.lock().await;
+        if self.observe(&entry, &mut sandbox)? != State::Stopped {
+            return Err(ApiError::Status(
+                409,
+                "stop the sandbox before exporting it".into(),
+            ));
+        }
+        let meta = entry.meta();
+        let archived =
+            serde_json::to_value(Archived::of(&meta)).expect("archived metadata serializes");
+        let serde_json::Value::Object(host) = archived else {
+            unreachable!("archived metadata is an object");
+        };
+        let export = sandbox.export(host).await?;
+        drop(sandbox);
+        Ok((export, entry.begin(false), crate::model::stop_marker(&meta)))
+    }
+
+    pub async fn import<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        archive: R,
+        moved_from: Option<String>,
+    ) -> ApiResult<Summary> {
+        self.admit_lifecycle()?;
+        self.admit_new()?;
+        if moved_from.as_deref().is_some_and(|key| {
+            key.is_empty() || key.len() > MAX_IMAGE_NAME * 2 || key.chars().any(char::is_control)
+        }) {
+            return Err(ApiError::bad_request("invalid movedFrom"));
+        }
+        let importing = self.runtime.read_archive(archive).await?;
+        let largest = self
+            .config
+            .images
+            .values()
+            .filter_map(|image| std::fs::metadata(image).ok())
+            .filter(std::fs::Metadata::is_file)
+            .map(|image| image.len())
+            .max()
+            .unwrap_or(0);
+        if importing.info().disk_bytes > largest {
+            return Err(ApiError::bad_request(format!(
+                "the archive's disk holds {} bytes, more than any image on this host ({largest} bytes)",
+                importing.info().disk_bytes
+            )));
+        }
+        let archived: Archived =
+            serde_json::from_value(serde_json::Value::Object(importing.info().host.clone()))
+                .map_err(|error| {
+                    ApiError::bad_request(format!(
+                        "the archive's sandbox settings are unreadable: {error}"
+                    ))
+                })?;
+        check_label_keys(&archived.labels).map_err(ApiError::bad_request)?;
+        if archived.image.is_empty()
+            || archived.image.len() > MAX_IMAGE_NAME
+            || archived.image.chars().any(char::is_control)
+        {
+            return Err(ApiError::bad_request("the archive names an invalid image"));
+        }
+        let mut config = SandboxConfig::new(self.config.state_dir.join("imported"));
+        config.network = network_policy(&archived.network)?;
+        let sandbox = importing.finish(config).await?;
+        let now = now_ms();
+        let stopped_at_ms = archived.stopped_at_ms.map(|at| at.min(now));
+        let meta = Meta {
+            id: sandbox.id().to_string(),
+            image: archived.image,
+            labels: archived.labels,
+            cpu: sandbox.config().vcpus,
+            memory_mib: sandbox.config().memory_mib,
+            auto_stop_minutes: archived.auto_stop_minutes,
+            auto_delete_minutes: archived.auto_delete_minutes,
+            network: archived.network,
+            created_at_ms: archived.created_at_ms.unwrap_or(now).min(now),
+            started_at_ms: stopped_at_ms.and(archived.started_at_ms.map(|at| at.min(now))),
+            stopped_at_ms,
+            ephemeral: false,
+            moved_from,
+        };
+        self.persist(&meta)?;
+        let entry = Entry::new(meta.clone(), sandbox, stopped_at_ms.unwrap_or(0));
         self.entries
             .write()
             .await
@@ -1190,6 +1290,25 @@ impl Service {
         }
         self.entries.write().await.remove(id);
         let _ = std::fs::remove_file(self.meta_path(id));
+    }
+
+    pub async fn delete_unchanged(&self, id: &str, stopped_at_ms: u64) -> ApiResult<()> {
+        let entry = self.entry(id).await?;
+        {
+            let mut sandbox = entry.sandbox.lock().await;
+            let changed = self.observe(&entry, &mut sandbox)? != State::Stopped
+                || crate::model::stop_marker(&entry.meta()) != stopped_at_ms
+                || entry.operations.load(Ordering::SeqCst) > 0;
+            if changed {
+                return Err(ApiError::Status(
+                    409,
+                    "the sandbox changed since it was exported, so it was not deleted".into(),
+                ));
+            }
+            sandbox.delete().await?;
+        }
+        self.forget(id, &entry).await;
+        Ok(())
     }
 
     pub async fn delete(&self, id: &str) -> ApiResult<()> {
@@ -1833,6 +1952,7 @@ mod tests {
             started_at_ms: None,
             stopped_at_ms: None,
             ephemeral: false,
+            moved_from: None,
         }
     }
 

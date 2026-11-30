@@ -349,3 +349,144 @@ pub async fn create(
         retry = (retry * 2).min(LAST_RETRY);
     }
 }
+
+pub fn room_for(host: &Host, assigned: &BTreeMap<String, u64>, needed: u64) -> bool {
+    let sent = assigned.get(&host.record.host_id).copied().unwrap_or(0);
+    host.free_disk_bytes()
+        .is_none_or(|free| i128::from(free) - i128::from(sent) >= i128::from(needed))
+}
+
+pub fn import_targets(
+    hosts: &[Arc<Host>],
+    unhealthy_after: u32,
+    source: Option<&Host>,
+    assigned: &BTreeMap<String, u64>,
+    needed: u64,
+) -> Result<Vec<Arc<Host>>, ApiError> {
+    let excluded = source.map(|source| source.record.host_id.as_str());
+    let others: Vec<&Arc<Host>> = hosts
+        .iter()
+        .filter(|host| Some(host.record.host_id.as_str()) != excluded)
+        .collect();
+    let mut active: Vec<Arc<Host>> = others
+        .iter()
+        .copied()
+        .filter(|host| host.state(unhealthy_after) == State::Active)
+        .filter(|host| source.is_none_or(|source| host.platform() == source.platform()))
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        let draining = others
+            .iter()
+            .any(|host| host.state(unhealthy_after) == State::Draining);
+        return Err(if draining {
+            Refusal::AllDraining.error()
+        } else {
+            Refusal::NoHost.error()
+        });
+    }
+    active.retain(|host| room_for(host, assigned, needed));
+    if active.is_empty() {
+        return Err(ApiError::Coded {
+            status: 507,
+            code: "disk_full",
+            message: "no host in this fleet that could take the sandbox has room for its disk"
+                .into(),
+        });
+    }
+    let sent = |host: &Arc<Host>| assigned.get(&host.record.host_id).copied().unwrap_or(0);
+    active.sort_by(|left, right| {
+        sent(left)
+            .cmp(&sent(right))
+            .then_with(|| right.free_disk_bytes().cmp(&left.free_disk_bytes()))
+            .then_with(|| right.free_slots().cmp(&left.free_slots()))
+            .then_with(|| left.record.host_id.cmp(&right.record.host_id))
+    });
+    Ok(active)
+}
+
+pub async fn import(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Response<Body>> {
+    let params = crate::http::query(&request);
+    let needed = request
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let host = match import_host(fleet, &params, needed) {
+        Ok(host) => host,
+        Err(error) => return Ok(crate::http::refuse_upload(request.into_body(), error).await),
+    };
+    let moved_from = crate::http::optional_param(&params, "movedFrom");
+    send_import(
+        &host,
+        fleet.unhealthy_after,
+        request.into_body(),
+        moved_from.as_deref(),
+    )
+    .await
+}
+
+fn import_host(
+    fleet: &Arc<Fleet>,
+    params: &[(String, String)],
+    needed: u64,
+) -> ApiResult<Arc<Host>> {
+    let named = crate::http::optional_param(params, "host");
+    Ok(match named {
+        Some(host_id) => {
+            let host = fleet
+                .registry
+                .host(&host_id)
+                .ok_or_else(|| ApiError::bad_request(format!("no host {host_id} in this fleet")))?;
+            match host.state(fleet.unhealthy_after) {
+                State::Active => host,
+                State::Draining => {
+                    return Err(ApiError::draining(&format!("host {host_id} is draining")));
+                }
+                State::Unhealthy | State::Refused => {
+                    return Err(super::upstream::unavailable(&host_id, "it is not healthy"));
+                }
+            }
+        }
+        None => import_targets(
+            &fleet.registry.hosts(),
+            fleet.unhealthy_after,
+            None,
+            &BTreeMap::new(),
+            needed,
+        )?
+        .remove(0),
+    })
+}
+
+pub async fn send_import<B>(
+    host: &Arc<Host>,
+    unhealthy_after: u32,
+    body: B,
+    moved_from: Option<&str>,
+) -> ApiResult<Response<Body>>
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let upstream = host.upstream(unhealthy_after)?;
+    let path = match moved_from {
+        Some(key) => format!(
+            "/v1/sandboxes/import?movedFrom={}",
+            url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>()
+        ),
+        None => "/v1/sandboxes/import".into(),
+    };
+    let request = Request::post(path)
+        .header("content-type", crate::http::ARCHIVE_TYPE)
+        .body(body)
+        .map_err(|error| ApiError::Status(500, error.to_string()))?;
+    let response = host.guard(unhealthy_after, upstream.send(request)).await?;
+    let host_id = &host.record.host_id;
+    route::rewrite_json(host, unhealthy_after, response, |value| {
+        route::tag(host_id, value, "id");
+    })
+    .await
+}

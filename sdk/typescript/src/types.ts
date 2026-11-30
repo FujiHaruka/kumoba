@@ -109,6 +109,8 @@ export type Capacity = {
 
 export type DrainOptions = CallOptions & { strict?: boolean };
 
+export type ImportOptions = CallOptions & { host?: string | undefined; user?: string | undefined };
+
 export type SandboxShape = { cpu: number; memoryMib: number };
 
 export type HostInfo = {

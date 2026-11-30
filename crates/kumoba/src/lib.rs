@@ -8,6 +8,7 @@ pub use kumoba_protocol::HostMount;
 pub use mounts::validate_host_mounts;
 mod platform;
 pub use platform::HostPlatform;
+mod archive;
 mod bases;
 mod desktop;
 mod disk_copy;
@@ -28,13 +29,16 @@ mod session;
 mod snapshot_image;
 pub use snapshot_image::{SnapshotImage, SnapshotImageInfo};
 
+pub use archive::ArchiveInfo;
 pub use config::{
     AccessSink, Command, DiskMode, ExecOutput, ExecSummary, ExitSink, GuestPath, Network,
     RuntimeConfig, SANDBOX_MEMORY_MIB, SANDBOX_VCPUS, SandboxConfig, SandboxId, State, StopOutcome,
     Termination, VmExit,
 };
-pub use runtime::{Capacity, MACHINE_FILES, MAX_RUNNING_LIMIT, Reservation, Runtime, Snapshot};
-pub use session::{Sandbox, Tunnel};
+pub use runtime::{
+    Capacity, Importing, MACHINE_FILES, MAX_RUNNING_LIMIT, Reservation, Runtime, Snapshot,
+};
+pub use session::{Export, Sandbox, Tunnel};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

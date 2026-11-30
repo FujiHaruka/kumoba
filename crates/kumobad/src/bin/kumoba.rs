@@ -321,10 +321,7 @@ async fn invoke(connection: &Connection, spec: &Value, tokens: &[String]) -> Res
         return Ok(0);
     }
     if command.bytes_field.is_some() && parsed.bytes.is_none() && !std::io::stdin().is_terminal() {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
-            .map_err(|error| Failure::Usage(format!("cannot read stdin: {error}")))?;
-        parsed.bytes = Some(bytes);
+        parsed.bytes = Some(args::Payload::Stdin);
     }
     let missing = command.missing(&parsed);
     if !missing.is_empty() {
@@ -365,11 +362,14 @@ async fn invoke(connection: &Connection, spec: &Value, tokens: &[String]) -> Res
     let payload = match spec["input"].as_str() {
         Some("bytes") => Some((
             "application/octet-stream",
-            parsed.bytes.take().unwrap_or_default(),
+            parsed
+                .bytes
+                .take()
+                .unwrap_or(args::Payload::Bytes(Vec::new())),
         )),
         Some("json") => Some((
             "application/json",
-            serde_json::to_vec(&body).expect("json body"),
+            args::Payload::Bytes(serde_json::to_vec(&body).expect("json body")),
         )),
         _ => None,
     };

@@ -179,6 +179,31 @@ describe("host info", () => {
     expect(info.limits.macosMaxRunning).toBeUndefined();
   });
 
+  it("exports a stopped sandbox and imports the archive", async () => {
+    const sandbox = await kumoba.create({ start: false });
+    const chunks: Buffer[] = [];
+    for await (const chunk of await sandbox.export()) chunks.push(chunk as Buffer);
+    const archive = Buffer.concat(chunks);
+    expect(archive.toString()).toBe(`archive of ${sandbox.id}`);
+    const imported = await kumoba.import(archive, { host: "rack-2" });
+    expect(imported.id).not.toBe(sandbox.id);
+    expect(imported.info.state).toBe("stopped");
+    expect(fake.imports).toEqual([{ body: archive, host: "rack-2" }]);
+    const streamed = await kumoba.import(
+      (async function* () {
+        yield Buffer.from("part one, ");
+        yield Buffer.from("part two");
+      })()
+    );
+    expect(streamed.info.labels).toEqual({ from: "part one, part two" });
+    expect(fake.imports[1]?.host).toBeNull();
+  });
+
+  it("refuses to export a running sandbox", async () => {
+    const sandbox = await kumoba.create();
+    await expect(sandbox.export()).rejects.toMatchObject({ status: 409 });
+  });
+
   it("throws not_found against a kumobad without the route", async () => {
     fake.olderDaemon = true;
     await expect(kumoba.info()).rejects.toMatchObject({ status: 404, code: "not_found" });

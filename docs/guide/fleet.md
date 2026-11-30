@@ -102,6 +102,24 @@ d371e8385e751d26 https://host-a.example.com:7788: active tls version=0.10.0 gues
 345f7ed97ec0b278 https://host-b.example.com:7788: FAIL unhealthy (host 345f7ed97ec0b278 is unavailable: connecting timed out)
 ```
 
+## Move sandboxes between hosts
+
+A stopped sandbox lives on the host that created it. To move one, or to empty a host you drain:
+
+```sh
+kumobad fleet move HOST_A.SANDBOX_ID HOST_B   # or leave HOST_B out for the active host with the most free disk
+kumobad fleet drain HOST_A --move-stopped     # drain, then move every stopped sandbox off it
+```
+
+Both export the sandbox from its host, import it on another active host of the same architecture and guest protocol, and only then delete the original, printing a line `{"from": "...", "to": "..."}` per sandbox with its new id. Without a named host the fleet picks among the hosts with room for the disk, and a drain spreads its moves across the hosts with room, sending each to the one that has taken the fewest bytes so far; a host that refuses the import (short of disk, draining, or the disk is larger than its images) passes it to the next.
+
+- A moved sandbox takes its whole disk on the new host, even where it shared most of it with its image on the old one, so a host taking many moves needs that much free space.
+- The original is deleted only if it is still stopped as it was when it was exported. If it was started in between, it stays, the copy is removed, and the line has an `error`; move it again.
+- A sandbox that fails stays where it was, with an `error` in its line, and `drain --move-stopped` exits 1. If the reply to an import is lost, the copy may already exist on the new host while the original stays too; running the same command again finds that copy by its `movedFrom` key and finishes the move instead of copying again.
+- Secrets stay behind: set them again on the new host. Running sandboxes are not moved: stop them, or let them stop, and run the command again. A host that is down can't export, so move sandboxes off a host while it still answers.
+
+Through the fleet API, `GET /v1/sandboxes/{id}/export` reaches the sandbox's host and `POST /v1/sandboxes/import?host=HOST_ID` sends an archive to that host, or to the active host with the most free disk without `host`.
+
 A host whose `/v1/info` reports a different `hostId` than the one it was added with is `refused`, and calls on its ids answer `host_unavailable`, because the machine at that address is no longer the one the fleet knew. Remove and add it again.
 
 ## Metrics

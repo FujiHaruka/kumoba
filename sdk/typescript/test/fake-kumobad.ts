@@ -103,6 +103,7 @@ export type FakeKumobad = {
   olderDaemon: boolean;
   draining: { strict: boolean } | undefined;
   createBodies: Record<string, unknown>[];
+  imports: { body: Buffer; host: string | null }[];
   onExec: (call: FakeExecCall) => FakeExecReply;
   close(): Promise<void>;
 };
@@ -208,6 +209,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     olderDaemon: false,
     draining: undefined,
     createBodies: [],
+    imports: [],
     onExec: () => ({ stdout: "", exitCode: 0 }),
     close: async () => {
       const closed = Promise.all(
@@ -368,6 +370,46 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           draining: fake.draining !== undefined,
           drainStrict: fake.draining?.strict === true,
         });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/sandboxes/import") {
+        const archive = await body(request);
+        fake.imports.push({ body: archive, host: url.searchParams.get("host") });
+        counter += 1;
+        const imported: FakeSandbox = {
+          id: `sbx-${counter}`,
+          image: "default",
+          labels: { from: archive.toString("utf8") },
+          cpu: 2,
+          memoryMib: 4096,
+          autoStopMinutes: 0,
+          autoDeleteMinutes: null,
+          network: { mode: "open", hosts: [] },
+          createdAtMs: Date.now() + counter,
+          lastActivityAtMs: Date.now(),
+          state: "stopped",
+          files: new Map(),
+          secrets: [],
+        };
+        fake.sandboxes.set(imported.id, imported);
+        send(response, 200, summary(imported));
+        return;
+      }
+      if (method === "GET" && sandbox && parts[3] === "export") {
+        if (sandbox.state !== "stopped") {
+          send(response, 409, {
+            error: "conflict",
+            message: "stop the sandbox before exporting it",
+          });
+          return;
+        }
+        const archive = Buffer.from(`archive of ${sandbox.id}`);
+        response.writeHead(200, {
+          "content-type": "application/vnd.kumoba.sandbox",
+          "content-length": String(archive.length),
+          "x-file-size": String(archive.length),
+        });
+        response.end(archive);
         return;
       }
       if (method === "POST" && url.pathname === "/v1/sandboxes") {

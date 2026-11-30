@@ -77,6 +77,15 @@ kumoba events
 
 Pass the `nextCursor` it prints as `--cursor` to see only what happened since. A stopped sandbox's `kumoba get` shows `stoppedAtMs`, also after kumobad restarts.
 
+To move a stopped sandbox to another host, export it there and import it:
+
+```sh
+kumoba export "$id" -o sandbox.kumoba
+KUMOBA_URL=https://other-host:7788 kumoba import content=@sandbox.kumoba
+```
+
+The archive holds the disk, labels and settings; the new sandbox arrives stopped with a new id. Under a [fleet](/guide/fleet#move-sandboxes-between-hosts), `kumobad fleet move` does both steps and deletes the original.
+
 To delete every sandbox:
 
 ```sh

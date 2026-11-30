@@ -90,6 +90,7 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         Operation::DeleteSecrets => super::merge::delete_secrets(fleet, request).await,
         Operation::Create => super::place::create(fleet, request, false).await,
         Operation::Run => super::place::create(fleet, request, true).await,
+        Operation::Import => super::place::import(fleet, request).await,
         operation @ (Operation::Get
         | Operation::Update
         | Operation::Delete
@@ -100,6 +101,7 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         | Operation::Desktop
         | Operation::Exec
         | Operation::Shell
+        | Operation::Export
         | Operation::ReadFile
         | Operation::WriteFile
         | Operation::ListFiles) => forward(fleet, request, operation, &id).await,

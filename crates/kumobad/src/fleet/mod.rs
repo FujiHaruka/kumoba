@@ -119,8 +119,13 @@ kumobad fleet: one kumobad API in front of many kumobad hosts
   kumobad fleet list     every host with its state, version, capacity and last error (JSON)
   kumobad fleet check    one line per host: state, transport, version, guest protocol,
                          hypervisor, images and running slots; exits 1 when one is not usable
-  kumobad fleet drain HOST [--strict] | undrain HOST
-                         drain or undrain one host for every client
+  kumobad fleet drain HOST [--strict] [--move-stopped] | undrain HOST
+                         drain or undrain one host for every client; --move-stopped
+                         then moves each of its stopped sandboxes to another host
+  kumobad fleet move SANDBOX [HOST]
+                         move a stopped sandbox to HOST, or to the active host with the
+                         most free slots: export it, import it there, then delete the
+                         original. It gets a new id, which the command prints
   kumobad fleet remove HOST
 
 Environment, all optional:
@@ -159,6 +164,7 @@ pub async fn main(args: &[String]) -> i32 {
             Ok(0)
         }),
         Some("drain") => drain(&lookup, &args[1..], true).await,
+        Some("move") => move_command(&lookup, &args[1..]).await,
         Some("undrain") => drain(&lookup, &args[1..], false).await,
         Some(other) => Err(format!(
             "unknown fleet command {other}; see kumobad fleet --help"
@@ -273,14 +279,21 @@ async fn drain(
 ) -> Result<i32, String> {
     let host_id = with_host(args)?;
     let strict = args[1..].iter().any(|arg| arg == "--strict");
-    if let Some(unknown) = args[1..].iter().find(|arg| *arg != "--strict" || !on) {
+    let move_stopped = args[1..].iter().any(|arg| arg == "--move-stopped");
+    if let Some(unknown) = args[1..]
+        .iter()
+        .find(|arg| !on || !matches!(arg.as_str(), "--strict" | "--move-stopped"))
+    {
         return Err(format!("unknown option {unknown}"));
     }
     let registry = Registry::open(open_store(lookup)?)?;
+    registry.poll_all().await;
     let host = registry
         .host(host_id)
         .ok_or_else(|| format!("no host {host_id} in this fleet"))?;
-    let upstream = host.upstream.as_ref().map_err(Clone::clone)?;
+    let upstream = host
+        .upstream(MOVE_UNHEALTHY_AFTER)
+        .map_err(|error| error.to_string())?;
     let (method, path) = if on {
         (
             hyper::Method::POST,
@@ -304,8 +317,377 @@ async fn drain(
         ));
     }
     println!("{}", json!({"hostId": host_id, "drain": reply}));
+    if !move_stopped {
+        return Ok(0);
+    }
+    registry.poll_all().await;
+    let (lines, failed) = move_stopped_off(&registry, host_id).await?;
+    for line in lines {
+        println!("{line}");
+    }
+    Ok(i32::from(failed))
+}
+
+const LIST_PAGE: usize = 1000;
+
+async fn move_stopped_off(
+    registry: &Registry,
+    host_id: &str,
+) -> Result<(Vec<Value>, bool), String> {
+    let host = registry
+        .host(host_id)
+        .ok_or_else(|| format!("no host {host_id} in this fleet"))?;
+    let mut tried = std::collections::HashSet::new();
+    let mut assigned = BTreeMap::new();
+    let mut lines = Vec::new();
+    let mut failed = false;
+    loop {
+        let upstream = host
+            .upstream(MOVE_UNHEALTHY_AFTER)
+            .map_err(|error| error.to_string())?;
+        let (status, listed) = upstream
+            .json(
+                hyper::Method::GET,
+                &format!("/v1/sandboxes?limit={LIST_PAGE}"),
+                None,
+                upstream::READ_TIMEOUT,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if status != 200 {
+            return Err(format!(
+                "host {host_id} did not list its sandboxes ({status})"
+            ));
+        }
+        let mut moved_any = false;
+        for sandbox in listed["sandboxes"].as_array().into_iter().flatten() {
+            let (Some(id), Some("stopped")) = (sandbox["id"].as_str(), sandbox["state"].as_str())
+            else {
+                continue;
+            };
+            if !tried.insert(id.to_string()) {
+                continue;
+            }
+            match relocate(registry, host_id, id, None, &mut assigned).await {
+                Ok(moved) => {
+                    moved_any = true;
+                    lines.push(moved);
+                }
+                Err(error) => {
+                    failed = true;
+                    lines.push(json!({"from": route::join(host_id, id), "error": error}));
+                }
+            }
+        }
+        if listed["truncated"] != true || !moved_any {
+            if listed["truncated"] == true {
+                failed = true;
+                lines.push(json!({
+                    "hostId": host_id,
+                    "error": format!("more than {LIST_PAGE} sandboxes are left on the host, none of them movable now; run the command again once more of them have stopped"),
+                }));
+            }
+            return Ok((lines, failed));
+        }
+    }
+}
+
+async fn move_command(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    args: &[String],
+) -> Result<i32, String> {
+    let (sandbox, target) = match args {
+        [sandbox] => (sandbox, None),
+        [sandbox, host] => (sandbox, Some(host.as_str())),
+        _ => return Err("usage: kumobad fleet move SANDBOX [HOST]".into()),
+    };
+    let (host_id, sandbox_id) = route::split(sandbox)
+        .ok_or_else(|| format!("{sandbox} is not a fleet sandbox id (HOST.SANDBOX)"))?;
+    let registry = Registry::open(open_store(lookup)?)?;
+    registry.poll_all().await;
+    let moved = relocate(&registry, host_id, sandbox_id, target, &mut BTreeMap::new()).await?;
+    println!("{moved}");
     Ok(0)
 }
+
+async fn reply_value(
+    host: &health::Host,
+    response: hyper::Response<hyper::body::Incoming>,
+) -> (u16, Value) {
+    let status = response.status().as_u16();
+    let value = host
+        .collect(MOVE_UNHEALTHY_AFTER, response.into_body())
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    (status, value)
+}
+
+async fn find_copy(registry: &Registry, source: &str, key: &str) -> Option<String> {
+    for host in registry.hosts().iter() {
+        if host.record.host_id == source {
+            continue;
+        }
+        let Ok(upstream) = host.upstream(MOVE_UNHEALTHY_AFTER) else {
+            continue;
+        };
+        let Ok((200, listed)) = upstream
+            .json(
+                hyper::Method::GET,
+                "/v1/sandboxes?limit=100000",
+                None,
+                upstream::READ_TIMEOUT,
+            )
+            .await
+        else {
+            continue;
+        };
+        let found = listed["sandboxes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|sandbox| sandbox["movedFrom"] == key)
+            .and_then(|sandbox| sandbox["id"].as_str());
+        if let Some(id) = found {
+            return Some(route::join(&host.record.host_id, id));
+        }
+    }
+    None
+}
+
+enum Attempt {
+    Copied(String, u64),
+    Next(String),
+    Failed(String),
+}
+
+async fn copy_to(
+    source: &health::Host,
+    sandbox_id: &str,
+    marker: u64,
+    key: &str,
+    destination: &Arc<health::Host>,
+    assigned: &BTreeMap<String, u64>,
+) -> Attempt {
+    let from = route::join(&source.record.host_id, sandbox_id);
+    let to_host = &destination.record.host_id;
+    let upstream = match source.upstream(MOVE_UNHEALTHY_AFTER) {
+        Ok(upstream) => upstream,
+        Err(error) => return Attempt::Failed(error.to_string()),
+    };
+    let request = match hyper::Request::get(format!("/v1/sandboxes/{sandbox_id}/export"))
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+    {
+        Ok(request) => request,
+        Err(error) => return Attempt::Failed(error.to_string()),
+    };
+    let export = match upstream.send(request).await {
+        Ok(export) => export,
+        Err(error) => return Attempt::Failed(error.to_string()),
+    };
+    if !export.status().is_success() {
+        let (status, reply) = reply_value(source, export).await;
+        return Attempt::Failed(format!(
+            "host {} would not export {sandbox_id} ({status}): {}",
+            source.record.host_id,
+            reply["message"].as_str().unwrap_or("")
+        ));
+    }
+    let length = export
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let exported = export
+        .headers()
+        .get(crate::http::STOP_MARKER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if exported != Some(marker) {
+        return Attempt::Failed(format!("{from} changed while the move began; run it again"));
+    }
+    if !place::room_for(destination, assigned, length) {
+        return Attempt::Next(format!(
+            "host {to_host} has no room for the {length}-byte archive"
+        ));
+    }
+    let imported = match place::send_import(
+        destination,
+        MOVE_UNHEALTHY_AFTER,
+        export.into_body(),
+        Some(key),
+    )
+    .await
+    {
+        Ok(imported) => imported,
+        Err(error) => {
+            return Attempt::Next(format!("host {to_host} did not answer the import: {error}"));
+        }
+    };
+    let status = imported.status().as_u16();
+    let reply: Value = http_body_util::BodyExt::collect(imported.into_body())
+        .await
+        .ok()
+        .and_then(|collected| serde_json::from_slice(&collected.to_bytes()).ok())
+        .unwrap_or(Value::Null);
+    match reply["id"].as_str() {
+        Some(to) if (200..300).contains(&status) => Attempt::Copied(to.to_string(), length),
+        _ => Attempt::Next(format!(
+            "host {to_host} did not import {from} ({status}): {}",
+            reply["message"].as_str().unwrap_or("")
+        )),
+    }
+}
+
+async fn relocate(
+    registry: &Registry,
+    host_id: &str,
+    sandbox_id: &str,
+    target: Option<&str>,
+    assigned: &mut BTreeMap<String, u64>,
+) -> Result<Value, String> {
+    let from = route::join(host_id, sandbox_id);
+    if target == Some(host_id) {
+        return Err(format!("{from} is already on {host_id}"));
+    }
+    let source = registry
+        .host(host_id)
+        .ok_or_else(|| format!("no host {host_id} in this fleet"))?;
+    let upstream = source
+        .upstream(MOVE_UNHEALTHY_AFTER)
+        .map_err(|error| error.to_string())?;
+    let (status, summary) = upstream
+        .json(
+            hyper::Method::GET,
+            &format!("/v1/sandboxes/{sandbox_id}"),
+            None,
+            upstream::READ_TIMEOUT,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if status != 200 {
+        return Err(format!(
+            "host {host_id} would not export {sandbox_id} ({status}): {}",
+            summary["message"].as_str().unwrap_or("")
+        ));
+    }
+    if summary["state"] != "stopped" {
+        return Err(format!("{from} is not stopped; stop it and move it again"));
+    }
+    let marker = summary["stoppedAtMs"].as_u64().unwrap_or(0);
+    let key = format!("{from}@{marker}");
+    let candidates = match target {
+        Some(target) => vec![
+            registry
+                .host(target)
+                .ok_or_else(|| format!("no host {target} in this fleet"))?,
+        ],
+        None => place::import_targets(
+            &registry.hosts(),
+            MOVE_UNHEALTHY_AFTER,
+            Some(source.as_ref()),
+            assigned,
+            0,
+        )
+        .map_err(|error| error.to_string())?,
+    };
+    let mut copied = find_copy(registry, host_id, &key).await;
+    let mut sent = 0;
+    let mut why = Vec::new();
+    for destination in &candidates {
+        if copied.is_some() {
+            break;
+        }
+        match copy_to(&source, sandbox_id, marker, &key, destination, assigned).await {
+            Attempt::Copied(to, length) => {
+                copied = Some(to);
+                sent = length;
+            }
+            Attempt::Next(reason) => {
+                copied = find_copy(registry, host_id, &key).await;
+                why.push(reason);
+            }
+            Attempt::Failed(reason) => return Err(reason),
+        }
+    }
+    let Some(to) = copied else {
+        return Err(format!("{from} stays on {host_id}: {}", why.join("; ")));
+    };
+    let (to_host, to_id) = route::split(&to)
+        .map(|(host, id)| (host.to_string(), id.to_string()))
+        .ok_or_else(|| format!("the new copy has an unexpected id {to}"))?;
+    *assigned.entry(to_host.clone()).or_default() += sent.max(1);
+    settle(registry, host_id, sandbox_id, marker, &to_host, &to_id).await
+}
+
+async fn settle(
+    registry: &Registry,
+    host_id: &str,
+    sandbox_id: &str,
+    marker: u64,
+    to_host: &str,
+    to_id: &str,
+) -> Result<Value, String> {
+    let from = route::join(host_id, sandbox_id);
+    let to = route::join(to_host, to_id);
+    let source = registry
+        .host(host_id)
+        .ok_or_else(|| format!("no host {host_id} in this fleet"))?;
+    let deleted = match source.upstream(MOVE_UNHEALTHY_AFTER) {
+        Ok(upstream) => upstream
+            .json(
+                hyper::Method::DELETE,
+                &format!("/v1/sandboxes/{sandbox_id}?ifStoppedAtMs={marker}"),
+                None,
+                upstream::READ_TIMEOUT,
+            )
+            .await
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    match deleted {
+        Ok((200, _)) => Ok(json!({"from": from, "to": to})),
+        Ok((409, _)) => {
+            let removed = match registry.host(to_host) {
+                Some(copy) => match copy.upstream(MOVE_UNHEALTHY_AFTER) {
+                    Ok(upstream) => matches!(
+                        upstream
+                            .json(
+                                hyper::Method::DELETE,
+                                &format!("/v1/sandboxes/{to_id}"),
+                                None,
+                                upstream::READ_TIMEOUT,
+                            )
+                            .await,
+                        Ok((200, _))
+                    ),
+                    Err(_) => false,
+                },
+                None => false,
+            };
+            Err(if removed {
+                format!(
+                    "{from} changed after it was exported, so it stays on {host_id} and the copy {to} was removed; move it again"
+                )
+            } else {
+                format!(
+                    "{from} changed after it was exported, so it stays on {host_id}; the copy {to} could not be removed, so both exist"
+                )
+            })
+        }
+        Ok((status, reply)) => Err(format!(
+            "{from} is now {to}, but deleting the original failed ({status}): {}",
+            reply["message"].as_str().unwrap_or("")
+        )),
+        Err(error) => Err(format!(
+            "{from} is now {to}, but deleting the original failed: {error}"
+        )),
+    }
+}
+
+const MOVE_UNHEALTHY_AFTER: u32 = 1;
 
 #[derive(Default)]
 struct AddOptions {

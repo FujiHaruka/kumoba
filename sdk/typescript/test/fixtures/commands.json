@@ -520,7 +520,8 @@
     },
     {
       "in": {
-        "id": "path"
+        "id": "path",
+        "ifStoppedAtMs": "query"
       },
       "input": "none",
       "inputSchema": {
@@ -528,6 +529,10 @@
           "id": {
             "description": "Sandbox id",
             "type": "string"
+          },
+          "ifStoppedAtMs": {
+            "description": "Delete only if the sandbox is still stopped with this stoppedAtMs (0 for one never started); otherwise answer 409 and keep it",
+            "type": "integer"
           }
         },
         "required": ["id"],
@@ -722,6 +727,62 @@
       "positional": ["id"],
       "rest": "argv",
       "summary": "Open an interactive shell in a started sandbox"
+    },
+    {
+      "in": {
+        "id": "path"
+      },
+      "input": "none",
+      "inputSchema": {
+        "properties": {
+          "id": {
+            "description": "Sandbox id",
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "type": "object"
+      },
+      "method": "GET",
+      "name": "export",
+      "output": "bytes",
+      "path": "/v1/sandboxes/{id}/export",
+      "positional": ["id"],
+      "rest": null,
+      "summary": "Write a stopped sandbox to an archive that import recreates it from, on this host or another"
+    },
+    {
+      "in": {
+        "content": "bytes",
+        "host": "query",
+        "movedFrom": "query"
+      },
+      "input": "bytes",
+      "inputSchema": {
+        "properties": {
+          "content": {
+            "description": "File content; @path reads a local file, @- reads stdin",
+            "type": "string"
+          },
+          "host": {
+            "description": "Under kumobad fleet, the host to create it on; a single kumobad accepts and ignores it",
+            "type": "string"
+          },
+          "movedFrom": {
+            "description": "A key the new sandbox keeps as movedFrom, so a move whose reply was lost can find its copy",
+            "type": "string"
+          }
+        },
+        "required": ["content"],
+        "type": "object"
+      },
+      "method": "POST",
+      "name": "import",
+      "output": "json",
+      "path": "/v1/sandboxes/import",
+      "positional": [],
+      "rest": null,
+      "summary": "Create a stopped sandbox from an archive that export wrote, with its disk, labels and settings"
     },
     {
       "in": {

@@ -23,6 +23,7 @@ import type {
   EventsOptions,
   EventsPage,
   HostInfo,
+  ImportOptions,
   ListOptions,
   PruneOptions,
   PruneResult,
@@ -288,6 +289,23 @@ export class Kumoba {
       }
       return sandbox;
     });
+  }
+
+  /**
+   * Create a stopped sandbox from an archive `Sandbox.export()` wrote. It gets a new id, the
+   * archive's labels and settings and its own full copy of the disk. `host` names the host under
+   * a fleet. Throws `invalid_request` for an archive that is damaged or from another guest
+   * protocol or architecture, `disk_full` and `exceeds_host_memory` like `create()`.
+   */
+  async import(
+    archive: Uint8Array | AsyncIterable<Uint8Array>,
+    options: ImportOptions = {}
+  ): Promise<Sandbox> {
+    const body = archive instanceof Uint8Array ? [archive] : archive;
+    const summary = await withDeadline(options, (signal) =>
+      this.api.importSandbox(body, options.host, signal)
+    );
+    return new Sandbox(this.context(options.user), toInfo(summary));
   }
 
   /** Reconnect to an existing sandbox by id. Throws a `KumobaError` with `notFound` when it is gone. */

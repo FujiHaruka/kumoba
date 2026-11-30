@@ -33,6 +33,27 @@ const VM_LIMIT_EXIT: i32 = 75;
 
 pub type Tunnel = UnixStream;
 
+pub struct Export {
+    info: crate::ArchiveInfo,
+    length: u64,
+    receiver: tokio::sync::mpsc::Receiver<std::io::Result<bytes::Bytes>>,
+}
+
+impl Export {
+    pub fn info(&self) -> &crate::ArchiveInfo {
+        &self.info
+    }
+    pub fn len(&self) -> u64 {
+        self.length
+    }
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+    pub async fn next(&mut self) -> Option<std::io::Result<bytes::Bytes>> {
+        self.receiver.recv().await
+    }
+}
+
 pub struct Sandbox {
     inner: Arc<Inner>,
     directory: PathBuf,
@@ -950,6 +971,64 @@ impl Sandbox {
             crate::runtime::snapshot(inner, &directory, disk, config)
         })
         .await?
+    }
+    pub async fn export(
+        &mut self,
+        host: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Export> {
+        self.available()?;
+        if crate::runtime::is_machine(&self.directory) {
+            return Err(Error::InvalidInput(
+                "exports of macOS sandboxes are not supported yet".into(),
+            ));
+        }
+        if self.state()? != State::Stopped {
+            return Err(Error::InvalidInput(
+                "stop the sandbox before exporting it".into(),
+            ));
+        }
+        self.copying.store(true, Ordering::Release);
+        let guard = CopyGuard(self.copying.clone());
+        let lock = self.lock.try_clone()?;
+        let directory = self.directory.clone();
+        let disk = self.manifest.disk;
+        let clean = self.manifest.clean;
+        let config = self.manifest.config.clone();
+        let (ready, prepared) = oneshot::channel();
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            let plan = crate::archive::plan(&directory, disk, clean, &config, host);
+            let (info, extents, files) = match plan {
+                Ok(plan) => plan,
+                Err(error) => {
+                    drop(guard);
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            let length = crate::archive::length(&info, &extents);
+            if ready.send(Ok((info.clone(), length))).is_err() {
+                return;
+            }
+            let result = crate::archive::write(&info, &extents, &files, |bytes| {
+                sender
+                    .blocking_send(Ok(bytes))
+                    .map_err(|_| std::io::Error::other("the export reader went away"))
+            });
+            drop(guard);
+            if let Err(error) = result {
+                let _ = sender.blocking_send(Err(std::io::Error::other(error.to_string())));
+            }
+        });
+        let (info, length) = prepared
+            .await
+            .map_err(|_| Error::InvalidInput("the export stopped unexpectedly".into()))??;
+        Ok(Export {
+            info,
+            length,
+            receiver,
+        })
     }
     pub async fn delete(&mut self) -> Result<()> {
         let trash = self

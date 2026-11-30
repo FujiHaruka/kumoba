@@ -1,3 +1,4 @@
+import type { Readable } from "node:stream";
 import { type Api, type ExecEvent, type ExecRequest, toInfo } from "./api.js";
 import { Desktop } from "./desktop.js";
 import { KumobaError } from "./errors.js";
@@ -111,6 +112,15 @@ export class Sandbox implements AsyncDisposable {
   async delete(options: CallOptions = {}): Promise<void> {
     await withDeadline(options, (signal) => this.context.api.delete(this.id, signal));
     this.current = { ...this.current, state: "destroyed" };
+  }
+
+  /**
+   * Stream this stopped sandbox as an archive that `Kumoba.import()` recreates, on this host or
+   * another. The archive holds the whole disk as the guest sees it, the labels and the settings,
+   * not secrets. Throws status 409 while the sandbox runs.
+   */
+  async export(options: CallOptions = {}): Promise<Readable> {
+    return withDeadline(options, (signal) => this.context.api.exportSandbox(this.id, signal));
   }
 
   async update(options: UpdateOptions): Promise<SandboxInfo> {
