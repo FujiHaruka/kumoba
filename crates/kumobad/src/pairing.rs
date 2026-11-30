@@ -4,13 +4,15 @@ use rcgen::{
     CertificateParams, CertificateSigningRequestParams, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose,
 };
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    net::{IpAddr, Ipv6Addr},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -20,6 +22,8 @@ pub const TOKEN_LIFETIME_MS: u64 = 60 * 60 * 1000;
 const CLIENT_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_FAILURES: usize = 5;
+const PRUNE_PEERS: usize = 1024;
+const MAX_PEERS: usize = 4096;
 const STORE_FILE: &str = "pairing-tokens.json";
 const LOCK_FILE: &str = "pairing.lock";
 const DEFAULT_NAME: &str = "kumobad-fleet";
@@ -55,7 +59,6 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn fingerprint(cert: &Path) -> Result<String, String> {
-    use rustls::pki_types::{CertificateDer, pem::PemObject};
     let der = CertificateDer::from_pem_file(cert)
         .map_err(|error| format!("cannot read {}: {error}", cert.display()))?;
     Ok(hex(&sha2::Sha256::digest(der.as_ref())))
@@ -204,6 +207,7 @@ pub enum Refusal {
     Locked(Duration),
     Token,
     Invalid(String),
+    Stale,
     Internal(String),
 }
 
@@ -220,7 +224,12 @@ struct Signed {
     not_after_ms: u64,
 }
 
-fn sign(files: &HostFiles, csr: &str, name: &str) -> Result<Signed, Refusal> {
+fn sign(
+    files: &HostFiles,
+    loaded_ca: &[CertificateDer<'static>],
+    csr: &str,
+    name: &str,
+) -> Result<Signed, Refusal> {
     let csr = CertificateSigningRequestParams::from_pem(csr).map_err(|_| {
         Refusal::Invalid(
             "csr is not a PEM certificate signing request with a valid signature".into(),
@@ -231,6 +240,12 @@ fn sign(files: &HostFiles, csr: &str, name: &str) -> Result<Signed, Refusal> {
             .map_err(|error| Refusal::Internal(format!("cannot read {}: {error}", path.display())))
     };
     let ca_certificate = read(files.client_ca())?;
+    let on_disk = CertificateDer::pem_slice_iter(ca_certificate.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| Refusal::Internal(format!("{}: {error}", files.client_ca().display())))?;
+    if on_disk != loaded_ca {
+        return Err(Refusal::Stale);
+    }
     let ca_key = KeyPair::from_pem(&read(files.client_ca_key())?).map_err(|error| {
         Refusal::Internal(format!("{}: {error}", files.client_ca_key().display()))
     })?;
@@ -257,38 +272,87 @@ fn sign(files: &HostFiles, csr: &str, name: &str) -> Result<Signed, Refusal> {
     })
 }
 
-pub struct Pairing {
-    files: HostFiles,
-    state_dir: PathBuf,
-    failures: Mutex<VecDeque<Instant>>,
+pub type Peer = Option<IpAddr>;
+
+fn peer_key(peer: Peer) -> Peer {
+    match peer {
+        Some(IpAddr::V6(address)) => {
+            let segments = address.segments();
+            Some(IpAddr::V6(Ipv6Addr::new(
+                segments[0],
+                segments[1],
+                segments[2],
+                segments[3],
+                0,
+                0,
+                0,
+                0,
+            )))
+        }
+        other => other,
+    }
 }
 
-impl Pairing {
-    pub fn new(files: HostFiles, state_dir: PathBuf) -> Self {
-        Self {
-            files,
-            state_dir,
-            failures: Mutex::new(VecDeque::new()),
-        }
+#[derive(Default)]
+struct Failures(HashMap<Peer, VecDeque<Instant>>);
+
+impl Failures {
+    fn prune(&mut self, now: Instant) {
+        self.0.retain(|_, failures| {
+            while failures
+                .front()
+                .is_some_and(|failed| now.saturating_duration_since(*failed) >= FAILURE_WINDOW)
+            {
+                failures.pop_front();
+            }
+            !failures.is_empty()
+        });
     }
 
-    fn locked_out(&self, now: Instant) -> Option<Duration> {
-        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+    fn refuse(&mut self, peer: Peer, now: Instant) -> Option<Duration> {
+        if self.0.len() >= PRUNE_PEERS {
+            self.prune(now);
+        }
+        if self.0.len() >= MAX_PEERS && !self.0.contains_key(&peer) {
+            return Some(FAILURE_WINDOW);
+        }
+        let failures = self.0.entry(peer).or_default();
         while failures
             .front()
             .is_some_and(|failed| now.saturating_duration_since(*failed) >= FAILURE_WINDOW)
         {
             failures.pop_front();
         }
-        (failures.len() >= MAX_FAILURES)
-            .then(|| FAILURE_WINDOW.saturating_sub(now.saturating_duration_since(failures[0])))
+        if let Some(first) = failures.front().filter(|_| failures.len() >= MAX_FAILURES) {
+            return Some(FAILURE_WINDOW.saturating_sub(now.saturating_duration_since(*first)));
+        }
+        failures.push_back(now);
+        None
+    }
+}
+
+pub struct Pairing {
+    files: HostFiles,
+    state_dir: PathBuf,
+    tls: Arc<crate::tls::Tls>,
+    failures: Mutex<Failures>,
+}
+
+impl Pairing {
+    pub fn new(files: HostFiles, state_dir: PathBuf, tls: Arc<crate::tls::Tls>) -> Self {
+        Self {
+            files,
+            state_dir,
+            tls,
+            failures: Mutex::new(Failures::default()),
+        }
     }
 
-    fn failed(&self, now: Instant) {
+    fn refuse(&self, peer: Peer, now: Instant) -> Option<Duration> {
         self.failures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push_back(now);
+            .refuse(peer_key(peer), now)
     }
 
     pub fn pair(
@@ -296,12 +360,10 @@ impl Pairing {
         request: &PairRequest,
         token: &[u8],
         host_id: &str,
+        peer: Peer,
         now: Instant,
         now_ms: u64,
     ) -> Result<Paired, Refusal> {
-        if let Some(wait) = self.locked_out(now) {
-            return Err(Refusal::Locked(wait));
-        }
         let name = request.name.as_deref().unwrap_or(DEFAULT_NAME);
         if !valid_name(name) {
             return Err(Refusal::Invalid(
@@ -310,13 +372,14 @@ impl Pairing {
         }
         let token = String::from_utf8(token.to_vec())
             .map_err(|_| Refusal::Internal("the bearer token is not text".into()))?;
+        let loaded_ca = self.tls.acceptors().client_ca;
         match redeem(&self.state_dir, &request.pairing_token, now_ms, || {
-            sign(&self.files, &request.csr, name)
+            sign(&self.files, &loaded_ca, &request.csr, name)
         })? {
-            Redeemed::Unknown => {
-                self.failed(now);
-                Err(Refusal::Token)
-            }
+            Redeemed::Unknown => match self.refuse(peer, now) {
+                Some(wait) => Err(Refusal::Locked(wait)),
+                None => Err(Refusal::Token),
+            },
             Redeemed::Used(signed) => Ok(Paired {
                 certificate: signed.certificate,
                 ca_certificate: signed.ca_certificate,
@@ -353,7 +416,8 @@ mod tests {
         let files = HostFiles::in_home(home.path());
         crate::host_tls::init(&files, &["box".into()], &[], false).unwrap();
         let state = home.path().join("state");
-        let pairing = Pairing::new(files.clone(), state.clone());
+        let tls = Arc::new(crate::tls::Tls::open(files.tls_files()).unwrap());
+        let pairing = Pairing::new(files.clone(), state.clone(), tls);
         (home, files, state, pairing)
     }
 
@@ -366,6 +430,7 @@ mod tests {
     }
 
     const BEARER: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const PEER: Peer = Some(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7)));
 
     #[test]
     fn a_code_round_trips_and_names_the_certificate_it_pins() {
@@ -395,7 +460,14 @@ mod tests {
         assert!(stored.contains(&token_hash(&token)));
         let (csr, _) = testing::csr("ignored");
         let paired = pairing
-            .pair(&request(&token, &csr), BEARER, "h1", Instant::now(), now)
+            .pair(
+                &request(&token, &csr),
+                BEARER,
+                "h1",
+                PEER,
+                Instant::now(),
+                now,
+            )
             .unwrap();
         assert_eq!(paired.token.as_bytes(), BEARER);
         assert_eq!(
@@ -403,7 +475,14 @@ mod tests {
             ("h1", "fleet-a")
         );
         assert!(paired.certificate.contains("BEGIN CERTIFICATE"));
-        let replay = pairing.pair(&request(&token, &csr), BEARER, "h1", Instant::now(), now);
+        let replay = pairing.pair(
+            &request(&token, &csr),
+            BEARER,
+            "h1",
+            PEER,
+            Instant::now(),
+            now,
+        );
         assert_eq!(replay, Err(Refusal::Token));
     }
 
@@ -413,7 +492,14 @@ mod tests {
         let issued = now_ms();
         let (token, expires) = issue(&state, issued).unwrap();
         let (csr, _) = testing::csr("x");
-        let late = pairing.pair(&request(&token, &csr), BEARER, "h", Instant::now(), expires);
+        let late = pairing.pair(
+            &request(&token, &csr),
+            BEARER,
+            "h",
+            PEER,
+            Instant::now(),
+            expires,
+        );
         assert_eq!(late, Err(Refusal::Token));
     }
 
@@ -442,8 +528,14 @@ mod tests {
             )
         };
         for bad in ["not pem", tampered.as_str()] {
-            let refused =
-                pairing.pair(&request(&token, bad), BEARER, "h", Instant::now(), now_ms());
+            let refused = pairing.pair(
+                &request(&token, bad),
+                BEARER,
+                "h",
+                PEER,
+                Instant::now(),
+                now_ms(),
+            );
             assert!(matches!(refused, Err(Refusal::Invalid(_))), "{refused:?}");
         }
         let named = PairRequest {
@@ -451,7 +543,7 @@ mod tests {
             ..request(&token, &csr)
         };
         assert!(matches!(
-            pairing.pair(&named, BEARER, "h", Instant::now(), now_ms()),
+            pairing.pair(&named, BEARER, "h", PEER, Instant::now(), now_ms()),
             Err(Refusal::Invalid(_))
         ));
         assert!(
@@ -460,6 +552,7 @@ mod tests {
                     &request(&token, &csr),
                     BEARER,
                     "h",
+                    PEER,
                     Instant::now(),
                     now_ms()
                 )
@@ -468,24 +561,139 @@ mod tests {
     }
 
     #[test]
-    fn repeated_wrong_tokens_lock_pairing_for_a_minute() {
+    fn wrong_tokens_are_limited_per_peer_and_never_block_a_valid_one() {
         let (_home, _files, state, pairing) = host();
         let (token, _) = issue(&state, now_ms()).unwrap();
         let (csr, _) = testing::csr("x");
         let start = Instant::now();
+        let guess =
+            |peer, at| pairing.pair(&request("guess", &csr), BEARER, "h", peer, at, now_ms());
         for _ in 0..MAX_FAILURES {
-            assert_eq!(
-                pairing.pair(&request("guess", &csr), BEARER, "h", start, now_ms()),
-                Err(Refusal::Token)
-            );
+            assert_eq!(guess(PEER, start), Err(Refusal::Token));
         }
-        let locked = pairing.pair(&request(&token, &csr), BEARER, "h", start, now_ms());
-        assert_eq!(locked, Err(Refusal::Locked(FAILURE_WINDOW)));
-        let later = start + FAILURE_WINDOW;
+        assert_eq!(guess(PEER, start), Err(Refusal::Locked(FAILURE_WINDOW)));
+        let other = Some(IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 1)));
+        assert_eq!(guess(other, start), Err(Refusal::Token));
         assert!(
             pairing
-                .pair(&request(&token, &csr), BEARER, "h", later, now_ms())
-                .is_ok()
+                .pair(&request(&token, &csr), BEARER, "h", PEER, start, now_ms())
+                .is_ok(),
+            "a locked-out peer with a valid token still pairs"
+        );
+        assert_eq!(guess(PEER, start + FAILURE_WINDOW), Err(Refusal::Token));
+    }
+
+    #[test]
+    fn an_ipv6_peer_is_limited_by_its_slash_64() {
+        let mut failures = Failures::default();
+        let start = Instant::now();
+        let address = |last| {
+            Some(IpAddr::V6(Ipv6Addr::new(
+                0x2001, 0xdb8, 1, 2, 0, 0, 0, last,
+            )))
+        };
+        for last in (0..).take(MAX_FAILURES) {
+            assert_eq!(failures.refuse(peer_key(address(last)), start), None);
+        }
+        assert!(failures.refuse(peer_key(address(999)), start).is_some());
+        let elsewhere = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 3, 0, 0, 0, 1)));
+        assert_eq!(failures.refuse(peer_key(elsewhere), start), None);
+    }
+
+    #[test]
+    fn the_failure_table_stays_bounded() {
+        let mut failures = Failures::default();
+        let start = Instant::now();
+        let peer = |index: u32| Some(IpAddr::V4(std::net::Ipv4Addr::from(index)));
+        for index in (0..).take(MAX_PEERS) {
+            assert_eq!(failures.refuse(peer(index), start), None);
+        }
+        assert!(failures.refuse(peer(u32::MAX), start).is_some());
+        assert_eq!(
+            failures.refuse(peer(u32::MAX), start + FAILURE_WINDOW),
+            None
+        );
+        assert!(failures.0.len() <= PRUNE_PEERS);
+    }
+
+    #[test]
+    fn a_hostile_csr_gets_only_a_client_certificate() {
+        use x509_parser::{extensions::ParsedExtension, oid_registry, pem::parse_x509_pem};
+        let (_home, files, state, pairing) = host();
+        let (token, _) = issue(&state, now_ms()).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut params =
+            CertificateParams::new(vec!["evil.example".to_string(), "10.0.0.1".to_string()])
+                .unwrap();
+        params.distinguished_name.push(DnType::CommonName, "root");
+        params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::CodeSigning,
+            ExtendedKeyUsagePurpose::Any,
+        ];
+        let csr = params.serialize_request(&key).unwrap().pem().unwrap();
+        let parsed = CertificateSigningRequestParams::from_pem(&csr).unwrap();
+        assert!(
+            matches!(parsed.params.is_ca, IsCa::Ca(_)),
+            "the CSR asks for a CA"
+        );
+        let paired = pairing
+            .pair(
+                &request(&token, &csr),
+                BEARER,
+                "h",
+                PEER,
+                Instant::now(),
+                now_ms(),
+            )
+            .unwrap();
+        let (_, pem) = parse_x509_pem(paired.certificate.as_bytes()).unwrap();
+        let cert = pem.parse_x509().unwrap();
+        assert_eq!(
+            cert.subject()
+                .iter_common_name()
+                .next()
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            "fleet-a"
+        );
+        let ca_pem = std::fs::read_to_string(files.client_ca()).unwrap();
+        let (_, ca) = parse_x509_pem(ca_pem.as_bytes()).unwrap();
+        assert_eq!(cert.issuer(), ca.parse_x509().unwrap().subject());
+        let mut seen = Vec::new();
+        for extension in cert.extensions() {
+            seen.push(extension.oid.to_id_string());
+            match extension.parsed_extension() {
+                ParsedExtension::BasicConstraints(constraints) => assert!(!constraints.ca),
+                ParsedExtension::KeyUsage(usage) => {
+                    assert!(usage.digital_signature());
+                    assert!(!usage.key_cert_sign() && !usage.crl_sign());
+                }
+                ParsedExtension::ExtendedKeyUsage(usage) => {
+                    assert!(usage.client_auth);
+                    assert!(!usage.server_auth && !usage.code_signing && !usage.any);
+                    assert!(usage.other.is_empty());
+                }
+                ParsedExtension::SubjectAlternativeName(_) => panic!("the CSR's SANs were copied"),
+                ParsedExtension::AuthorityKeyIdentifier(_)
+                | ParsedExtension::SubjectKeyIdentifier(_) => {}
+                other => panic!("unexpected extension {other:?}"),
+            }
+        }
+        assert!(
+            seen.contains(&oid_registry::OID_X509_EXT_BASIC_CONSTRAINTS.to_id_string()),
+            "{seen:?}"
+        );
+        assert!(
+            seen.contains(&oid_registry::OID_X509_EXT_EXTENDED_KEY_USAGE.to_id_string()),
+            "{seen:?}"
         );
     }
 
@@ -493,7 +701,7 @@ mod tests {
     fn concurrent_redemptions_of_one_token_pair_once() {
         let (_home, _files, state, pairing) = host();
         let (token, _) = issue(&state, now_ms()).unwrap();
-        let pairing = std::sync::Arc::new(pairing);
+        let pairing = Arc::new(pairing);
         let results: Vec<_> = (0..8)
             .map(|_| {
                 let (pairing, token) = (pairing.clone(), token.clone());
@@ -504,6 +712,7 @@ mod tests {
                             &request(&token, &csr),
                             BEARER,
                             "h",
+                            PEER,
                             Instant::now(),
                             now_ms(),
                         )
@@ -526,6 +735,7 @@ mod tests {
                 &request(&token, &csr),
                 BEARER,
                 "h",
+                PEER,
                 Instant::now(),
                 now_ms()
             ),
@@ -554,6 +764,7 @@ mod listener_tests {
         preview: SocketAddr,
         socket: PathBuf,
         service: Arc<crate::service::Service>,
+        tls: Arc<crate::tls::Tls>,
     }
 
     async fn running_host() -> Host {
@@ -574,15 +785,17 @@ mod listener_tests {
             home.path(),
         )
         .unwrap();
-        let listening = crate::listen::prepare(network)
-            .unwrap()
-            .bind()
-            .await
-            .unwrap();
+        let prepared = crate::listen::prepare(network).unwrap();
+        let tls = prepared.tls().unwrap();
+        let listening = prepared.bind().await.unwrap();
         assert!(listening.pairing);
         assert_eq!(listening.tls, Some("mutual"));
         let [api, preview] = listening.addresses().map(Option::unwrap);
-        service.set_pairing(Pairing::new(files.clone(), home.path().join("state")));
+        service.set_pairing(Pairing::new(
+            files.clone(),
+            home.path().join("state"),
+            tls.clone(),
+        ));
         let _serving = listening.serve(
             Arc::new(crate::http::Api {
                 service: service.clone(),
@@ -598,14 +811,20 @@ mod listener_tests {
             preview,
             socket,
             service,
+            tls,
         }
     }
 
     impl Host {
         fn client(&self, identity: Option<(&str, &str)>) -> Arc<ClientConfig> {
+            let served = std::fs::read_to_string(self.files.server_cert()).unwrap();
+            Self::trusting(&served, identity)
+        }
+
+        fn trusting(served: &str, identity: Option<(&str, &str)>) -> Arc<ClientConfig> {
             let mut roots = RootCertStore::empty();
             roots
-                .add(CertificateDer::from_pem_file(self.files.server_cert()).unwrap())
+                .add(CertificateDer::from_pem_slice(served.as_bytes()).unwrap())
                 .unwrap();
             let builder = ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
@@ -922,42 +1141,79 @@ mod listener_tests {
         );
     }
 
-    #[tokio::test]
-    async fn failed_pairing_attempts_are_limited_and_the_socket_is_not_gated() {
-        let host = running_host().await;
-        let code = host.code();
-        let (csr, _) = testing::csr("x");
-        for _ in 0..MAX_FAILURES {
-            let reply = call(
-                host.api,
-                host.client(None),
-                "POST",
-                "/v1/pair",
-                &pair_body("guess", &csr),
-                &[],
-            )
-            .await
-            .unwrap();
-            assert_eq!(reply.status, 403);
-        }
-        let locked = call(
+    async fn pair_with(host: &Host, token: &str) -> (Reply, String) {
+        pair_trusting(
+            host,
+            &std::fs::read_to_string(host.files.server_cert()).unwrap(),
+            token,
+        )
+        .await
+    }
+
+    async fn pair_trusting(host: &Host, served: &str, token: &str) -> (Reply, String) {
+        let (csr, key) = testing::csr("fleet");
+        let reply = call(
             host.api,
-            host.client(None),
+            Host::trusting(served, None),
             "POST",
             "/v1/pair",
-            &pair_body(&code.pairing_token, &csr),
+            &pair_body(token, &csr),
             &[],
         )
         .await
         .unwrap();
-        assert_eq!(
-            (locked.status, locked.body["error"].as_str()),
-            (429, Some("rate_limited"))
-        );
-        let wait: u64 = locked.retry_after.unwrap().parse().unwrap();
-        assert!((1..=60).contains(&wait), "{wait}");
+        (reply, key.serialize_pem())
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_wrong_tokens_never_blocks_a_valid_one() {
+        let host = running_host().await;
+        let code = host.code();
+        for attempt in 0..20 {
+            let (reply, _) = pair_with(&host, "guess").await;
+            if attempt < MAX_FAILURES {
+                assert_eq!(reply.status, 403, "{}", reply.body);
+            } else {
+                assert_eq!(
+                    (reply.status, reply.body["error"].as_str()),
+                    (429, Some("rate_limited"))
+                );
+                let wait: u64 = reply.retry_after.unwrap().parse().unwrap();
+                assert!((1..=60).contains(&wait), "{wait}");
+            }
+        }
+        let (paired, _) = pair_with(&host, &code.pairing_token).await;
+        assert_eq!(paired.status, 200, "{}", paired.body);
         let socket = tokio::net::UnixStream::connect(&host.socket).await.unwrap();
         let images = send(socket, "GET", "/v1/images", "", &[BEARER])
+            .await
+            .unwrap();
+        assert_eq!(images.status, 200);
+    }
+
+    #[tokio::test]
+    async fn a_client_ca_replaced_on_disk_is_not_used_until_kumobad_loads_it() {
+        let host = running_host().await;
+        let served = std::fs::read_to_string(host.files.server_cert()).unwrap();
+        crate::host_tls::init(&host.files, &["localhost".into()], &[], true).unwrap();
+        let code = host.code();
+        let (stale, _) = pair_trusting(&host, &served, &code.pairing_token).await;
+        assert_eq!(stale.status, 503, "{}", stale.body);
+        assert!(
+            stale.body["message"].as_str().unwrap().contains("SIGHUP"),
+            "{}",
+            stale.body
+        );
+        host.tls.reload().unwrap();
+        let (paired, key) = pair_with(&host, &code.pairing_token).await;
+        assert_eq!(
+            paired.status, 200,
+            "the refused attempt spent the token: {}",
+            paired.body
+        );
+        let certificate = paired.body["certificate"].as_str().unwrap().to_string();
+        let identified = host.client(Some((&certificate, &key)));
+        let images = call(host.api, identified, "GET", "/v1/images", "", &[BEARER])
             .await
             .unwrap();
         assert_eq!(images.status, 200);

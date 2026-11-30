@@ -146,7 +146,7 @@ pub fn authorized(request: &Request<Incoming>, tokens: &crate::tokens::Tokens) -
 pub enum Listener {
     Api,
     Browser,
-    Pairing,
+    Pairing(Option<std::net::IpAddr>),
 }
 
 const PAIR_LIMIT: usize = 16 * 1024;
@@ -160,6 +160,7 @@ async fn pair(
     request: Request<Incoming>,
     service: Arc<Service>,
     tokens: Arc<crate::tokens::Tokens>,
+    peer: crate::pairing::Peer,
 ) -> Response<Body> {
     use crate::pairing::Refusal;
     let Some(pairing) = service.pairing() else {
@@ -186,6 +187,7 @@ async fn pair(
             &body,
             &token,
             &host_id,
+            peer,
             std::time::Instant::now(),
             crate::service::now_ms(),
         )
@@ -230,6 +232,18 @@ async fn pair(
             )
         }
         Err(Refusal::Invalid(message)) => pair_refused(400, "invalid_request", message),
+        Err(Refusal::Stale) => {
+            crate::stderr::line(json!({
+                "type": "kumobad",
+                "event": "pair_refused",
+                "reason": "the client CA on disk is not the one kumobad has loaded",
+            }));
+            pair_refused(
+                503,
+                "unavailable",
+                "the host's client CA was replaced on disk but kumobad has not loaded it yet: send kumobad SIGHUP, then pair again with the same code",
+            )
+        }
         Err(Refusal::Internal(message)) => {
             crate::stderr::line(json!({
                 "type": "kumobad",
@@ -273,14 +287,18 @@ pub async fn handle(
     listener: Listener,
 ) -> Result<Response<Body>, Infallible> {
     let pairing = request.method() == hyper::Method::POST && request.uri().path() == "/v1/pair";
-    if listener == Listener::Pairing && !pairing {
+    if matches!(listener, Listener::Pairing(_)) && !pairing {
         return Ok(closing(json_response(
             403,
             json!({"error": "forbidden", "message": "this connection has no client certificate, so it may only call POST /v1/pair"}),
         )));
     }
     if pairing && listener != Listener::Browser {
-        return Ok(closing(pair(request, service, tokens).await));
+        let peer = match listener {
+            Listener::Pairing(peer) => peer,
+            Listener::Api | Listener::Browser => None,
+        };
+        return Ok(closing(pair(request, service, tokens, peer).await));
     }
     if request.uri().path() == "/healthz" {
         return Ok(closing(json_response(200, json!({"ok": true}))));

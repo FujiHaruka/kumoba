@@ -52,6 +52,7 @@ pub struct Acceptors {
     pub preview: TlsAcceptor,
     pub mutual: bool,
     pub pairing: bool,
+    pub client_ca: Arc<Vec<CertificateDer<'static>>>,
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -113,23 +114,25 @@ fn config(
 
 pub fn load(files: &TlsFiles) -> Result<Acceptors, String> {
     let prefix = files.prefix;
-    let client_ca = match &files.client_ca {
+    let (client_ca, loaded) = match &files.client_ca {
         Some(path) => {
+            let loaded = certificates(path, &format!("{prefix}_TLS_CLIENT_CA"))?;
             let mut roots = RootCertStore::empty();
-            for certificate in certificates(path, &format!("{prefix}_TLS_CLIENT_CA"))? {
-                roots.add(certificate).map_err(|error| {
+            for certificate in &loaded {
+                roots.add(certificate.clone()).map_err(|error| {
                     format!("invalid {prefix}_TLS_CLIENT_CA {}: {error}", path.display())
                 })?;
             }
-            Some(roots)
+            (Some(roots), loaded)
         }
-        None => None,
+        None => (None, Vec::new()),
     };
     Ok(Acceptors {
         api: TlsAcceptor::from(config(files, client_ca.as_ref(), files.pairing)?),
         preview: TlsAcceptor::from(config(files, None, false)?),
         mutual: client_ca.is_some(),
         pairing: files.pairing && client_ca.is_some(),
+        client_ca: Arc::new(loaded),
     })
 }
 

@@ -517,10 +517,11 @@ async fn run() -> Result<(), String> {
     )
     .await
     .map_err(|error| error.to_string())?;
-    if pairs {
+    if pairs && let Some(tls) = tls.clone() {
         service.set_pairing(pairing::Pairing::new(
             host_tls::HostFiles::in_home(&options.home),
             options.state_dir.clone(),
+            tls,
         ));
     }
     let tokens = Arc::new(options.tokens);
