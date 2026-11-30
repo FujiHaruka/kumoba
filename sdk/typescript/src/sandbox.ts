@@ -14,6 +14,7 @@ import type {
   SandboxInfo,
   SandboxState,
   Secret,
+  StopOptions,
   UpdateOptions,
 } from "./types.js";
 
@@ -98,9 +99,11 @@ export class Sandbox implements AsyncDisposable {
   }
 
   /** Shut the VM down; its disk is kept and `start()` resumes from it. */
-  async stop(options: CallOptions = {}): Promise<void> {
+  async stop(options: StopOptions = {}): Promise<void> {
     this.current = toInfo(
-      await withDeadline(options, (signal) => this.context.api.stop(this.id, signal))
+      await withDeadline(options, (signal) =>
+        this.context.api.stop(this.id, { signal, ifIdleForMs: options.ifIdleForMs })
+      )
     );
   }
 

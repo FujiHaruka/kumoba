@@ -214,6 +214,15 @@ export function toInfo(summary: Summary): SandboxInfo {
   };
 }
 
+function wholeNumber(name: string, value: number): string {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new KumobaError(`${name} must be a whole number of 0 or more, got ${String(value)}`, {
+      code: "invalid_request",
+    });
+  }
+  return String(value);
+}
+
 function sandboxPath(id: string, suffix = "", query?: URLSearchParams): string {
   const base = `/v1/sandboxes/${encodeURIComponent(id)}${suffix}`;
   return query ? `${base}?${query.toString()}` : base;
@@ -278,22 +287,11 @@ export class Api {
     if (idle) {
       query.set("idle", "true");
       if (idle.idleForMs !== undefined) {
-        if (!Number.isSafeInteger(idle.idleForMs) || idle.idleForMs < 0) {
-          throw new KumobaError(
-            `idleForMs must be a whole number of 0 or more, got ${String(idle.idleForMs)}`,
-            { code: "invalid_request" }
-          );
-        }
-        query.set("idleForMs", String(idle.idleForMs));
+        query.set("idleForMs", wholeNumber("idleForMs", idle.idleForMs));
       }
     }
     if (limit !== undefined) {
-      if (!Number.isSafeInteger(limit) || limit < 0) {
-        throw new KumobaError(`limit must be a whole number of 0 or more, got ${String(limit)}`, {
-          code: "invalid_request",
-        });
-      }
-      query.set("limit", String(limit));
+      query.set("limit", wholeNumber("limit", limit));
     }
     for (const [key, value] of Object.entries(labels)) {
       if (key === "" || key.includes(":")) {
@@ -332,10 +330,20 @@ export class Api {
     });
   }
 
-  async stop(id: string, signal?: AbortSignal): Promise<Summary> {
+  async stop(
+    id: string,
+    {
+      signal,
+      ifIdleForMs,
+    }: { signal?: AbortSignal | undefined; ifIdleForMs?: number | undefined } = {}
+  ): Promise<Summary> {
+    const query =
+      ifIdleForMs === undefined
+        ? undefined
+        : new URLSearchParams({ ifIdleForMs: wholeNumber("ifIdleForMs", ifIdleForMs) });
     return this.http.json(summarySchema, {
       method: "POST",
-      path: sandboxPath(id, "/stop"),
+      path: sandboxPath(id, "/stop", query),
       signal,
     });
   }

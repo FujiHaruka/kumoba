@@ -12,6 +12,7 @@ export type KumobaErrorCode =
   | "exceeds_host_memory"
   | "host_unavailable"
   | "draining"
+  | "not_idle"
   | "guest_error"
   | "internal"
   | "bad_gateway"

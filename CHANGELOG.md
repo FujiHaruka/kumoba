@@ -4,8 +4,11 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+Upgrade notes: in the TypeScript SDK the low-level `Api.stop(id, signal)` is now `Api.stop(id, { signal, ifIdleForMs })`; `sandbox.stop()` is unchanged.
+
 ### Added
 
+- `POST /v1/sandboxes/{id}/stop?ifIdleForMs=n` (`kumoba stop <id> --if-idle-for-ms n`, `sandbox.stop({ ifIdleForMs })` in the TypeScript SDK) stops a sandbox only if it has no open operation and no activity for `n` ms when the stop takes it, the test of `?idle=true` and auto-stop, and otherwise answers 409 with the new error code `not_idle` and leaves it running. A client freeing a slot no longer cuts off a command, transfer or preview that began after it listed the idle sandboxes.
 - A sandbox allowlist takes IPv4 and IPv6 addresses and CIDR ranges (`203.0.113.7`, `10.20.0.0/16`, `2001:db8::/32`) and a port on any entry (`git.example.com:7999`, `*.example.com:8443`, `10.20.0.0/16:8443`, `[2001:db8::7]:8443`); an entry without a port still means 80 and 443. Address entries match connections the guest makes to an IP address; a name is matched only by name entries, so kumobad still looks up only names the allowlist lists. Private addresses and every IPv6 address stay blocked unless `KUMOBAD_ALLOW_PRIVATE_HOSTS` opens them, and link-local, metadata and the host's own addresses always do, so an entry like `0.0.0.0/0` reaches public IPv4 addresses only. A bad entry is 400 `invalid_request` naming it, and the access log records the address as the host for these connections. Rust crate: `HttpConnectPolicy::allowlist` parses these entries.
 - `KUMOBAD_ALLOW_PRIVATE_HOSTS` takes IPv6 ranges and a port on an entry (`10.20.0.0/16:5432`, `git.corp.example:7999`, `[2600:1f18:abcd::/56]:*`).
 - Every log line kumobad and `kumobad fleet` write to stderr has a `level`: `error` when kumobad failed to do something, `warn` when it carries on but something needs a look (such as `token_file_readable`, `max_running_short_of_memory` and `tls_refused`), and `info` for routine lines such as `ready`, `drain` and `auto_stop`. A line with an `error` is never `info`. A supervisor can now tell a failure from routine output. See "Log lines" in the configuration guide.
@@ -14,6 +17,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
+- TypeScript SDK: `Api.stop` takes its `signal` in an options object, beside `ifIdleForMs`.
 - Rust crate: `RuntimeConfig` has a new public field, `memory_budget_mib` (`None` keeps the old behaviour), so struct literals must set it, while `RuntimeConfig::new` sets it for you; `Capacity` is now `#[non_exhaustive]` and has `memory_mib_in_use` and `memory_mib_budget`; `Error` has `ExceedsHostMemory`.
 - Rust crate: `Sandbox::start_reserved` refuses, with `InvalidInput`, a reservation made for the other kind of sandbox (macOS or Linux) or for less memory than the sandbox has, so the memory it holds always covers the sandbox.
 - `GET /metrics` serves Prometheus metrics with the bearer token, on the listeners the API already has: running and maximum slots, running and stopped sandboxes, open operations and previews, drain state and free disk in the state directory; counters of creates, starts, stops by reason (crashes included), deletes, 429 `capacity` refusals, boot failures and boots abandoned by a client; and histograms of boot time and disk copy time. No metric names a sandbox. Under `kumobad fleet`, `/metrics` relays every reachable host's metrics with a `host` label, leaving out any host whose answer is not valid Prometheus text, and adds each host's state, drain, running slots and whether its metrics could be read, so one scrape of the fleet graphs every host. See "Metrics" in the HTTP API docs.

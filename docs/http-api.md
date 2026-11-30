@@ -21,6 +21,7 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 408 | `request_timeout` | The request body did not arrive in time: 30 s for a JSON or preview body, and an upload that sends nothing for 60 s |
 | 409 | `conflict` | The sandbox is in the wrong state for the call: not started, busy with another operation, or started when its network is changed |
 | 409 | `draining` | The host is [draining](#drain): it creates no sandboxes, and with `strict` starts no stopped ones |
+| 409 | `not_idle` | A [stop with `ifIdleForMs`](#start-and-stop) found the sandbox in use or recently active, and left it running |
 | 413 | `request_too_large` | The request body is over its limit: 1 MiB for a JSON body, 10 MiB for a preview |
 | 422 | `exceeds_host_memory` | With `KUMOBAD_ADMIT_BY_MEMORY=1`, the sandbox asks for more memory than the host's whole memory budget, so it can never run there. The message names the budget. Retrying does not help; ask for less memory or use a bigger host |
 | 422 | `guest_error` | The command or file operation failed inside the VM, or the image lacks what the call needs, such as a desktop or shell support |
@@ -170,6 +171,7 @@ Returns a summary, `"state": "started"` with `start` and `"stopped"` without:
 
 - `POST /v1/sandboxes/{id}/start` → summary with `"state": "started"`. Boots the VM and waits for the guest agent. With no running slot free it answers 429 `capacity` at once. While it boots, listing and getting the sandbox answer at once with `"state": "stopped"`; it reads `started` once the boot completes. Stopping or deleting it, or running a command in it, waits for the boot to finish first.
 - `POST /v1/sandboxes/{id}/stop` → summary with `"state": "stopped"`. The disk is kept.
+- `POST /v1/sandboxes/{id}/stop?ifIdleForMs=600000` stops the sandbox only if it is still idle when the stop takes it: no open operation and no activity for at least `ifIdleForMs` milliseconds, the test `GET /v1/sandboxes?idle=true` and auto-stop use. Otherwise it answers 409 `not_idle` and leaves the sandbox running. A command, shell, file transfer, preview or live view counts from the moment it takes the sandbox, so a stop taken after it never cuts it off, even with `ifIdleForMs=0`; one that asks for the sandbox after the stop waits for it and finds the sandbox stopped. Use it to free a slot without the race between an idle listing and a plain stop. A sandbox that is already stopped answers 200 as with a plain stop. A kumobad from 0.10 or earlier answers 400 `invalid_request` for the parameter.
 
 Every exec, file or preview call counts as activity for auto-stop.
 
