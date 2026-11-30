@@ -380,6 +380,8 @@ Environment, all optional:
                         in MiB (default 2048)
   KUMOBAD_SANDBOX_MEMORY_MIB   sandbox size auto divides by, in MiB (default 4096, the
                         size a create gets when it names none)
+  KUMOBAD_MIN_FREE_DISK_MIB  free disk in MiB a create must leave in the state directory's
+                        filesystem, or it answers 507 disk_full before copying (default 1024)
   KUMOBAD_ADMIT_BY_MEMORY  1 also admits sandboxes by the memory they ask for: a start
                         waits or answers 429 while the running ones' memory plus its own
                         would pass the host's memory less KUMOBAD_RESERVED_MEMORY_MIB

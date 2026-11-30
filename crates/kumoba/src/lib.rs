@@ -11,7 +11,7 @@ pub use platform::HostPlatform;
 mod desktop;
 mod disk_copy;
 mod disk_space;
-pub use disk_space::{DiskSpace, disk_space};
+pub use disk_space::{DiskClaim, DiskSpace, disk_space};
 mod egress;
 pub use egress::{AccessDecision, AccessRecord, EgressConfig, PrivateAllow, UpstreamProxy};
 mod execution;

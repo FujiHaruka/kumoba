@@ -3,6 +3,7 @@ use std::{ffi::OsString, ops::RangeInclusive, path::Path};
 
 const DEFAULT_MAX_RUNNING: usize = 4;
 const DEFAULT_RESERVED_MIB: u64 = 2048;
+const DEFAULT_MIN_FREE_DISK_MIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -119,7 +120,12 @@ fn reserved_mib(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<u64, Strin
 }
 
 pub fn min_free_disk_bytes(lookup: impl Fn(&str) -> Option<OsString>) -> Result<u64, String> {
-    let mib = mib(&lookup, "KUMOBAD_MIN_FREE_DISK_MIB", 0, 0..=u64::MAX >> 20)?;
+    let mib = mib(
+        &lookup,
+        "KUMOBAD_MIN_FREE_DISK_MIB",
+        DEFAULT_MIN_FREE_DISK_MIB,
+        0..=u64::MAX >> 20,
+    )?;
     Ok(mib << 20)
 }
 
@@ -680,7 +686,11 @@ mod tests {
 
     #[test]
     fn the_minimum_free_disk_is_a_size_in_mib() {
-        assert_eq!(min_free_disk_bytes(env(&[])), Ok(0));
+        assert_eq!(min_free_disk_bytes(env(&[])), Ok(1 << 30));
+        assert_eq!(
+            min_free_disk_bytes(env(&[("KUMOBAD_MIN_FREE_DISK_MIB", "0")])),
+            Ok(0)
+        );
         assert_eq!(
             min_free_disk_bytes(env(&[("KUMOBAD_MIN_FREE_DISK_MIB", "2048")])),
             Ok(2 << 30)

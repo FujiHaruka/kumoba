@@ -228,6 +228,10 @@ impl Runtime {
         self.inner.disk.min_free_bytes()
     }
 
+    pub fn claim_disk(&self, bytes: u64) -> Result<crate::DiskClaim> {
+        self.inner.disk.claim(bytes)
+    }
+
     pub fn capacity(&self) -> Capacity {
         let usage = self.inner.admission.usage();
         Capacity {
@@ -287,7 +291,7 @@ impl Runtime {
             } else {
                 vec![source.clone()]
             };
-            let _claim = inner.disk.claim(crate::disk_copy::bytes_needed(
+            let claim = inner.disk.claim(crate::disk_copy::bytes_needed(
                 &sources,
                 &parent,
                 inner.clones,
@@ -296,6 +300,7 @@ impl Runtime {
                 .prefix(".creating-")
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir_in(&parent)?;
+            claim.writing_into(staging.path());
             if machine {
                 for name in MACHINE_FILES {
                     copy(&source.join(name), &staging.path().join(name))?;
@@ -322,6 +327,7 @@ impl Runtime {
             save_manifest(staging.path(), &manifest)?;
             let directory = parent.join(id.to_string());
             std::fs::rename(staging.path(), &directory)?;
+            drop(claim);
             File::open(&parent)?.sync_all()?;
             let lock = locked(&directory.join("disk.lock"))?;
             Ok(Sandbox::new(inner, directory, manifest, lock))
@@ -439,7 +445,7 @@ pub(crate) fn snapshot(
     config: SandboxConfig,
 ) -> Result<Snapshot> {
     let parent = inner.config.state_dir.join("snapshots");
-    let _claim = inner.disk.claim(crate::disk_copy::bytes_needed(
+    let claim = inner.disk.claim(crate::disk_copy::bytes_needed(
         &[source.to_path_buf()],
         &parent,
         inner.clones,
@@ -448,6 +454,7 @@ pub(crate) fn snapshot(
         .prefix(".creating-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(&parent)?;
+    claim.writing_into(temp.path());
     let target = temp.path().join("root.raw");
     crate::disk_copy::copy_disk(source, &target)?;
     File::open(&target)?.sync_all()?;
@@ -469,6 +476,7 @@ pub(crate) fn snapshot(
     File::open(&target)?.sync_all()?;
     File::open(temp.path())?.sync_all()?;
     std::fs::rename(temp.path(), &directory)?;
+    drop(claim);
     File::open(parent)?.sync_all()?;
     Ok(Snapshot { directory })
 }

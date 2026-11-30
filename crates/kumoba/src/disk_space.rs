@@ -1,5 +1,6 @@
 use crate::{Error, Result};
 use std::{
+    collections::HashMap,
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -41,26 +42,52 @@ pub(crate) fn directory_bytes(directory: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
+struct Pending {
+    bytes: u64,
+    directory: Option<PathBuf>,
+}
+
+impl Pending {
+    fn remaining(&self) -> u64 {
+        let written = self
+            .directory
+            .as_deref()
+            .and_then(|directory| directory_bytes(directory).ok())
+            .unwrap_or(0);
+        self.bytes.saturating_sub(written)
+    }
+}
+
 pub(crate) struct DiskGuard {
     directory: PathBuf,
     min_free_bytes: u64,
-    pending: Mutex<u64>,
+    pending: Mutex<(u64, HashMap<u64, Pending>)>,
     measure: fn(&Path) -> io::Result<DiskSpace>,
 }
 
-pub(crate) struct DiskClaim {
+#[must_use = "a disk claim counts its bytes as taken until it is dropped"]
+pub struct DiskClaim {
     guard: Arc<DiskGuard>,
-    bytes: u64,
+    id: u64,
+}
+
+impl DiskClaim {
+    pub fn writing_into(&self, directory: &Path) {
+        if let Some(pending) = self.guard.pending().1.get_mut(&self.id) {
+            pending.directory = Some(directory.to_path_buf());
+        }
+    }
+}
+
+impl std::fmt::Debug for DiskClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskClaim").field("id", &self.id).finish()
+    }
 }
 
 impl Drop for DiskClaim {
     fn drop(&mut self) {
-        let mut pending = self
-            .guard
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *pending -= self.bytes;
+        self.guard.pending().1.remove(&self.id);
     }
 }
 
@@ -77,9 +104,13 @@ impl DiskGuard {
         Arc::new(Self {
             directory,
             min_free_bytes,
-            pending: Mutex::new(0),
+            pending: Mutex::new((0, HashMap::new())),
             measure,
         })
+    }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, (u64, HashMap<u64, Pending>)> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn min_free_bytes(&self) -> u64 {
@@ -91,8 +122,9 @@ impl DiskGuard {
     }
 
     pub fn claim(self: &Arc<Self>, bytes: u64) -> Result<DiskClaim> {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        let free_bytes = self.space()?.free_bytes.saturating_sub(*pending);
+        let mut pending = self.pending();
+        let still_to_write: u64 = pending.1.values().map(Pending::remaining).sum();
+        let free_bytes = self.space()?.free_bytes.saturating_sub(still_to_write);
         if free_bytes < bytes.saturating_add(self.min_free_bytes) {
             return Err(Error::DiskFull {
                 needed_bytes: bytes,
@@ -100,10 +132,18 @@ impl DiskGuard {
                 min_free_bytes: self.min_free_bytes,
             });
         }
-        *pending += bytes;
+        let id = pending.0;
+        pending.0 += 1;
+        pending.1.insert(
+            id,
+            Pending {
+                bytes,
+                directory: None,
+            },
+        );
         Ok(DiskClaim {
             guard: self.clone(),
-            bytes,
+            id,
         })
     }
 }
@@ -138,6 +178,23 @@ mod tests {
         drop((first, second));
         assert!(guard.claim(8 * GIB).is_ok());
         assert!(guard.claim(8 * GIB + 1).is_err());
+    }
+
+    #[test]
+    fn a_copy_in_progress_counts_only_what_it_has_still_to_write() {
+        let guard = DiskGuard::measured_by(PathBuf::from("/"), 0, ten_gib_free);
+        let first = guard.claim(6 * GIB).unwrap();
+        assert!(guard.claim(4 * GIB + (4 << 20)).is_err());
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(staging.path().join("root.raw"), vec![1u8; 8 << 20]).unwrap();
+        first.writing_into(staging.path());
+        let second = guard.claim(4 * GIB + (4 << 20)).unwrap();
+        drop(first);
+        assert!(guard.claim(6 * GIB - (8 << 20)).is_ok());
+        drop(second);
+        let gone = guard.claim(10 * GIB).unwrap();
+        gone.writing_into(&staging.path().join("missing"));
+        assert!(guard.claim(1).is_err());
     }
 
     #[test]
