@@ -554,10 +554,19 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             ))
         }
         Operation::Delete => {
-            detached(
-                service,
-                move |service| async move { service.delete(&id).await },
-            )
+            let unchanged = optional_param(&query(&request), "ifStoppedAtMs")
+                .map(|value| {
+                    value.parse::<u64>().map_err(|_| {
+                        ApiError::bad_request("invalid ifStoppedAtMs: expected a whole number")
+                    })
+                })
+                .transpose()?;
+            detached(service, move |service| async move {
+                match unchanged {
+                    Some(stopped_at_ms) => service.delete_unchanged(&id, stopped_at_ms).await,
+                    None => service.delete(&id).await,
+                }
+            })
             .await?;
             Ok(json_response(200, json!({"deleted": true})))
         }
@@ -643,8 +652,20 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
         }
         Operation::Export => export(service, &id).await,
         Operation::Import => {
-            let summary = service.import(body_reader(request.into_body())).await?;
-            Ok(json_response(200, serde_json::to_value(summary).unwrap()))
+            let moved_from = optional_param(&query(&request), "movedFrom");
+            let (reader, draining) = body_reader(request.into_body());
+            match service.import(reader, moved_from).await {
+                Ok(summary) => Ok(json_response(200, serde_json::to_value(summary).unwrap())),
+                Err(error) => {
+                    let _ = tokio::time::timeout(UPLOAD_IDLE, draining).await;
+                    let mut response = error_response(error);
+                    response.headers_mut().insert(
+                        hyper::header::CONNECTION,
+                        hyper::header::HeaderValue::from_static("close"),
+                    );
+                    Ok(response)
+                }
+            }
         }
         Operation::ListFiles => {
             let params = query(&request);
@@ -1297,13 +1318,16 @@ async fn download(
 pub const ARCHIVE_TYPE: &str = "application/vnd.kumoba.sandbox";
 
 async fn export(service: Arc<Service>, id: &str) -> ApiResult<Response<Body>> {
-    let (mut export, operation) = service.export(id).await?;
+    let (mut export, operation, stopped_at_ms) = service.export(id).await?;
     let length = export.len();
     let (sender, receiver) = mpsc::channel::<std::io::Result<Bytes>>(4);
     tokio::spawn(async move {
         let _operation = operation;
         while let Some(chunk) = export.next().await {
-            if sender.send(chunk).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(UPLOAD_IDLE, sender.send(chunk)).await,
+                Ok(Ok(()))
+            ) {
                 return;
             }
         }
@@ -1314,6 +1338,7 @@ async fn export(service: Arc<Service>, id: &str) -> ApiResult<Response<Body>> {
         .header("content-type", ARCHIVE_TYPE)
         .header("content-length", length)
         .header("x-file-size", length)
+        .header(STOP_MARKER, stopped_at_ms)
         .header(
             "content-disposition",
             format!("attachment; filename=\"{id}.kumoba\""),
@@ -1323,9 +1348,19 @@ async fn export(service: Arc<Service>, id: &str) -> ApiResult<Response<Body>> {
         .expect("static response headers"))
 }
 
-fn body_reader(mut body: Incoming) -> impl tokio::io::AsyncRead + Unpin {
+pub const STOP_MARKER: &str = "kumoba-stopped-at-ms";
+const REFUSED_BODY_DRAIN: u64 = 64 * 1024 * 1024;
+
+fn body_reader(
+    mut body: Incoming,
+) -> (
+    impl tokio::io::AsyncRead + Unpin,
+    tokio::task::JoinHandle<()>,
+) {
     let (sender, receiver) = mpsc::channel::<std::io::Result<Bytes>>(4);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
+        let mut forwarding = true;
+        let mut discarded = 0u64;
         loop {
             let item = match tokio::time::timeout(UPLOAD_IDLE, body.frame()).await {
                 Err(_) => Err(std::io::Error::new(
@@ -1339,13 +1374,29 @@ fn body_reader(mut body: Incoming) -> impl tokio::io::AsyncRead + Unpin {
                     Err(_) => continue,
                 },
             };
+            if !forwarding {
+                match item {
+                    Ok(data) if discarded < REFUSED_BODY_DRAIN => {
+                        discarded += data.len() as u64;
+                        continue;
+                    }
+                    _ => return,
+                }
+            }
             let failed = item.is_err();
-            if sender.send(item).await.is_err() || failed {
+            if failed {
+                let _ = sender.send(item).await;
                 return;
+            }
+            if sender.send(item).await.is_err() {
+                forwarding = false;
             }
         }
     });
-    tokio_util::io::StreamReader::new(ReceiverStream::new(receiver))
+    (
+        tokio_util::io::StreamReader::new(ReceiverStream::new(receiver)),
+        task,
+    )
 }
 
 fn remaining(size: u64, offset: u64) -> usize {
@@ -2514,6 +2565,166 @@ mod tests {
             .unwrap()
     }
 
+    fn reforge(archive: &[u8], change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+        use sha2::Digest;
+        let length =
+            usize::try_from(u32::from_be_bytes(archive[20..24].try_into().unwrap())).unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&archive[24..24 + length]).unwrap();
+        change(&mut manifest["host"]);
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut forged = archive[..20].to_vec();
+        forged.extend_from_slice(&u32::try_from(manifest.len()).unwrap().to_be_bytes());
+        forged.extend_from_slice(&manifest);
+        forged.extend_from_slice(&archive[24 + length..archive.len() - 32]);
+        let digest = sha2::Sha256::digest(&forged);
+        forged.extend_from_slice(&digest);
+        forged
+    }
+
+    async fn export_bytes(service: &crate::service::Service, id: &str) -> (Vec<u8>, u64) {
+        let (mut export, _operation, marker) = service.export(id).await.unwrap();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = export.next().await {
+            bytes.extend_from_slice(&chunk.unwrap());
+        }
+        (bytes, marker)
+    }
+
+    #[tokio::test]
+    async fn an_import_keeps_the_clocks_and_refuses_forged_settings() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let created = service
+            .create(
+                serde_json::from_str(r#"{"image":"default","autoDeleteMinutes":1}"#).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        let entry = service.entry(&created.meta.id).await.unwrap();
+        let stopped = crate::service::now_ms() - 2 * 60_000;
+        {
+            let mut meta = entry.meta.lock().unwrap();
+            meta.created_at_ms = stopped - 60_000;
+            meta.started_at_ms = Some(stopped - 30_000);
+            meta.stopped_at_ms = Some(stopped);
+        }
+        let (archive, marker) = export_bytes(&service, &created.meta.id).await;
+        assert_eq!(marker, stopped);
+        let imported = service.import(&archive[..], None).await.unwrap();
+        assert_eq!(imported.meta.created_at_ms, stopped - 60_000);
+        assert_eq!(imported.meta.stopped_at_ms, Some(stopped));
+        let copy = service.entry(&imported.meta.id).await.unwrap();
+        assert_eq!(
+            crate::service::reap_action(
+                kumoba::State::Stopped,
+                &copy.meta(),
+                copy.snapshot(),
+                crate::service::now_ms()
+            ),
+            Some(crate::service::ReapAction::Delete)
+        );
+
+        let before = sandbox_dirs(&daemon);
+        for (name, change) in [
+            ("label key", serde_json::json!({"labels": {"a:b": "c"}})),
+            ("image", serde_json::json!({"image": ""})),
+            ("unknown field", serde_json::json!({"path": "/etc/passwd"})),
+            (
+                "network",
+                serde_json::json!({"network": {"mode": "everything"}}),
+            ),
+        ] {
+            let forged = reforge(&archive, |host| {
+                for (key, value) in change.as_object().unwrap() {
+                    host[key] = value.clone();
+                }
+            });
+            let result = service.import(&forged[..], None).await;
+            assert!(
+                matches!(&result, Err(error) if error.status() == 400),
+                "{name}: {:?}",
+                result.err()
+            );
+            assert_eq!(sandbox_dirs(&daemon), before, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_changed_after_its_export_is_not_deleted_by_the_move() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let created = service
+            .create(
+                serde_json::from_str(r#"{"image":"default"}"#).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        let id = created.meta.id.clone();
+        let (exporting, operation, marker) = service.export(&id).await.unwrap();
+        assert_eq!(marker, 0);
+        let busy = service.delete(&id).await;
+        assert!(
+            matches!(&busy, Err(error) if error.status() == 409),
+            "{:?}",
+            busy.err()
+        );
+        let busy = service.delete_unchanged(&id, marker).await;
+        assert!(matches!(&busy, Err(error) if error.status() == 409));
+        drop((exporting, operation));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        service
+            .entry(&id)
+            .await
+            .unwrap()
+            .meta
+            .lock()
+            .unwrap()
+            .stopped_at_ms = Some(crate::service::now_ms());
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request(
+                "DELETE",
+                &format!("/v1/sandboxes/{id}?ifStoppedAtMs={marker}"),
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, 409, "{body}");
+        assert!(service.entry(&id).await.is_ok());
+        let current = crate::model::stop_marker(&service.entry(&id).await.unwrap().meta());
+        let (status, _, _) = reply(
+            &mut sender,
+            json_request(
+                "DELETE",
+                &format!("/v1/sandboxes/{id}?ifStoppedAtMs={current}"),
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(service.entry(&id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_refused_import_answers_its_error_while_the_body_is_still_coming() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        service.set_drain(crate::service::Drain::On { strict: false });
+        let (mut sender, _connection) = connect(service).await;
+        let large = vec![7u8; 8 * 1024 * 1024];
+        let (status, _, body) = reply(
+            &mut sender,
+            bytes_request("POST", "/v1/sandboxes/import", large),
+        )
+        .await;
+        assert_eq!((status, body["error"].as_str()), (409, Some("draining")));
+    }
+
     #[tokio::test]
     async fn a_stopped_sandbox_moves_through_export_and_import_with_its_settings() {
         let daemon = crate::testing::Daemon::new();
@@ -3203,7 +3414,7 @@ mod tests {
             serde_json::json!([{
                 "name": "default",
                 "kind": "linux",
-                "digest": "sha256:1044dec7206e8d7c9fbb4ae8f766668406d2567fc7fc1a160a9d4700fcf8f8e9",
+                "digest": "sha256:789a49fcfe20dccddb0f9266345989ae51c3333847df3bc45400d1b04033a565",
                 "baseReady": true
             }])
         );

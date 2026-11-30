@@ -291,6 +291,12 @@ export class Kumoba {
     });
   }
 
+  /**
+   * Create a stopped sandbox from an archive `Sandbox.export()` wrote. It gets a new id, the
+   * archive's labels and settings and its own full copy of the disk. `host` names the host under
+   * a fleet. Throws `invalid_request` for an archive that is damaged or from another guest
+   * protocol or architecture, `disk_full` and `exceeds_host_memory` like `create()`.
+   */
   async import(
     archive: Uint8Array | AsyncIterable<Uint8Array>,
     options: ImportOptions = {}

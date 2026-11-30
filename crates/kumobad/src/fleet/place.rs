@@ -345,34 +345,47 @@ pub async fn create(
     }
 }
 
-pub fn import_target(
+pub fn import_targets(
     hosts: &[Arc<Host>],
     unhealthy_after: u32,
-    exclude: Option<&str>,
-) -> Result<Arc<Host>, ApiError> {
-    let mut active: Vec<&Arc<Host>> = hosts
+    source: Option<&Host>,
+    assigned: &BTreeMap<String, u64>,
+) -> Result<Vec<Arc<Host>>, ApiError> {
+    let excluded = source.map(|source| source.record.host_id.as_str());
+    let others: Vec<&Arc<Host>> = hosts
         .iter()
-        .filter(|host| Some(host.record.host_id.as_str()) != exclude)
+        .filter(|host| Some(host.record.host_id.as_str()) != excluded)
+        .collect();
+    let mut active: Vec<Arc<Host>> = others
+        .iter()
+        .copied()
         .filter(|host| host.state(unhealthy_after) == State::Active)
+        .filter(|host| source.is_none_or(|source| host.platform() == source.platform()))
+        .cloned()
         .collect();
     if active.is_empty() {
-        let draining = hosts.iter().any(|host| {
-            Some(host.record.host_id.as_str()) != exclude
-                && host.state(unhealthy_after) == State::Draining
-        });
+        let draining = others
+            .iter()
+            .any(|host| host.state(unhealthy_after) == State::Draining);
         return Err(if draining {
             Refusal::AllDraining.error()
         } else {
             Refusal::NoHost.error()
         });
     }
+    let room = |host: &Arc<Host>| {
+        let taken = assigned.get(&host.record.host_id).copied().unwrap_or(0);
+        host.free_disk_bytes()
+            .unwrap_or(0)
+            .saturating_sub(i64::try_from(taken).unwrap_or(i64::MAX))
+    };
     active.sort_by(|left, right| {
-        right
-            .free_slots()
-            .cmp(&left.free_slots())
+        room(right)
+            .cmp(&room(left))
+            .then_with(|| right.free_slots().cmp(&left.free_slots()))
             .then_with(|| left.record.host_id.cmp(&right.record.host_id))
     });
-    Ok(active[0].clone())
+    Ok(active)
 }
 
 pub async fn import(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Response<Body>> {
@@ -394,16 +407,29 @@ pub async fn import(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult
                 }
             }
         }
-        None => import_target(&fleet.registry.hosts(), fleet.unhealthy_after, None)?,
+        None => import_targets(
+            &fleet.registry.hosts(),
+            fleet.unhealthy_after,
+            None,
+            &BTreeMap::new(),
+        )?
+        .remove(0),
     };
-    let response = send_import(&host, fleet.unhealthy_after, request.into_body()).await?;
-    Ok(response)
+    let moved_from = crate::http::optional_param(&params, "movedFrom");
+    send_import(
+        &host,
+        fleet.unhealthy_after,
+        request.into_body(),
+        moved_from.as_deref(),
+    )
+    .await
 }
 
 pub async fn send_import<B>(
     host: &Arc<Host>,
     unhealthy_after: u32,
     body: B,
+    moved_from: Option<&str>,
 ) -> ApiResult<Response<Body>>
 where
     B: hyper::body::Body + Send + 'static,
@@ -411,7 +437,14 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let upstream = host.upstream(unhealthy_after)?;
-    let request = Request::post("/v1/sandboxes/import")
+    let path = match moved_from {
+        Some(key) => format!(
+            "/v1/sandboxes/import?movedFrom={}",
+            url::form_urlencoded::byte_serialize(key.as_bytes()).collect::<String>()
+        ),
+        None => "/v1/sandboxes/import".into(),
+    };
+    let request = Request::post(path)
         .header("content-type", crate::http::ARCHIVE_TYPE)
         .body(body)
         .map_err(|error| ApiError::Status(500, error.to_string()))?;

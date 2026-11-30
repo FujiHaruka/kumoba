@@ -109,7 +109,7 @@ impl Daemon {
         let worker = root.path().join("worker");
         std::fs::write(&worker, script(root.path())).unwrap();
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(root.path().join("default.raw"), b"disk").unwrap();
+        std::fs::write(root.path().join("default.raw"), [b'k'; 512]).unwrap();
         Self {
             root,
             guest,

@@ -111,6 +111,11 @@ export class Sandbox implements AsyncDisposable {
     this.current = { ...this.current, state: "destroyed" };
   }
 
+  /**
+   * Stream this stopped sandbox as an archive that `Kumoba.import()` recreates, on this host or
+   * another. The archive holds the whole disk as the guest sees it, the labels and the settings,
+   * not secrets. Throws status 409 while the sandbox runs.
+   */
   async export(options: CallOptions = {}): Promise<Readable> {
     return withDeadline(options, (signal) => this.context.api.exportSandbox(this.id, signal));
   }

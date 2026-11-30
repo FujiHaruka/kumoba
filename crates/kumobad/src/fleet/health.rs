@@ -269,6 +269,22 @@ impl Host {
         Some(budget - capacity["memoryMibInUse"].as_i64().unwrap_or(0))
     }
 
+    pub fn free_disk_bytes(&self) -> Option<i64> {
+        let status = self.status();
+        let disk = &status.capacity.as_ref()?["disk"];
+        let free = disk["freeBytes"].as_i64()?;
+        Some(free - disk["minFreeBytes"].as_i64().unwrap_or(0))
+    }
+
+    pub fn platform(&self) -> Option<(String, u64)> {
+        let status = self.status();
+        let info = status.info.as_ref()?;
+        Some((
+            info["platform"]["arch"].as_str()?.to_string(),
+            info["guestProtocolVersion"].as_u64()?,
+        ))
+    }
+
     pub fn free_slots(&self) -> i64 {
         let status = self.status();
         let Some(capacity) = status.capacity.as_ref() else {

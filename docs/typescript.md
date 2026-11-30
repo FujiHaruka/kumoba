@@ -89,7 +89,7 @@ await pipeline(await sandbox.export(), createWriteStream("sandbox.kumoba"));
 const moved = await other.import(createReadStream("sandbox.kumoba"));
 ```
 
-`import()` takes bytes or any stream of them, and `host` names the host under a fleet. `export()` of a running sandbox throws status 409.
+`import()` takes bytes or any stream of them, and `host` names the host under a fleet. `export()` of a running sandbox throws status 409, and of a macOS sandbox status 400. `import()` throws `invalid_request` for a damaged archive or one from another architecture, and `disk_full` or `exceeds_host_memory` like `create()`. Secrets stay behind, and the moved sandbox takes its whole disk on the new host.
 
 `await using sandbox = await kumoba.create()` deletes the sandbox when the scope ends. It needs TypeScript 5.2 or later, or Node 24 for plain JavaScript.
 

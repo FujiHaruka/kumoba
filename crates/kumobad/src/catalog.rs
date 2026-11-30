@@ -283,7 +283,11 @@ pub static SPECS: &[Spec] = &[
         summary: "Delete a sandbox and its disk",
         method: Method::DELETE,
         path: "/v1/sandboxes/{id}",
-        query: &[],
+        query: &[param(
+            "ifStoppedAtMs",
+            Kind::Integer,
+            "Delete only if the sandbox is still stopped with this stoppedAtMs (0 for one never started); otherwise answer 409 and keep it",
+        )],
         input: Input::None,
         output: Output::Json,
         rest: None,
@@ -349,11 +353,18 @@ pub static SPECS: &[Spec] = &[
         summary: "Create a stopped sandbox from an archive that export wrote, with its disk, labels and settings",
         method: Method::POST,
         path: "/v1/sandboxes/import",
-        query: &[param(
-            "host",
-            Kind::String,
-            "Under kumobad fleet, the host to create it on; a single kumobad accepts and ignores it",
-        )],
+        query: &[
+            param(
+                "host",
+                Kind::String,
+                "Under kumobad fleet, the host to create it on; a single kumobad accepts and ignores it",
+            ),
+            param(
+                "movedFrom",
+                Kind::String,
+                "A key the new sandbox keeps as movedFrom, so a move whose reply was lost can find its copy",
+            ),
+        ],
         input: Input::Bytes,
         output: Output::Json,
         rest: None,

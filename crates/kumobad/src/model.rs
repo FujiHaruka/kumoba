@@ -123,6 +123,8 @@ pub struct Meta {
     pub stopped_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
 }
 
 impl Meta {
@@ -145,6 +147,12 @@ pub struct Archived {
     pub auto_delete_minutes: Option<u32>,
     #[serde(default)]
     pub network: NetworkSpec,
+    #[serde(default)]
+    pub created_at_ms: Option<u64>,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub stopped_at_ms: Option<u64>,
 }
 
 impl Archived {
@@ -155,8 +163,15 @@ impl Archived {
             auto_stop_minutes: meta.auto_stop_minutes,
             auto_delete_minutes: meta.auto_delete_minutes,
             network: meta.network.clone(),
+            created_at_ms: Some(meta.created_at_ms),
+            started_at_ms: meta.started_at_ms,
+            stopped_at_ms: meta.stopped_at_ms,
         }
     }
+}
+
+pub fn stop_marker(meta: &Meta) -> u64 {
+    meta.stopped_at_ms.unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Serialize)]
