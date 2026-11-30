@@ -1,3 +1,4 @@
+mod admission;
 mod agent;
 pub use agent::{Agent, ShellReceiver, ShellSender, Upload};
 pub use kumoba_protocol::{ShellInput, ShellOutput};
@@ -44,6 +45,10 @@ pub enum Error {
     Deleted,
     #[error("running sandbox capacity exhausted")]
     Capacity,
+    #[error(
+        "the sandbox needs {memory_mib} MiB of memory, more than this host's memory budget of {budget_mib} MiB"
+    )]
+    ExceedsHostMemory { memory_mib: u64, budget_mib: u64 },
     #[error("sandbox has a pending disk operation")]
     Busy,
     #[error("boot failed: {0}")]

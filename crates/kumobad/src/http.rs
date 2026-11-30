@@ -1002,9 +1002,13 @@ fn capacity(
         "running": capacity.running,
         "maxRunning": capacity.max_running,
         "maxRunningSource": source,
+        "memoryMibInUse": capacity.memory_mib_in_use,
         "draining": drain.is_on(),
         "drainStrict": drain.is_strict(),
     });
+    if let Some(budget) = capacity.memory_mib_budget {
+        value["memoryMibBudget"] = budget.into();
+    }
     if cfg!(target_os = "macos") {
         value["macosRunning"] = capacity.macos_running.into();
         value["macosMaxRunning"] = capacity.macos_max_running.into();
@@ -2401,6 +2405,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(runtime.capacity().running, 0);
+        assert_eq!(runtime.capacity().memory_mib_in_use, 0);
     }
 
     #[tokio::test]
@@ -2470,6 +2475,148 @@ mod tests {
         .await;
         assert_eq!((status, retry.as_deref()), (429, Some("5")), "{body}");
         assert_eq!(body["error"], "capacity");
+    }
+
+    #[tokio::test]
+    async fn a_memory_budget_refuses_a_create_that_would_overrun_it_before_any_disk_is_copied() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon
+            .runtime_within(Duration::from_secs(60), 8, Some(16 * 1024 - 2 * 1024))
+            .await;
+        let service = daemon.service(runtime.clone()).await;
+        let mut held = Vec::new();
+        for memory_mib in [4096, 4096, 6144] {
+            let mut config = kumoba::SandboxConfig::new(daemon.image());
+            config.memory_mib = memory_mib;
+            held.push(runtime.reserve(&config, Duration::ZERO).await.unwrap());
+        }
+        let (mut sender, _connection) = connect(service).await;
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(
+            (
+                capacity["running"].clone(),
+                capacity["maxRunning"].clone(),
+                capacity["memoryMibInUse"].clone(),
+                capacity["memoryMibBudget"].clone()
+            ),
+            (3.into(), 8.into(), 14336.into(), 14336.into())
+        );
+        for (path, body) in [
+            (
+                "/v1/sandboxes",
+                r#"{"image":"default","memoryMib":4096,"start":true,"network":{"mode":"blocked"}}"#,
+            ),
+            (
+                "/v1/run",
+                r#"{"argv":["true"],"memoryMib":4096,"network":{"mode":"blocked"}}"#,
+            ),
+        ] {
+            let begun = std::time::Instant::now();
+            let (status, retry, body) = reply(&mut sender, json_request("POST", path, body)).await;
+            assert!(begun.elapsed() < Duration::from_secs(1), "{path}");
+            assert_eq!(status, 429, "{path}: {body}");
+            assert_eq!(body["error"], "capacity", "{path}");
+            assert_eq!(retry.as_deref(), Some("5"), "{path}");
+            assert!(
+                sandbox_dirs(&daemon).is_empty(),
+                "{path} left a disk behind"
+            );
+        }
+        for body in [
+            r#"{"image":"default","memoryMib":16384,"start":true,"waitMs":60000,"network":{"mode":"blocked"}}"#,
+            r#"{"image":"default","memoryMib":16384}"#,
+        ] {
+            let begun = std::time::Instant::now();
+            let (status, retry, body) =
+                reply(&mut sender, json_request("POST", "/v1/sandboxes", body)).await;
+            assert!(begun.elapsed() < Duration::from_secs(1));
+            assert_eq!(
+                (status, body["error"].as_str(), retry),
+                (422, Some("exceeds_host_memory"), None),
+                "{body}"
+            );
+            assert!(
+                body["message"].as_str().unwrap().contains("14336 MiB"),
+                "{body}"
+            );
+            assert!(sandbox_dirs(&daemon).is_empty(), "{body}");
+        }
+        drop(held);
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(capacity["memoryMibInUse"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_running_sandbox_holds_its_memory_until_it_stops() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon
+            .runtime_within(Duration::from_secs(60), 4, Some(8192))
+            .await;
+        let service = daemon.service(runtime.clone()).await;
+        let (mut sender, _connection) = connect(service).await;
+        let create = |body: &'static str| json_request("POST", "/v1/sandboxes", body);
+        let (status, _, first) = reply(
+            &mut sender,
+            create(
+                r#"{"image":"default","memoryMib":4096,"start":true,"network":{"mode":"blocked"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{first}");
+        let first = first["id"].as_str().unwrap().to_string();
+        assert_eq!(runtime.capacity().memory_mib_in_use, 4096);
+        let (status, _, body) = reply(
+            &mut sender,
+            create(
+                r#"{"image":"default","memoryMib":6144,"start":true,"network":{"mode":"blocked"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            (status, &body["error"]),
+            (429, &"capacity".into()),
+            "{body}"
+        );
+        let (status, _, large) = reply(
+            &mut sender,
+            create(r#"{"image":"default","memoryMib":6144,"network":{"mode":"blocked"}}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "{large}");
+        let large = large["id"].as_str().unwrap().to_string();
+        let start = |id: &str| json_request("POST", &format!("/v1/sandboxes/{id}/start"), "");
+        let (status, _, body) = reply(&mut sender, start(&large)).await;
+        assert_eq!(status, 429, "{body}");
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("POST", &format!("/v1/sandboxes/{first}/stop"), ""),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        until("the stopped sandbox kept its memory", || {
+            runtime.capacity().memory_mib_in_use == 0
+        })
+        .await;
+        let (status, _, body) = reply(&mut sender, start(&large)).await;
+        assert_eq!(status, 200, "{body}");
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        assert_eq!(
+            (
+                capacity["running"].clone(),
+                capacity["memoryMibInUse"].clone()
+            ),
+            (1.into(), 6144.into())
+        );
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("DELETE", &format!("/v1/sandboxes/{large}"), ""),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        until("the deleted sandbox kept its memory", || {
+            runtime.capacity().memory_mib_in_use == 0
+        })
+        .await;
     }
 
     async fn until(what: &str, done: impl Fn() -> bool) {

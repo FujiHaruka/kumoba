@@ -45,6 +45,7 @@ impl ApiError {
             ApiError::Sandbox(kumoba::Error::NotRunning) => 409,
             ApiError::Sandbox(kumoba::Error::Deleted) => 404,
             ApiError::Sandbox(kumoba::Error::Capacity) => 429,
+            ApiError::Sandbox(kumoba::Error::ExceedsHostMemory { .. }) => 422,
             ApiError::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => 409,
             ApiError::Sandbox(kumoba::Error::Guest(_)) => 422,
             _ => 500,
@@ -52,8 +53,12 @@ impl ApiError {
     }
 
     pub fn code(&self) -> &'static str {
-        if let ApiError::Coded { code, .. } = self {
-            return code;
+        match self {
+            ApiError::Coded { code, .. } => return code,
+            ApiError::Sandbox(kumoba::Error::ExceedsHostMemory { .. }) => {
+                return "exceeds_host_memory";
+            }
+            _ => {}
         }
         match self.status() {
             400 => "invalid_request",
