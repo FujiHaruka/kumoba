@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
+    io::{IsTerminal, Read},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
@@ -109,11 +110,17 @@ kumobad fleet: one kumobad API in front of many kumobad hosts
                          pair with a host by the code `kumobad host init` or
                          `kumobad host pair-code` printed on it; --url when the fleet
                          reaches the host at another address than the code names
+  kumobad fleet add --code-file FILE [--url URL] [--preview-url URL] [--name NAME]
+                    [--label key=value]...
+                         the same, reading the code from FILE, or from stdin when FILE
+                         is -; scripts should use this, since a code in the arguments
+                         shows in ps and shell history
   kumobad fleet add --url URL --token-file FILE [--preview-url URL]
                     [--ca FILE | --fingerprint SHA256] [--cert FILE --key FILE]
                     [--label key=value]...
                          add a host with credentials you copied yourself
   kumobad fleet repair HOST CODE [--url URL] [--preview-url URL] [--name NAME]
+  kumobad fleet repair HOST --code-file FILE [--url URL] [--preview-url URL] [--name NAME]
                          pair an existing host again with a new code, replacing the
                          fleet's credentials for it; its labels are kept
   kumobad fleet list     every host with its state, version, capacity and last error (JSON)
@@ -147,14 +154,15 @@ Environment, all optional:
 pub async fn main(args: &[String]) -> i32 {
     let lookup = |name: &str| std::env::var_os(name);
     let serving = matches!(args.first().map(String::as_str), None | Some("serve"));
+    let interactive = std::io::stdin().is_terminal();
     let result = match args.first().map(String::as_str) {
         None | Some("serve") => serve(&lookup).await,
         Some("--help" | "-h" | "help") => {
             print!("{USAGE}");
             Ok(0)
         }
-        Some("add") => add(&lookup, &args[1..]).await,
-        Some("repair") => repair(&lookup, &args[1..]).await,
+        Some("add") => add(&lookup, &args[1..], std::io::stdin(), interactive).await,
+        Some("repair") => repair(&lookup, &args[1..], std::io::stdin(), interactive).await,
         Some("list") => list(&lookup).await,
         Some("check") => check(&lookup).await,
         Some("remove") => with_host(&args[1..]).and_then(|host| {
@@ -692,6 +700,7 @@ const MOVE_UNHEALTHY_AFTER: u32 = 1;
 #[derive(Default)]
 struct AddOptions {
     code: Option<String>,
+    code_file: Option<PathBuf>,
     url: Option<String>,
     token_file: Option<PathBuf>,
     preview_url: Option<String>,
@@ -727,6 +736,15 @@ fn parse_add(args: &[String], labels_allowed: bool) -> Result<AddOptions, String
             "--preview-url" => &mut options.preview_url,
             "--fingerprint" => &mut options.fingerprint,
             "--name" => &mut options.name,
+            "--code-file" if pairing::is_code(&value) => {
+                return Err(
+                    "--code-file takes a file path; pipe the code in with --code-file -".into(),
+                );
+            }
+            "--code-file" => {
+                options.code_file = Some(value.into());
+                continue;
+            }
             "--token-file" => {
                 options.token_file = Some(value.into());
                 continue;
@@ -755,7 +773,10 @@ fn parse_add(args: &[String], labels_allowed: bool) -> Result<AddOptions, String
         ("--cert", options.cert.is_some()),
         ("--key", options.key.is_some()),
     ];
-    if options.code.is_some() {
+    if options.code.is_some() && options.code_file.is_some() {
+        return Err("give the pairing code as an argument or with --code-file, not both".into());
+    }
+    if options.code.is_some() || options.code_file.is_some() {
         if let Some((flag, _)) = manual.iter().find(|(_, set)| *set) {
             return Err(format!(
                 "{flag} does not go with a pairing code: the code brings the host's certificate and pairing brings the rest"
@@ -768,7 +789,7 @@ fn parse_add(args: &[String], labels_allowed: bool) -> Result<AddOptions, String
     }
     if options.url.is_none() || options.token_file.is_none() {
         return Err(
-            "give the pairing code `kumobad host init` printed on the host, or --url and --token-file"
+            "give the pairing code `kumobad host init` printed on the host, as an argument or with --code-file, or --url and --token-file"
                 .into(),
         );
     }
@@ -777,6 +798,59 @@ fn parse_add(args: &[String], labels_allowed: bool) -> Result<AddOptions, String
     }
     if options.cert.is_some() != options.key.is_some() {
         return Err("--cert and --key come together".into());
+    }
+    Ok(options)
+}
+
+const CODE_FILE_LIMIT: u64 = 64 * 1024;
+
+fn read_code(
+    mut options: AddOptions,
+    stdin: impl Read,
+    interactive: bool,
+) -> Result<AddOptions, String> {
+    let Some(path) = options.code_file.take() else {
+        return Ok(options);
+    };
+    let from_stdin = path == Path::new("-");
+    if from_stdin && interactive {
+        eprintln!("kumobad fleet: paste the pairing code, then press Ctrl-D");
+    }
+    let mut text = Vec::new();
+    let read = if from_stdin {
+        stdin.take(CODE_FILE_LIMIT + 1).read_to_end(&mut text)
+    } else {
+        std::fs::File::open(&path)
+            .and_then(|file| file.take(CODE_FILE_LIMIT + 1).read_to_end(&mut text))
+    };
+    read.map_err(|error| {
+        if from_stdin {
+            format!("cannot read the pairing code from stdin: {error}")
+        } else {
+            format!("cannot read {}: {error}", path.display())
+        }
+    })?;
+    if text.len() as u64 > CODE_FILE_LIMIT {
+        return Err(if from_stdin {
+            "the pairing code on stdin is too large".into()
+        } else {
+            "the pairing code file is too large".into()
+        });
+    }
+    let text = String::from_utf8_lossy(&text);
+    options.code = Some(text.trim_start_matches('\u{feff}').trim().to_string());
+    Ok(options)
+}
+
+fn options_from(
+    args: &[String],
+    labels_allowed: bool,
+    stdin: impl Read,
+    interactive: bool,
+) -> Result<AddOptions, String> {
+    let options = read_code(parse_add(args, labels_allowed)?, stdin, interactive)?;
+    if let Some(code) = &options.code {
+        pairing::decode(code)?;
     }
     Ok(options)
 }
@@ -955,7 +1029,10 @@ async fn repair_host(store: &Store, host_id: &str, options: AddOptions) -> Resul
         .find(|record| record.host_id == host_id)
         .ok_or_else(|| format!("no host {host_id} in this fleet"))?;
     if options.code.is_none() {
-        return Err("give the new pairing code: kumobad fleet repair HOST CODE".into());
+        return Err(
+            "give the new pairing code: kumobad fleet repair HOST CODE, or HOST --code-file FILE"
+                .into(),
+        );
     }
     let reached = reach(store, &options, Some(&existing)).await?;
     if reached.host_id != host_id {
@@ -1009,8 +1086,13 @@ pub async fn identify(
     Ok(info)
 }
 
-async fn add(lookup: &impl Fn(&str) -> Option<OsString>, args: &[String]) -> Result<i32, String> {
-    let options = parse_add(args, true)?;
+async fn add(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    args: &[String],
+    stdin: impl Read,
+    interactive: bool,
+) -> Result<i32, String> {
+    let options = options_from(args, true, stdin, interactive)?;
     let store = open_store(lookup)?;
     println!("{}", add_host(&store, options).await?);
     Ok(0)
@@ -1019,9 +1101,11 @@ async fn add(lookup: &impl Fn(&str) -> Option<OsString>, args: &[String]) -> Res
 async fn repair(
     lookup: &impl Fn(&str) -> Option<OsString>,
     args: &[String],
+    stdin: impl Read,
+    interactive: bool,
 ) -> Result<i32, String> {
     let host_id = with_host(args)?;
-    let options = parse_add(&args[1..], false)?;
+    let options = options_from(&args[1..], false, stdin, interactive)?;
     let store = open_store(lookup)?;
     println!("{}", repair_host(&store, host_id, options).await?);
     Ok(0)

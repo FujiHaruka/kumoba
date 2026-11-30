@@ -37,6 +37,15 @@ kumobad fleet repair HOST_ID kfp1.eyJ1cmwiOiJodHRwczovLz...
 
 `repair` replaces the fleet's certificate, key and token for that host and keeps its labels. It refuses a code that pairs a different host. Its URL comes from `--url` or else the new code; its preview URL from `--preview-url`, else the new code, else the one saved for the host.
 
+A code given as an argument can be read by any local user from `ps` while the command runs, and it stays in shell history. Scripts and tools that drive the fleet should pass it with `--code-file FILE` instead, or `--code-file -` to read it from stdin; both commands take it, with the same other options:
+
+```sh
+printf '%s\n' "$CODE" | kumobad fleet add --code-file - --label rack=r1
+kumobad fleet repair HOST_ID --code-file /run/secrets/pair-code
+```
+
+A byte order mark and surrounding whitespace and line breaks are ignored. A file that does not hold a pairing code, or is larger than 64 KiB, is refused before anything is spent or written, and `--code-file` together with a code argument is refused.
+
 The fleet checks what it can before it uses a code: the URL and preview URL, and whether the code's fingerprint belongs to a host already in the fleet (then `add` points you to `repair`, and the code stays unused). A check that needs the host's answer, such as its version or the `hostId` it reports, can only fail after pairing; the error then names the client certificate the host issued (its CN and serial), which stays valid until it expires or `kumobad host init --force` on the host replaces its client CA.
 
 To add a host whose credentials you copied yourself, give its API URL and token instead. Trust its certificate with its CA (`--ca`) or by its SHA-256 fingerprint (`--fingerprint`), and present a client certificate with `--cert` and `--key` when it asks for one:

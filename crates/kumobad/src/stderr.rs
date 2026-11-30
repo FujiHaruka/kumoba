@@ -190,6 +190,7 @@ mod tests {
             ("main.rs", "host_command"),
             ("main.rs", "print_pair_code"),
             ("fleet/mod.rs", "main"),
+            ("fleet/mod.rs", "read_code"),
         ];
         let mut offenders = Vec::new();
         for path in &files {
