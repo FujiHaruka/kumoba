@@ -13,6 +13,8 @@ pub const MAX_DATA: usize = 1024 * 1024;
 pub const MAX_OUTPUT_CHUNK: usize = 16 * 1024;
 pub const MAX_EXEC_FRAME: usize = 64 * 1024;
 pub const MAX_OUTPUT_LIMIT: usize = 256 * 1024 * 1024;
+pub const VCPU_RANGE: std::ops::RangeInclusive<u8> = 1..=8;
+pub const MEMORY_MIB_RANGE: std::ops::RangeInclusive<u32> = 256..=16384;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

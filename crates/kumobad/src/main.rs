@@ -1,5 +1,6 @@
 mod access_log;
 mod catalog;
+mod host;
 mod http;
 mod listen;
 mod model;
@@ -34,6 +35,7 @@ struct Options {
     token: Vec<u8>,
     token_file: PathBuf,
     max_running: usize,
+    labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -278,6 +280,7 @@ fn options() -> Result<Options, String> {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or(4),
+        labels: host::parse_labels(&std::env::var("KUMOBAD_HOST_LABELS").unwrap_or_default())?,
     })
 }
 
@@ -319,6 +322,9 @@ Environment, all optional:
                         with a certificate they signed (mutual TLS). The bearer token is
                         still required. Previews take no client certificate
   KUMOBAD_MAX_RUNNING   concurrently running sandboxes (default 4)
+  KUMOBAD_HOST_LABELS   key=value[,key2=value2] labels GET /v1/info reports for this host, for
+                        clients that place sandboxes across hosts. A key follows the sandbox
+                        label rules: not empty and no `:`
   KUMOBAD_ALLOW_PRIVATE_HOSTS  intranet destinations sandboxes may reach: host names (with
                         subdomains) and IPv4 CIDRs, comma separated. Loopback, link-local
                         and this host's own addresses stay blocked
@@ -391,6 +397,7 @@ async fn run() -> Result<(), String> {
             state_dir: options.state_dir.clone(),
             images: options.images,
             view: options.view,
+            labels: options.labels,
         },
         access_rx,
         dropped,

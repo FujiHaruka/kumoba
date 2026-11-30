@@ -70,6 +70,32 @@ export type Capacity = {
   macosMaxRunning?: number | undefined;
 };
 
+export type SandboxShape = { cpu: number; memoryMib: number };
+
+export type HostInfo = {
+  hostId: string;
+  hostname: string;
+  version: string;
+  guestProtocolVersion: number;
+  /** `digest` is `sha256:<hex>` of the image's content, or `null` while it is being hashed. */
+  images: { name: string; digest: string | null }[];
+  platform: {
+    os: string;
+    arch: string;
+    hypervisor: string;
+    hypervisorAvailable: boolean;
+    cpus: number;
+    memoryMib: number;
+  };
+  limits: {
+    maxRunning: number;
+    macosMaxRunning?: number | undefined;
+    defaults: SandboxShape;
+    max: SandboxShape;
+  };
+  labels: Record<string, string>;
+};
+
 export type ListOptions = CallOptions & {
   labels?: Record<string, string>;
   limit?: number;

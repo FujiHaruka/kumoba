@@ -40,6 +40,36 @@ Earlier releases answered these three preview failures with `internal`. Later re
 
 `running` counts the running slots in use: sandboxes that run, boot, or have a slot held for a create with `start` that is still copying its disk. `maxRunning` is `KUMOBAD_MAX_RUNNING`. On a Mac the reply also has `macosRunning` and `macosMaxRunning` for macOS sandboxes, which take a slot of each kind. Use it to wait or queue instead of creating blindly; the numbers can change before your next call, so a create can still answer 429.
 
+## Host info
+
+`GET /v1/info` describes this kumobad host, for a client that manages several:
+
+```json
+{
+  "hostId": "d371e8385e751d26",
+  "hostname": "kumoba-1",
+  "version": "0.9.0",
+  "guestProtocolVersion": 3,
+  "images": [{"name": "default", "digest": "sha256:50eb0be2..."}],
+  "platform": {"os": "linux", "arch": "x86_64", "hypervisor": "kvm", "hypervisorAvailable": true, "cpus": 16, "memoryMib": 64000},
+  "limits": {
+    "maxRunning": 4,
+    "defaults": {"cpu": 2, "memoryMib": 4096},
+    "max": {"cpu": 8, "memoryMib": 16384}
+  },
+  "labels": {"zone": "a", "proxy": "corp"}
+}
+```
+
+- `hostId` is made once and kept in `KUMOBAD_STATE_DIR/host-id`, beside the sandboxes it names, so it survives restarts and upgrades and changes only with the state directory. It is lowercase letters, digits and `-`, never `.`. An admin may write their own id into that file; kumobad refuses to start if the file holds anything else.
+- `version` is the kumoba version and `guestProtocolVersion` the guest agent protocol it speaks, so a client can refuse a host it does not support.
+- Each image's `digest` is `sha256:` of its disk file, or for a macOS image directory of the lines `<file> <sha256>` for `root.raw`, `aux.img` and `machine.json` in that order. kumobad hashes images one at a time in the background when it starts and when an image file changes (size, modification or change time), and keeps the results in `KUMOBAD_STATE_DIR/image-digests.json`, so a restart does not hash again. Until an image is hashed, or while its files are missing, its `digest` is `null`.
+- `platform.hypervisor` is `kvm` on Linux and `hvf` (Hypervisor.framework) on a Mac; `hypervisorAvailable` says whether kumobad can use it right now (`/dev/kvm` opens for reading and writing, or `kern.hv_support` is 1). `cpus` counts the CPUs kumobad may run on and `memoryMib` the host's physical memory.
+- `limits.maxRunning` is `KUMOBAD_MAX_RUNNING`; on a Mac `limits.macosMaxRunning` is the two-VM limit for macOS sandboxes. `defaults` is what a create without `cpu` or `memoryMib` gets, and `max` the most a create accepts.
+- `labels` come from `KUMOBAD_HOST_LABELS`.
+
+A kumobad from 0.9 or earlier answers 404 `not_found`.
+
 ## Sandboxes
 
 ### Create

@@ -246,6 +246,7 @@ pub struct ServiceConfig {
     pub state_dir: PathBuf,
     pub images: BTreeMap<String, PathBuf>,
     pub view: PathBuf,
+    pub labels: BTreeMap<String, String>,
 }
 
 const LIVE_SOCKET: &str = "live.sock";
@@ -290,6 +291,8 @@ pub struct Service {
     config: ServiceConfig,
     public_url: std::sync::RwLock<Option<String>>,
     entries: RwLock<HashMap<String, Arc<Entry>>>,
+    host_id: String,
+    digests: Arc<crate::host::ImageDigests>,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
 }
@@ -337,6 +340,12 @@ impl Service {
         let access_log = Arc::new(crate::access_log::AccessLog::open(
             config.state_dir.join("access"),
         )?);
+        let host_id = crate::host::load_or_create_host_id(&config.state_dir)
+            .map_err(|error| ApiError::Status(500, error))?;
+        let digests = crate::host::ImageDigests::open(&config.state_dir);
+        for path in config.images.values() {
+            digests.digest(path);
+        }
         let service = Arc::new(Self {
             runtime,
             preview_key,
@@ -346,6 +355,8 @@ impl Service {
             config,
             public_url: std::sync::RwLock::new(None),
             entries: RwLock::new(HashMap::new()),
+            host_id,
+            digests,
             #[cfg(test)]
             copy_gate: RwLock::new(()),
         });
@@ -478,6 +489,40 @@ impl Service {
 
     pub fn image_names(&self) -> Vec<String> {
         self.config.images.keys().cloned().collect()
+    }
+
+    pub fn info(&self) -> crate::host::Info {
+        use crate::host::{ImageInfo, Limits, Shape};
+        let capacity = self.runtime.capacity();
+        crate::host::Info {
+            host_id: self.host_id.clone(),
+            hostname: crate::host::hostname(),
+            version: env!("CARGO_PKG_VERSION"),
+            guest_protocol_version: kumoba_protocol::VERSION,
+            images: self
+                .config
+                .images
+                .iter()
+                .map(|(name, path)| ImageInfo {
+                    name: name.clone(),
+                    digest: self.digests.digest(path),
+                })
+                .collect(),
+            platform: crate::host::platform(),
+            limits: Limits {
+                max_running: capacity.max_running,
+                macos_max_running: cfg!(target_os = "macos").then_some(capacity.macos_max_running),
+                defaults: Shape {
+                    cpu: crate::model::DEFAULT_CPU,
+                    memory_mib: crate::model::DEFAULT_MEMORY_MIB,
+                },
+                max: Shape {
+                    cpu: *kumoba_protocol::VCPU_RANGE.end(),
+                    memory_mib: *kumoba_protocol::MEMORY_MIB_RANGE.end(),
+                },
+            },
+            labels: self.config.labels.clone(),
+        }
     }
 
     pub fn image_path(&self, name: &str) -> ApiResult<PathBuf> {
@@ -1123,6 +1168,7 @@ mod tests {
                 state_dir: root.join("daemon"),
                 images: BTreeMap::from([("test".to_string(), root.join("image.raw"))]),
                 view: root.join("kumoba-view"),
+                labels: BTreeMap::new(),
             },
             receiver,
             DroppedRecords::default(),

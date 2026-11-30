@@ -94,10 +94,11 @@ impl SandboxConfig {
                 "network secrets require an HTTPS proxy policy".into(),
             ));
         }
-        if !(1..=8).contains(&self.vcpus) || !(256..=16384).contains(&self.memory_mib) {
-            return Err(Error::InvalidInput(
-                "vcpus must be 1..=8 and memory_mib 256..=16384".into(),
-            ));
+        use kumoba_protocol::{MEMORY_MIB_RANGE, VCPU_RANGE};
+        if !VCPU_RANGE.contains(&self.vcpus) || !MEMORY_MIB_RANGE.contains(&self.memory_mib) {
+            return Err(Error::InvalidInput(format!(
+                "vcpus must be {VCPU_RANGE:?} and memory_mib {MEMORY_MIB_RANGE:?}"
+            )));
         }
         Ok(())
     }

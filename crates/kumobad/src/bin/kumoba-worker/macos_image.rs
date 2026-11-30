@@ -1,6 +1,6 @@
 use crate::macos::{Event, Failure, Machine, Shared, Vm, configuration, encode, ns_error, url};
 use block2::RcBlock;
-use kumoba_protocol::{AGENT_PORT, Request, Response, receive, send};
+use kumoba_protocol::{AGENT_PORT, MEMORY_MIB_RANGE, Request, Response, VCPU_RANGE, receive, send};
 use objc2::{
     AllocAnyThread, msg_send,
     rc::Retained,
@@ -70,8 +70,12 @@ fn parse(args: Vec<String>) -> Result<Options, Failure> {
                 .into(),
         );
     }
-    if !(2..=8).contains(&options.cpus) || !(4096..=16384).contains(&options.memory_mib) {
-        return Err("a macOS guest needs 2..=8 CPUs and 4096..=16384 MiB of memory".into());
+    let cpus = 2..=*VCPU_RANGE.end();
+    let memory_mib = 4096..=*MEMORY_MIB_RANGE.end();
+    if !cpus.contains(&options.cpus) || !memory_mib.contains(&options.memory_mib) {
+        return Err(
+            format!("a macOS guest needs {cpus:?} CPUs and {memory_mib:?} MiB of memory").into(),
+        );
     }
     Ok(options)
 }

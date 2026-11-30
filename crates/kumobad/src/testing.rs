@@ -51,6 +51,14 @@ impl Daemon {
     }
 
     pub async fn service(&self, runtime: Runtime) -> Arc<Service> {
+        self.service_labelled(runtime, BTreeMap::new()).await
+    }
+
+    pub async fn service_labelled(
+        &self,
+        runtime: Runtime,
+        labels: BTreeMap<String, String>,
+    ) -> Arc<Service> {
         let (_, access) = tokio::sync::mpsc::channel(1);
         Service::open(
             runtime,
@@ -59,6 +67,7 @@ impl Daemon {
                 state_dir: self.root.path().join("state"),
                 images: BTreeMap::from([("default".to_string(), self.image())]),
                 view: self.root.path().join("kumoba-view"),
+                labels,
             },
             access,
             DroppedRecords::default(),

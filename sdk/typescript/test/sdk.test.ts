@@ -163,6 +163,26 @@ describe("Kumoba", () => {
   });
 });
 
+describe("host info", () => {
+  it("reads the host's identity, images, limits and labels", async () => {
+    fake.maxRunning = 3;
+    const info = await kumoba.info();
+    expect(info).toMatchObject({
+      hostId: "3f9a0c2e7b1d4e65",
+      guestProtocolVersion: 3,
+      limits: { maxRunning: 3, max: { cpu: 8, memoryMib: 16384 } },
+      labels: { zone: "a" },
+    });
+    expect(info.images.find((image) => image.digest === null)?.name).toBe("test");
+    expect(info.limits.macosMaxRunning).toBeUndefined();
+  });
+
+  it("throws not_found against a kumobad without the route", async () => {
+    fake.olderDaemon = true;
+    await expect(kumoba.info()).rejects.toMatchObject({ status: 404, code: "not_found" });
+  });
+});
+
 describe("running capacity", () => {
   it("refuses a create at the running limit without creating a sandbox", async () => {
     fake.maxRunning = 1;

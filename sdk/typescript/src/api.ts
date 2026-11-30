@@ -32,6 +32,29 @@ const capacitySchema = z.object({
   macosRunning: z.number().optional(),
   macosMaxRunning: z.number().optional(),
 });
+const shapeSchema = z.object({ cpu: z.number(), memoryMib: z.number() });
+const hostInfoSchema = z.object({
+  hostId: z.string(),
+  hostname: z.string(),
+  version: z.string(),
+  guestProtocolVersion: z.number(),
+  images: z.array(z.object({ name: z.string(), digest: z.string().nullable() })),
+  platform: z.object({
+    os: z.string(),
+    arch: z.string(),
+    hypervisor: z.string(),
+    hypervisorAvailable: z.boolean(),
+    cpus: z.number(),
+    memoryMib: z.number(),
+  }),
+  limits: z.object({
+    maxRunning: z.number(),
+    macosMaxRunning: z.number().optional(),
+    defaults: shapeSchema,
+    max: shapeSchema,
+  }),
+  labels: z.record(z.string(), z.string()),
+});
 
 const execEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.enum(["stdout", "stderr"]), data: z.string() }),
@@ -89,6 +112,7 @@ const anySchema = z.unknown();
 
 export type Summary = z.infer<typeof summarySchema>;
 export type CapacitySummary = z.infer<typeof capacitySchema>;
+export type HostInfoSummary = z.infer<typeof hostInfoSchema>;
 export type AccessEntrySummary = z.infer<typeof accessEntrySchema>;
 export type ExecEvent = z.infer<typeof execEventSchema>;
 
@@ -154,6 +178,10 @@ export class Api {
 
   async capacity(signal?: AbortSignal): Promise<CapacitySummary> {
     return this.http.json(capacitySchema, { method: "GET", path: "/v1/capacity", signal });
+  }
+
+  async info(signal?: AbortSignal): Promise<HostInfoSummary> {
+    return this.http.json(hostInfoSchema, { method: "GET", path: "/v1/info", signal });
   }
 
   async create(request: CreateRequest, signal?: AbortSignal): Promise<Summary> {
