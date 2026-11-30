@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use kumoba_protocol::{Entry, EntryKind, MAX_DATA};
 use std::{
     io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -134,17 +134,29 @@ fn create_parents(path: &Path) -> io::Result<()> {
     }
 }
 
-fn open_regular(
+pub(crate) fn open_regular(
     options: &mut std::fs::OpenOptions,
     flags: libc::c_int,
     path: impl AsRef<Path>,
 ) -> io::Result<std::fs::File> {
     let not_regular = || invalid("only regular files are supported");
+    let path = path.as_ref();
+    let existing = if flags & libc::O_NOFOLLOW == 0 {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    };
+    if existing.is_ok_and(|metadata| {
+        let kind = metadata.file_type();
+        kind.is_char_device() || kind.is_block_device() || kind.is_fifo() || kind.is_socket()
+    }) {
+        return Err(not_regular());
+    }
     let file = options
-        .custom_flags(flags | libc::O_NONBLOCK)
+        .custom_flags(flags | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
         .map_err(|error| match error.raw_os_error() {
-            Some(libc::ENXIO) => not_regular(),
+            Some(libc::ENXIO | libc::EOPNOTSUPP) => not_regular(),
             _ => error,
         })?;
     if !file.metadata()?.is_file() {
@@ -541,16 +553,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_to_a_socket_is_rejected() {
+    async fn reads_and_writes_of_a_socket_say_only_regular_files_are_supported() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let path = path.to_str().unwrap();
         let data = STANDARD.encode(b"data");
-        let write = write_at(path.to_str().unwrap(), 0, &data, true, None);
-        let result = tokio::time::timeout(Duration::from_secs(5), write)
-            .await
-            .unwrap();
-        assert!(result.is_err());
+        let results = [
+            read_at(path, 0, 16, None).await.map(|_| ()),
+            write_at(path, 0, &data, true, None).await,
+            Upload::begin(path, None).await.map(|_| ()),
+        ];
+        for result in results {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "only regular files are supported"
+            );
+        }
+    }
+
+    struct Waiting {
+        opened: std::sync::mpsc::Receiver<()>,
+        thread: std::thread::JoinHandle<()>,
+        path: String,
+        write: bool,
+    }
+
+    fn wait_for_the_other_end(path: &str, write: bool) -> Waiting {
+        let (sender, opened) = std::sync::mpsc::channel();
+        let target = path.to_string();
+        let thread = std::thread::spawn(move || {
+            let _end = std::fs::OpenOptions::new()
+                .read(!write)
+                .write(write)
+                .open(&target)
+                .unwrap();
+            let _ = sender.send(());
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        Waiting {
+            opened,
+            thread,
+            path: path.to_string(),
+            write,
+        }
+    }
+
+    impl Waiting {
+        fn opened(self) -> bool {
+            let opened = self.opened.recv_timeout(Duration::from_millis(100)).is_ok();
+            if !opened {
+                drop(open_other_end(&self.path, !self.write).unwrap());
+            }
+            self.thread.join().unwrap();
+            opened
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_fifo_is_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(&dir);
+        let data = STANDARD.encode(b"data");
+        let waiting = wait_for_the_other_end(&path, true);
+        assert!(read_at(&path, 0, 16, None).await.is_err());
+        assert!(!waiting.opened(), "read opened the FIFO");
+        for truncate in [true, false] {
+            let waiting = wait_for_the_other_end(&path, false);
+            assert!(write_at(&path, 0, &data, truncate, None).await.is_err());
+            assert!(!waiting.opened(), "write opened the FIFO");
+        }
+        let waiting = wait_for_the_other_end(&path, false);
+        assert!(Upload::begin(&path, None).await.is_err());
+        assert!(!waiting.opened(), "upload opened the FIFO");
+        let waiting = wait_for_the_other_end(&path, false);
+        drop(open_other_end(&path, true).unwrap());
+        assert!(waiting.opened());
+    }
+
+    #[tokio::test]
+    async fn read_follows_a_symlink_only_to_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"hello").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            read_at(link.to_str().unwrap(), 0, 16, None).await.unwrap(),
+            (b"hello".to_vec(), 5)
+        );
+        let pipe = fifo(&dir);
+        let pipe_link = dir.path().join("pipe-link");
+        std::os::unix::fs::symlink(&pipe, &pipe_link).unwrap();
+        assert_eq!(
+            read_at(pipe_link.to_str().unwrap(), 0, 16, None)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "only regular files are supported"
+        );
     }
 
     #[tokio::test]

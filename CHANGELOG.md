@@ -13,6 +13,18 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 - `kumobad`: each listener, the Unix socket included, serves at most an eighth of the daemon's open-file limit in connections at once (at least 8, at most 1024; 128 with the usual limit of 1024). Further connections wait until one closes. A client now has 30 s to send a request's headers, a connection with no request in progress is closed after 30 s, and a TLS handshake must finish within 10 s. Before, idle or half-sent connections were kept open for good, so enough of them on any TCP listener used up the daemon's open files: the Unix socket then answered nothing and sandboxes could not open theirs. Running commands, file transfers, shells and live views are not cut off by these limits.
 
+### Changed
+
+- HTTP API: preview replies carry their own error codes: `forbidden` (403, the preview token is invalid or expired), `bad_gateway` (502, the port or live view in the sandbox could not be reached or sent a reply kumobad cannot read) and `gateway_timeout` (504, no response headers within 30 s). They carried `internal` before, which read as a daemon failure. The TypeScript SDK's `KumobaErrorCode` lists the new codes.
+
+### Fixed
+
+- Live view: `viewer.typeText()` in `kumoba/view` types text over 200,000 bytes in full. It used to send only the first 200,000 bytes and drop the rest without a word. Long text now goes out in several messages, cut between characters, and the engine types them in order. Up to 262,144 characters can wait to be typed, as before. A single call with more than that now throws an `Error` and sends nothing, instead of closing the view; split the text or write it to a file instead. Text sent while earlier text is still being typed counts toward the same limit, and a view that goes over it still closes with "the viewer sent more text than the desktop can type". An engine older than 0.7.0 still types only part of it.
+- Previews read the request body before connecting to the app in the sandbox. A slow upload used to hold a connection to the app for up to 30 s, and a request over the 10 MiB cap still opened one.
+- Guest agent: file reads, writes and uploads check what the path is before opening it, so a device such as `/dev/watchdog` or a tape drive, a FIFO or a socket is refused without being opened, and a terminal can no longer become the agent's controlling terminal. A socket on a macOS guest is refused with `only regular files are supported` instead of `Operation not supported on socket`.
+- HTTP API: creating, updating or running a sandbox with a label key that is empty or contains `:` is answered with 400 `invalid_request`. Such a label could never be matched by a `label` filter, and the SDK refuses those keys in `list()`. Sandboxes that already have such a label keep it.
+- HTTP API: a query parameter a route does not take, such as `GET /v1/sandboxes?labels=task:x`, is answered with 400 `invalid_request` instead of being ignored, so a misspelled filter no longer lists every sandbox and a misspelled `user` on a file call no longer acts as the default user. A list `limit` that is not a whole number of 0 or more, such as `limit=abc`, is refused instead of becoming 1000. The CLIs and SDKs only send parameters the routes take.
+
 ## [0.7.1] - 2026-11-26
 
 ### Changed

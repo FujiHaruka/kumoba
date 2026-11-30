@@ -14,8 +14,9 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 
 | Status | `error` | When |
 | --- | --- | --- |
-| 400 | `invalid_request` | The body, a path or query argument, a cursor or a `label` filter is not valid, or the daemon refuses a value, such as an unknown image |
+| 400 | `invalid_request` | The body, a path or query argument, a cursor or a `label` filter is not valid, the query has a parameter the route does not take, or the daemon refuses a value, such as an unknown image |
 | 401 | `unauthorized` | The bearer token is missing or wrong. This reply has no `message` |
+| 403 | `forbidden` | A preview token is invalid or expired |
 | 404 | `not_found` | No such sandbox or route. The preview listener answers this for anything but a preview |
 | 408 | `request_timeout` | The request body did not arrive in time: 30 s for a JSON or preview body, and an upload that sends nothing for 60 s |
 | 409 | `conflict` | The sandbox is in the wrong state for the call: not started, busy with another operation, or started when its network is changed |
@@ -24,8 +25,10 @@ Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP statu
 | 426 | `upgrade_required` | A `shell` request without the `kumoba-shell.v1` upgrade |
 | 429 | `capacity` | `KUMOBAD_MAX_RUNNING` sandboxes are already running |
 | 500 | `internal` | The daemon failed, such as a guest connection that broke |
+| 502 | `bad_gateway` | A preview's port or live view in the sandbox could not be reached, or sent a reply kumobad cannot read |
+| 504 | `gateway_timeout` | A preview's app sent no response headers within 30 s |
 
-Preview requests can also fail with 403 (the token is invalid or expired), 502 (the port or live view in the sandbox could not be reached, or sent a reply kumobad cannot read) and 504 (no response headers within 30 s); those replies also carry `internal`. Later releases may add codes; go by the status for one you do not know.
+Earlier releases answered these three preview failures with `internal`. Later releases may add codes; go by the status for one you do not know.
 
 ## Images
 
@@ -49,7 +52,7 @@ Preview requests can also fail with 403 (the token is invalid or expired), 502 (
 }
 ```
 
-Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` holds exact host names and `*.domain` wildcards (which match subdomains, not the domain itself), reachable on ports 80 and 443. `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it.
+Only `image` is required. `network.mode` is `open`, `allowlist` or `blocked`. In `allowlist` mode `hosts` holds exact host names and `*.domain` wildcards (which match subdomains, not the domain itself), reachable on ports 80 and 443. `autoStopMinutes: 0` disables auto-stop. `autoDeleteMinutes` removes a stopped sandbox after that many minutes; `null` keeps it. A `labels` key must not be empty or contain `:`, since a `label` filter could never match it; create, `PATCH` and `/v1/run` answer such a key with 400 `invalid_request`.
 
 The new sandbox is **stopped**. Returns a summary:
 
@@ -71,7 +74,7 @@ The new sandbox is **stopped**. Returns a summary:
 
 ### List, get, update, delete
 
-- `GET /v1/sandboxes?label=key:value&label=k2:v2&limit=100` → `{"sandboxes": [...], "truncated": false}`. Every `label` filter must match. Newest first, by creation time; with more matches than `limit` (default 1000), the newest `limit` come back and `truncated` is true. A `label` that is not `key:value` with a non-empty key, such as `key=value`, is answered with 400 `invalid_request`.
+- `GET /v1/sandboxes?label=key:value&label=k2:v2&limit=100` → `{"sandboxes": [...], "truncated": false}`. Every `label` filter must match. Newest first, by creation time; with more matches than `limit` (default 1000), the newest `limit` come back and `truncated` is true. A `label` that is not `key:value` with a non-empty key, such as `key=value`, is answered with 400 `invalid_request`. So are a `limit` that is not a whole number of 0 or more and any other query parameter, such as `labels`.
 - `GET /v1/sandboxes/{id}` → summary.
 - `PATCH /v1/sandboxes/{id}` with `{"labels": {...}, "autoStopMinutes": 30, "network": {...}}` (all optional) → summary. `network` can only change while the sandbox is stopped (409 otherwise) and takes effect on the next start; the disk is kept.
 - `DELETE /v1/sandboxes/{id}` → `{"deleted": true}`. Stops the VM if needed and removes its disk.
@@ -168,7 +171,7 @@ Previews on the preview listener render in a browser: the guest's `content-type`
 
 `POST /v1/sandboxes/{id}/desktop` with `{"user": "kumoba", "ttlSeconds": 3600, "viewer": "stream"}` (all optional) starts Xvfb, xfce and the live views in an image that has them, and → `{"url": "http://127.0.0.1:7789/v1/preview/<token>/", "path": "...", "expiresAtMs": ..., "processes": {"xvfb": true, ...}, "viewer": "stream"}`. Opening `url` shows the desktop live, with keyboard and mouse. `viewer` chooses the page: `stream`, the default, is kumoba's own viewer, and `vnc` is noVNC, whose link ends in `vnc.html?autoconnect=1&resize=remote&path=...`. An image without the stream viewer gets `vnc` either way, and the response says which one the link opens. An image without a desktop answers 422. For a macOS sandbox nothing is started in the guest: the link opens the stream viewer on the screen as it is read on the host, `user` and `viewer` are ignored, and `processes` is `{"view": true}`.
 
-Requests to `GET|POST|... /v1/preview/<token>/<anything>` are relayed to that port inside the guest, including WebSocket upgrades, without a bearer token. A request body is read in full first and reaches the guest with its `content-length`, also when the client sent it chunked; a body over 10 MiB is refused with 413. The response streams back as the guest sends it, with no size limit, so large files, Server-Sent Events and long polls work. The guest has 30 s to send the response headers (504 otherwise), and a response that stays silent for 120 s, or ends before its declared `content-length`, is cut off with a connection error instead of being passed on as complete. The token is an HMAC over the sandbox id, port, expiry and whether it opens a macOS sandbox's live view, so it cannot be reused for another sandbox, for another target or after it expires. Hop-by-hop and host-identifying headers are stripped in both directions, and responses carry `content-disposition: attachment` for types a browser would otherwise render, so a page served from a sandbox cannot script against the daemon's origin.
+Requests to `GET|POST|... /v1/preview/<token>/<anything>` are relayed to that port inside the guest, including WebSocket upgrades, without a bearer token. A request body is read in full before kumobad opens a connection to the app, and reaches the guest with its `content-length`, also when the client sent it chunked; a body over 10 MiB is refused with 413 and the app never sees the request. The response streams back as the guest sends it, with no size limit, so large files, Server-Sent Events and long polls work. The guest has 30 s to send the response headers (504 otherwise), and a response that stays silent for 120 s, or ends before its declared `content-length`, is cut off with a connection error instead of being passed on as complete. The token is an HMAC over the sandbox id, port, expiry and whether it opens a macOS sandbox's live view, so it cannot be reused for another sandbox, for another target or after it expires. Hop-by-hop and host-identifying headers are stripped in both directions, and responses carry `content-disposition: attachment` for types a browser would otherwise render, so a page served from a sandbox cannot script against the daemon's origin.
 
 ## Access log
 

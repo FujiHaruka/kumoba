@@ -94,6 +94,24 @@ fn required_param(params: &[(String, String)], name: &str) -> ApiResult<String> 
         .ok_or_else(|| ApiError::bad_request(format!("missing {name}")))
 }
 
+fn known_params(params: &[(String, String)], allowed: &[crate::catalog::Param]) -> ApiResult<()> {
+    let Some((unknown, _)) = params
+        .iter()
+        .find(|(key, _)| !allowed.iter().any(|param| param.name == key))
+    else {
+        return Ok(());
+    };
+    let names: Vec<&str> = allowed.iter().map(|param| param.name).collect();
+    Err(ApiError::bad_request(if names.is_empty() {
+        format!("unknown query parameter {unknown}: this route takes none")
+    } else {
+        format!(
+            "unknown query parameter {unknown}: this route takes {}",
+            names.join(", ")
+        )
+    }))
+}
+
 fn optional_param(params: &[(String, String)], name: &str) -> Option<String> {
     params
         .iter()
@@ -147,6 +165,7 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
     let Some(resolved) = crate::catalog::resolve(request.method(), request.uri().path()) else {
         return Err(ApiError::Status(404, "route not found".into()));
     };
+    known_params(&query(&request), resolved.query)?;
     let id = resolved.id.unwrap_or_default();
     match resolved.operation {
         Operation::Commands => Ok(json_response(200, crate::catalog::catalog())),
@@ -194,8 +213,15 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
         Operation::List => {
             let params = query(&request);
             let limit = optional_param(&params, "limit")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(1000usize);
+                .map(|value| {
+                    value.parse::<usize>().map_err(|_| {
+                        ApiError::bad_request(format!(
+                            "invalid limit {value:?}: expected a whole number of 0 or more"
+                        ))
+                    })
+                })
+                .transpose()?
+                .unwrap_or(1000);
             let filter = crate::model::label_filter(
                 params
                     .iter()
@@ -554,6 +580,7 @@ async fn desktop(
 
 async fn run(service: Arc<Service>, body: RunRequest) -> ApiResult<Response<Body>> {
     let (create, exec_request) = body.split();
+    crate::model::check_label_keys(&create.labels).map_err(ApiError::bad_request)?;
     let (mut reply, response) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let id = match service.create(create, true).await {
@@ -1000,15 +1027,17 @@ impl<G: Unpin> hyper::body::Body for GuestBody<G> {
     }
 }
 
-async fn forward_request<B>(
-    tunnel: &mut tokio::net::UnixStream,
+async fn forward_request<B, C, F>(
     request: &mut Request<B>,
+    connect: C,
     target: &str,
     port: u16,
-) -> ApiResult<()>
+) -> ApiResult<tokio::net::UnixStream>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    C: FnOnce() -> F,
+    F: Future<Output = ApiResult<tokio::net::UnixStream>>,
 {
     use tokio::io::AsyncWriteExt;
     let upgrading = request.headers().contains_key("upgrade");
@@ -1049,11 +1078,12 @@ where
         head.push_str(&format!("content-length: {}\r\n", body.len()));
     }
     head.push_str(&format!("host: 127.0.0.1:{port}\r\n\r\n"));
+    let mut tunnel = connect().await?;
     tunnel.write_all(head.as_bytes()).await?;
     if !body.is_empty() {
         let _ = tokio::time::timeout(Duration::from_secs(30), tunnel.write_all(&body)).await;
     }
-    Ok(())
+    Ok(tunnel)
 }
 
 async fn relay_response<B, G>(
@@ -1153,24 +1183,26 @@ async fn preview(
         .ok_or_else(|| ApiError::Status(403, "preview token is invalid or expired".into()))?;
     let (entry, agent, _) = service.running_agent(&claims.sandbox_id, None).await?;
     let operation = entry.begin();
-    let mut tunnel = if claims.host_view {
-        let Some((_, live)) = service.live_view(&claims.sandbox_id, false).await? else {
-            return Err(ApiError::Status(409, "sandbox is not started".into()));
-        };
-        tokio::net::UnixStream::connect(&live).await.map_err(|_| {
-            ApiError::Status(
-                502,
-                "the live view is not running; ask for the desktop link again".into(),
-            )
-        })?
-    } else {
-        agent.connect(claims.port).await?
+    let connect = || async {
+        if claims.host_view {
+            let Some((_, live)) = service.live_view(&claims.sandbox_id, false).await? else {
+                return Err(ApiError::Status(409, "sandbox is not started".into()));
+            };
+            tokio::net::UnixStream::connect(&live).await.map_err(|_| {
+                ApiError::Status(
+                    502,
+                    "the live view is not running; ask for the desktop link again".into(),
+                )
+            })
+        } else {
+            Ok(agent.connect(claims.port).await?)
+        }
     };
     let target = match request.uri().query() {
         Some(query) => format!("/{rest}?{query}"),
         None => format!("/{rest}"),
     };
-    forward_request(&mut tunnel, &mut request, &target, claims.port).await?;
+    let tunnel = forward_request(&mut request, connect, &target, claims.port).await?;
     relay_response(tunnel, &mut request, token, &target, browse, operation).await
 }
 
@@ -1473,19 +1505,84 @@ mod tests {
         B: hyper::body::Body<Data = Bytes> + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let (mut tunnel, mut guest) = UnixStream::pair().unwrap();
+        let (tunnel, mut guest) = UnixStream::pair().unwrap();
         let reader = tokio::spawn(async move {
             let mut received = Vec::new();
             guest.read_to_end(&mut received).await.map(|_| received)
         });
-        let status = match super::forward_request(&mut tunnel, &mut request, "/submit", 8080).await
-        {
-            Ok(()) => 200,
-            Err(error) => error.status(),
-        };
-        tunnel.shutdown().await.unwrap();
+        let status =
+            match super::forward_request(&mut request, || async { Ok(tunnel) }, "/submit", 8080)
+                .await
+            {
+                Ok(mut tunnel) => {
+                    tunnel.shutdown().await.unwrap();
+                    200
+                }
+                Err(error) => error.status(),
+            };
         let received = reader.await.unwrap().unwrap();
         (status, String::from_utf8(received).unwrap())
+    }
+
+    async fn connected_after<B>(mut request: Request<B>) -> (u16, Option<Duration>)
+    where
+        B: hyper::body::Body<Data = Bytes> + Unpin,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let started = tokio::time::Instant::now();
+        let connected = Arc::new(std::sync::Mutex::new(None));
+        let record = connected.clone();
+        let connect = || async move {
+            *record.lock().unwrap() = Some(started.elapsed());
+            let (tunnel, mut guest) = UnixStream::pair().unwrap();
+            tokio::spawn(async move {
+                let mut sink = Vec::new();
+                let _ = guest.read_to_end(&mut sink).await;
+            });
+            Ok(tunnel)
+        };
+        let status = match super::forward_request(&mut request, connect, "/submit", 8080).await {
+            Ok(_) => 200,
+            Err(error) => error.status(),
+        };
+        let at = *connected.lock().unwrap();
+        (status, at)
+    }
+
+    #[tokio::test]
+    async fn a_preview_connects_to_the_guest_only_once_the_body_has_arrived() {
+        let (sender, body) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(1);
+        tokio::spawn(async move {
+            sender
+                .send(Ok(Frame::data(Bytes::from_static(b"name="))))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            sender
+                .send(Ok(Frame::data(Bytes::from_static(b"a"))))
+                .await
+                .unwrap();
+        });
+        let request = Request::post("/v1/preview/tok/submit")
+            .body(StreamBody::new(
+                tokio_stream::wrappers::ReceiverStream::new(body),
+            ))
+            .unwrap();
+        let (status, at) = connected_after(request).await;
+        assert_eq!(status, 200);
+        assert!(
+            at.expect("connected") >= Duration::from_millis(300),
+            "{at:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_preview_body_over_the_cap_never_opens_a_guest_connection() {
+        let half: &'static [u8] = vec![b'x'; super::PREVIEW_REQUEST_LIMIT / 2 + 1].leak();
+        let request = Request::post("/v1/preview/tok/submit")
+            .body(chunks(vec![half, half]))
+            .unwrap();
+        assert_eq!(connected_after(request).await, (413, None));
     }
 
     fn chunks(
@@ -1601,7 +1698,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_guest_that_answers_before_reading_the_body_is_still_heard() {
-        let (mut tunnel, mut guest) = UnixStream::pair().unwrap();
+        let (tunnel, mut guest) = UnixStream::pair().unwrap();
         tokio::spawn(async move {
             let mut head = [0u8; 64];
             guest.read_exact(&mut head).await.unwrap();
@@ -1613,9 +1710,10 @@ mod tests {
         let mut request = Request::post("/v1/preview/tok/submit")
             .body(Full::new(Bytes::from(vec![b'x'; 1024 * 1024])))
             .unwrap();
-        super::forward_request(&mut tunnel, &mut request, "/submit", 8080)
-            .await
-            .unwrap();
+        let mut tunnel =
+            super::forward_request(&mut request, || async { Ok(tunnel) }, "/submit", 8080)
+                .await
+                .unwrap();
         let (head, _) = super::read_head(&mut tunnel).await.unwrap();
         assert!(head.starts_with(b"HTTP/1.0 401 "));
     }
@@ -1623,7 +1721,7 @@ mod tests {
     #[tokio::test]
     async fn a_web_server_in_the_guest_reads_the_relayed_body() {
         use hyper_util::rt::TokioIo;
-        let (mut tunnel, guest) = UnixStream::pair().unwrap();
+        let (tunnel, guest) = UnixStream::pair().unwrap();
         let server = tokio::spawn(async move {
             let echo = hyper::service::service_fn(|request: Request<Incoming>| async move {
                 let body = request.into_body().collect().await?.to_bytes();
@@ -1637,9 +1735,10 @@ mod tests {
             .header("content-type", "application/x-www-form-urlencoded")
             .body(chunks(vec![b"name=a", b"&note=b"]))
             .unwrap();
-        super::forward_request(&mut tunnel, &mut request, "/submit", 8080)
-            .await
-            .unwrap();
+        let mut tunnel =
+            super::forward_request(&mut request, || async { Ok(tunnel) }, "/submit", 8080)
+                .await
+                .unwrap();
         let mut response = Vec::new();
         tunnel.read_to_end(&mut response).await.unwrap();
         server.await.unwrap().unwrap();
@@ -1733,6 +1832,133 @@ mod tests {
         let status = response.status().as_u16();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn json_request(method: &str, path: &str, body: &'static str) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", "Bearer token")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(body.as_bytes())))
+            .unwrap()
+    }
+
+    fn get(path: &str) -> Request<http_body_util::Empty<Bytes>> {
+        Request::get(path)
+            .header("authorization", "Bearer token")
+            .body(http_body_util::Empty::new())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_run_and_update_refuse_a_label_key_a_filter_cannot_match() {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","labels":{"task:id":"1"}}"#,
+            ),
+            (
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","labels":{"":"1"}}"#,
+            ),
+            (
+                "POST",
+                "/v1/run",
+                r#"{"argv":["true"],"labels":{"task:id":"1"}}"#,
+            ),
+            (
+                "PATCH",
+                "/v1/sandboxes/missing",
+                r#"{"labels":{"task:id":"1"}}"#,
+            ),
+        ] {
+            let (status, reply) = api_error(json_request(method, path, body)).await;
+            assert_eq!(status, 400, "{method} {path} {body}: {reply}");
+            assert_eq!(reply["error"], "invalid_request", "{method} {path}");
+            assert!(
+                reply["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("must not be empty or contain `:`"),
+                "{reply}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_refuses_query_parameters_it_does_not_take() {
+        let (status, body) = api_error(get("/v1/sandboxes?labels=task:x")).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "invalid_request");
+        assert_eq!(
+            body["message"],
+            "unknown query parameter labels: this route takes label, limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_refuses_a_limit_that_is_not_a_whole_number() {
+        for limit in ["abc", "-1", "1.5", ""] {
+            let (status, body) = api_error(get(&format!("/v1/sandboxes?limit={limit}"))).await;
+            assert_eq!(status, 400, "limit={limit}");
+            assert_eq!(body["error"], "invalid_request", "limit={limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_takes_the_parameters_it_declares() {
+        let (status, body) = api_error(get("/v1/sandboxes?label=task:x&limit=0")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["sandboxes"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_route_without_query_parameters_refuses_any() {
+        let (status, body) = api_error(get("/v1/images?verbose=1")).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body["message"],
+            "unknown query parameter verbose: this route takes none"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_misspelled_file_parameter_is_refused_before_the_sandbox_is_looked_up() {
+        let (status, body) =
+            api_error(get("/v1/sandboxes/missing/files?path=/etc/hosts&usr=root")).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body["message"],
+            "unknown query parameter usr: this route takes path, user"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bad_preview_token_is_forbidden_not_internal() {
+        let request = Request::get("/v1/preview/not-a-token/")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, body) = api_error(request).await;
+        assert_eq!(status, 403);
+        assert_eq!(body["error"], "forbidden");
+    }
+
+    #[test]
+    fn gateway_statuses_have_their_own_codes() {
+        for (status, code) in [
+            (403, "forbidden"),
+            (502, "bad_gateway"),
+            (504, "gateway_timeout"),
+            (500, "internal"),
+        ] {
+            assert_eq!(
+                crate::service::ApiError::Status(status, String::new()).code(),
+                code
+            );
+        }
     }
 
     #[tokio::test]
