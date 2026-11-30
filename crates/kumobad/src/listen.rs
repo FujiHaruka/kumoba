@@ -198,6 +198,15 @@ pub fn serve<S>(
     });
 }
 
+const KEEPALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new()
+    .with_time(Duration::from_secs(60))
+    .with_interval(Duration::from_secs(15))
+    .with_retries(4);
+
+pub fn keep_alive(stream: &TcpStream) -> std::io::Result<()> {
+    socket2::SockRef::from(stream).set_tcp_keepalive(&KEEPALIVE)
+}
+
 fn accept(
     stream: TcpStream,
     tcp: &Tcp,
@@ -209,6 +218,7 @@ fn accept(
 ) {
     let listener = tcp.kind;
     let peer = stream.peer_addr().ok();
+    let _ = keep_alive(&stream);
     let stream = Permitted::new(stream, permit);
     let Some(acceptor) = tcp.tls.clone() else {
         serve(stream, service, token, listener, limits);
@@ -409,7 +419,7 @@ impl Listening {
 
 #[cfg(test)]
 mod tests {
-    use super::{Permitted, RefusalLog, open_files, raise_open_file_limit};
+    use super::{Permitted, RefusalLog, keep_alive, open_files, raise_open_file_limit};
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -418,6 +428,28 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         sync::Semaphore,
     };
+
+    #[tokio::test]
+    async fn accepted_tcp_connections_probe_a_silent_peer_after_a_minute() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let socket = socket2::SockRef::from(&accepted);
+        assert!(!socket.keepalive().unwrap());
+        keep_alive(&accepted).unwrap();
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(15)
+        );
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 4);
+    }
 
     #[tokio::test]
     async fn an_upgraded_connection_keeps_its_slot_until_it_closes() {
