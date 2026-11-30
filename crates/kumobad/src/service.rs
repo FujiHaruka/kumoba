@@ -1669,9 +1669,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_scrape_does_not_wait_for_a_boot_and_a_failed_boot_is_counted() {
+    async fn a_scrape_does_not_wait_for_a_boot() {
         let root = tempfile::tempdir().unwrap();
-        let (service, id) = booting_service(root.path(), Duration::from_millis(300)).await;
+        let (service, id) = booting_service(root.path(), Duration::from_secs(60)).await;
         let booting = begin_boot(&service, &id).await;
         let during = tokio::time::timeout(PROMPTLY, crate::metrics::host(&service))
             .await
@@ -1680,7 +1680,14 @@ mod tests {
         assert!(!booting.is_finished());
         assert!(during.contains("\nkumobad_running 1\n"), "{during}");
         assert!(during.contains("\nkumobad_boot_failures_total 0\n"));
-        assert!(booting.await.unwrap().is_err());
+        booting.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_boot_is_counted_and_not_timed() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, id) = booting_service(root.path(), Duration::from_millis(200)).await;
+        assert!(service.start(&id).await.is_err());
         let after = scraped(crate::metrics::host(&service).await);
         assert!(
             after.contains("\nkumobad_boot_failures_total 1\n"),
