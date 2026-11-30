@@ -206,13 +206,30 @@ impl Runtime {
         config.validate()?;
         self.inner.validate_secrets(config)?;
         let deadline = tokio::time::Instant::now() + wait;
-        let machine = if is_machine(&config.image) {
-            Some(slot_by(&self.inner.macos_capacity, deadline).await?)
-        } else {
-            None
-        };
-        let running = slot_by(&self.inner.capacity, deadline).await?;
-        Ok(Reservation { running, machine })
+        if !is_machine(&config.image) {
+            let running = slot_by(&self.inner.capacity, deadline).await?;
+            return Ok(Reservation {
+                running,
+                machine: None,
+            });
+        }
+        loop {
+            let running = slot_by(&self.inner.capacity, deadline).await?;
+            if let Ok(machine) = free_slot(&self.inner.macos_capacity) {
+                return Ok(Reservation {
+                    running,
+                    machine: Some(machine),
+                });
+            }
+            drop(running);
+            let machine = slot_by(&self.inner.macos_capacity, deadline).await?;
+            if let Ok(running) = free_slot(&self.inner.capacity) {
+                return Ok(Reservation {
+                    running,
+                    machine: Some(machine),
+                });
+            }
+        }
     }
 
     pub fn capacity(&self) -> Capacity {

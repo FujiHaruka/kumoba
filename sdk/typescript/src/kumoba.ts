@@ -94,6 +94,8 @@ function pemFile(
   }
 }
 
+const OLDER_DAEMON_RECHECK_MS = 10 * 60 * 1000;
+
 function refusesStartOnCreate(error: unknown): boolean {
   return (
     error instanceof KumobaError &&
@@ -157,7 +159,7 @@ export class Kumoba {
   private readonly api: Api;
   private readonly defaultUser: string | undefined;
   private readonly publicUrl: string | null;
-  private createStarts = true;
+  private twoCallCreateUntil = 0;
 
   /**
    * With no options, connects to the kumobad that `KUMOBA_URL` names or, failing that,
@@ -202,7 +204,9 @@ export class Kumoba {
   }
 
   async capacity(options: CallOptions = {}): Promise<Capacity> {
-    return withDeadline(options, (signal) => this.api.capacity(signal));
+    const capacity = await withDeadline(options, (signal) => this.api.capacity(signal));
+    this.twoCallCreateUntil = 0;
+    return capacity;
   }
 
   /** Create a sandbox and, unless `start: false`, boot it. */
@@ -220,13 +224,13 @@ export class Kumoba {
       };
       const waitMs = options.waitMs !== undefined ? { waitMs: options.waitMs } : {};
       const start = options.start ?? true;
-      if (start && this.createStarts) {
+      if (start && Date.now() >= this.twoCallCreateUntil) {
         try {
           const summary = await this.api.create({ ...request, start: true, ...waitMs }, signal);
           return new Sandbox(this.context(options.user), toInfo(summary));
         } catch (error) {
           if (!refusesStartOnCreate(error)) throw error;
-          this.createStarts = false;
+          this.twoCallCreateUntil = Date.now() + OLDER_DAEMON_RECHECK_MS;
         }
       }
       const summary = await this.api.create({ ...request, ...waitMs }, signal);
