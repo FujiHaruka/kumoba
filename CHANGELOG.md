@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- HTTP API: preview replies carry their own error codes: `forbidden` (403, the preview token is invalid or expired), `bad_gateway` (502, the port or live view in the sandbox could not be reached or sent a reply kumobad cannot read) and `gateway_timeout` (504, no response headers within 30 s). They carried `internal` before, which read as a daemon failure. The TypeScript SDK's `KumobaErrorCode` lists the new codes.
+
 ## [0.7.1] - 2026-11-26
 
 ### Changed

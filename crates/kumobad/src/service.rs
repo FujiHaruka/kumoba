@@ -45,6 +45,7 @@ impl ApiError {
     pub fn code(&self) -> &'static str {
         match self.status() {
             400 => "invalid_request",
+            403 => "forbidden",
             404 => "not_found",
             408 => "request_timeout",
             409 => "conflict",
@@ -52,6 +53,8 @@ impl ApiError {
             422 => "guest_error",
             426 => "upgrade_required",
             429 => "capacity",
+            502 => "bad_gateway",
+            504 => "gateway_timeout",
             _ => "internal",
         }
     }

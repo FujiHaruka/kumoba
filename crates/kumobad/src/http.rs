@@ -1732,6 +1732,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bad_preview_token_is_forbidden_not_internal() {
+        let request = Request::get("/v1/preview/not-a-token/")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (status, body) = api_error(request).await;
+        assert_eq!(status, 403);
+        assert_eq!(body["error"], "forbidden");
+    }
+
+    #[test]
+    fn gateway_statuses_have_their_own_codes() {
+        for (status, code) in [
+            (403, "forbidden"),
+            (502, "bad_gateway"),
+            (504, "gateway_timeout"),
+            (500, "internal"),
+        ] {
+            assert_eq!(
+                crate::service::ApiError::Status(status, String::new()).code(),
+                code
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_request_body_over_the_limit_is_request_too_large() {
         let request = Request::post("/v1/sandboxes")
             .header("authorization", "Bearer token")
