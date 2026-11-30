@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- Default image: the desktop starts the accessibility bus and waits for it before starting its apps, so they all register with it and `accessibilityTree()` right after the desktop starts no longer fails now and then with "Couldn't connect to accessibility bus". If the bus does not come up within 15 s the desktop still starts and says so on stderr.
+
 ## [0.7.1] - 2026-11-26
 
 ### Changed

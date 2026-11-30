@@ -83,6 +83,18 @@ def display_ready():
     return subprocess.run(["xdpyinfo"], env=env(), capture_output=True).returncode == 0
 
 
+def accessibility_bus_ready():
+    try:
+        reply = subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
+             "--method", "org.a11y.Bus.GetAddress", "--timeout", "5"],
+            env=env(), capture_output=True, text=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return reply.returncode == 0 and "unix:" in reply.stdout
+
+
 def start_process(name):
     if name == "xvfb":
         if not running("xvfb"):
@@ -102,6 +114,8 @@ def start_process(name):
         (STATE / "dbus.env").write_text("".join(f"{k}={v}\n" for k, v in pairs.items()) + "NO_AT_BRIDGE=0\nGTK_MODULES=gail:atk-bridge\n")
         if shutil.which("gsettings"):
             subprocess.run(["gsettings", "set", "org.gnome.desktop.interface", "toolkit-accessibility", "true"], env=env(), capture_output=True)
+        if shutil.which("gdbus") and not wait_for(accessibility_bus_ready, 15):
+            print("kumoba-desktop: the accessibility bus did not start; the accessibility tree may be empty", file=sys.stderr)
     spawn(name)
     wait_for(lambda: running(name), 10)
 
