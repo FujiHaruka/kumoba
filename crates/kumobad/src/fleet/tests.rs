@@ -3189,3 +3189,205 @@ async fn an_import_the_fleet_refuses_answers_while_the_body_is_still_coming() {
     }
     assert_eq!(first.sandboxes(), 0);
 }
+
+fn strings(list: &[&str]) -> Vec<String> {
+    list.iter().map(|each| (*each).to_string()).collect()
+}
+
+#[test]
+fn a_code_file_takes_the_place_of_the_code_argument_and_not_both() {
+    let code = super::pairing::encode(&json!({
+        "url": "https://h:1", "previewUrl": null, "fingerprint": "ab".repeat(32), "pairingToken": "t"
+    }));
+    for labels_allowed in [true, false] {
+        let options = super::parse_add(
+            &strings(&[
+                "--code-file",
+                "-",
+                "--url",
+                "https://other:7788",
+                "--name",
+                "n",
+            ]),
+            labels_allowed,
+        )
+        .unwrap();
+        assert_eq!(options.code_file, Some(PathBuf::from("-")));
+        assert_eq!(options.code, None);
+        assert_eq!(options.url.as_deref(), Some("https://other:7788"));
+        assert_eq!(options.name.as_deref(), Some("n"));
+        for args in [
+            [code.as_str(), "--code-file", "-"],
+            ["--code-file", "code.txt", code.as_str()],
+        ] {
+            let error = super::parse_add(&strings(&args), labels_allowed)
+                .err()
+                .unwrap();
+            assert!(error.contains("not both"), "{args:?}: {error}");
+        }
+        let error = super::parse_add(
+            &strings(&["--code-file", "-", "--token-file", "t"]),
+            labels_allowed,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("does not go with a pairing code"), "{error}");
+    }
+    let options =
+        super::parse_add(&strings(&["--code-file", "-", "--label", "a=b"]), true).unwrap();
+    assert_eq!(options.labels.get("a").map(String::as_str), Some("b"));
+    assert!(super::parse_add(&strings(&["--code-file", "-", "--label", "a=b"]), false).is_err());
+    let error = super::parse_add(&strings(&["--code-file"]), true)
+        .err()
+        .unwrap();
+    assert!(error.contains("needs a value"), "{error}");
+}
+
+#[test]
+fn a_code_file_or_stdin_gives_its_trimmed_text_as_the_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("code");
+    std::fs::write(&file, "  kfp1.from-file\r\n").unwrap();
+    let options = |path: &std::path::Path| super::AddOptions {
+        code_file: Some(path.to_path_buf()),
+        ..super::AddOptions::default()
+    };
+    let read = |path: &std::path::Path, stdin: &str| {
+        super::read_code(options(path), std::io::Cursor::new(stdin.to_string()))
+    };
+    let from_stdin = read(std::path::Path::new("-"), "\nkfp1.from-stdin\n\n").unwrap();
+    assert_eq!(from_stdin.code.as_deref(), Some("kfp1.from-stdin"));
+    assert_eq!(from_stdin.code_file, None);
+    assert_eq!(
+        read(&file, "kfp1.ignored").unwrap().code.as_deref(),
+        Some("kfp1.from-file")
+    );
+    assert_eq!(
+        read(std::path::Path::new("-"), "").unwrap().code.as_deref(),
+        Some("")
+    );
+    let huge = format!("kfp1.{}", "a".repeat(200 * 1024));
+    let cut = read(std::path::Path::new("-"), &huge)
+        .unwrap()
+        .code
+        .unwrap();
+    assert!(cut.len() < huge.len());
+    let missing = read(&dir.path().join("missing"), "").err().unwrap();
+    assert!(missing.starts_with("cannot read"), "{missing}");
+    let untouched = super::read_code(
+        super::AddOptions {
+            code: Some("kfp1.argument".into()),
+            ..super::AddOptions::default()
+        },
+        std::io::Cursor::new("kfp1.stdin"),
+    )
+    .unwrap();
+    assert_eq!(untouched.code.as_deref(), Some("kfp1.argument"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_from_stdin_or_a_file_pairs_and_repairs_as_the_argument_does() {
+    let host = PairingHost::new("piped").await;
+    let dir = tempfile::tempdir().unwrap();
+    let (hosts, key) = (dir.path().join("hosts.json"), dir.path().join("key"));
+    let lookup = |name: &str| match name {
+        "KUMOBA_FLEET_HOSTS" => Some(hosts.clone().into_os_string()),
+        "KUMOBA_FLEET_KEY_FILE" => Some(key.clone().into_os_string()),
+        _ => None,
+    };
+    let store = || Store::open(hosts.clone(), &key).unwrap();
+    let stdin = |text: String| std::io::Cursor::new(text);
+
+    let code = host.code();
+    for bad in ["", "\n", "not-a-code\n", "kfp1.!!!\n"] {
+        let error = super::add(&lookup, &strings(&["--code-file", "-"]), stdin(bad.into()))
+            .await
+            .unwrap_err();
+        assert!(error.contains("not a pairing code"), "{bad:?}: {error}");
+    }
+    let error = super::add(
+        &lookup,
+        &strings(&["--code-file", "-", "--url", "http://127.0.0.1:1"]),
+        stdin(code.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("https://"), "{error}");
+    assert_eq!(
+        host.tokens.lock().unwrap().len(),
+        1,
+        "a refused code was spent"
+    );
+    assert!(store().load().unwrap().is_empty());
+
+    let added = super::add(
+        &lookup,
+        &strings(&[
+            "--code-file",
+            "-",
+            "--url",
+            &host.url,
+            "--name",
+            "piped-fleet",
+            "--label",
+            "rack=r1",
+        ]),
+        stdin(format!("{code}\n")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(added, 0);
+    assert!(host.tokens.lock().unwrap().is_empty());
+    let record = store().load().unwrap().remove(0);
+    assert_eq!(record.host_id, "piped");
+    assert_eq!(record.url, host.url);
+    assert_eq!(record.labels.get("rack").map(String::as_str), Some("r1"));
+    let issued = |record: &super::hosts::HostRecord| super::pairing::Paired {
+        host_id: record.host_id.clone(),
+        credentials: store().credentials(record).unwrap(),
+        not_after_ms: 0,
+    };
+    assert!(
+        issued(&record).describe().contains("CN=piped-fleet "),
+        "{}",
+        issued(&record).describe()
+    );
+
+    let file = dir.path().join("code");
+    for bad in ["", "kfp1.\n"] {
+        std::fs::write(&file, bad).unwrap();
+        let error = super::repair(
+            &lookup,
+            &strings(&["piped", "--code-file", file.to_str().unwrap()]),
+            std::io::empty(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("not a pairing code"), "{bad:?}: {error}");
+    }
+    let before = store().credentials(&store().load().unwrap()[0]).unwrap();
+    std::fs::write(&file, host.code()).unwrap();
+    let repaired = super::repair(
+        &lookup,
+        &strings(&[
+            "piped",
+            "--code-file",
+            file.to_str().unwrap(),
+            "--name",
+            "renamed",
+        ]),
+        std::io::empty(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repaired, 0);
+    assert!(host.tokens.lock().unwrap().is_empty());
+    let record = store().load().unwrap().remove(0);
+    assert_eq!(record.labels.get("rack").map(String::as_str), Some("r1"));
+    let after = store().credentials(&record).unwrap();
+    assert_ne!(
+        before.key_pem, after.key_pem,
+        "repair kept the old client key"
+    );
+    assert!(issued(&record).describe().contains("CN=renamed "));
+}
