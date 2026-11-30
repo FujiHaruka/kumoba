@@ -80,7 +80,7 @@ A create with `"start": true` and `POST /v1/run` go to a host that:
 - serves the image;
 - carries every label in the request's `placement`, such as `"placement": {"zone": "a"}`.
 
-Among those it takes the one with the most free running slots. When that host answers 429 because it filled up meanwhile, the fleet tries the next one at once. When all are full it answers 429 `capacity` with `Retry-After: 5`, or, with `waitMs`, keeps trying every 250 ms until then (with a single matching host it hands `waitMs` to that host, which serves waiting requests in order). A create without `start` goes to the host with the most free slots. For a macOS image the fleet skips hosts whose macOS slots are all taken and ranks the rest by their free macOS slots, from the image's `kind` in `/v1/info`. A host on the previous kumoba version reports no `kind`; the fleet ranks it by its running slots and lets its own 429 move the request on.
+Among those it takes the one with the most free running slots. When that host answers 429 because it filled up meanwhile, the fleet tries the next one at once. When all are full it answers 429 `capacity` with `Retry-After: 5`, or, with `waitMs`, keeps trying every 250 ms until then (with a single matching host it hands `waitMs` to that host, which serves waiting requests in order). A create without `start` goes to the host with the most free slots. For a macOS image the fleet skips hosts whose macOS slots are all taken and ranks the rest by their free macOS slots, from the image's `kind` in `/v1/info`. A host on the previous kumoba version reports no `kind`; the fleet ranks it by its running slots and lets its own 429 move the request on. Hosts with `KUMOBAD_ADMIT_BY_MEMORY=1` report a memory budget, and for a Linux image the fleet uses it: it skips hosts whose whole budget is smaller than the sandbox's `memoryMib` (4096 when the create names none), and ranks the rest by the smaller of their free slots and how many such sandboxes their free memory holds, so a host whose memory is taken is not tried first. A host whose budget is full answers 429 and one too small for the sandbox answers 422 `exceeds_host_memory`; either way the fleet moves on. When no host's budget can ever hold the sandbox, the fleet answers 422 `exceeds_host_memory` at once, even with `waitMs`.
 
 ## Health, drain and versions
 
@@ -103,6 +103,21 @@ d371e8385e751d26 https://host-a.example.com:7788: active tls version=0.10.0 gues
 ```
 
 A host whose `/v1/info` reports a different `hostId` than the one it was added with is `refused`, and calls on its ids answer `host_unavailable`, because the machine at that address is no longer the one the fleet knew. Remove and add it again.
+
+## Metrics
+
+`GET /metrics` on the fleet, with the fleet's token, serves every active or draining host's own metrics with a `host` label, plus each host's state, drain and running slots. One Prometheus job on the fleet is enough to graph capacity, boot times and refusals across hosts:
+
+```yaml
+scrape_configs:
+  - job_name: kumobad-fleet
+    authorization:
+      credentials_file: /etc/prometheus/kumobad-fleet.token
+    static_configs:
+      - targets: ["127.0.0.1:7798"]
+```
+
+`kumobad_fleet_host_metrics_up` is 0 for a host the fleet could not read or whose answer was not valid Prometheus text, and `kumobad_fleet_host_state` tells a host that is down from one that answered badly. See [Metrics](/http-api#metrics) for every series.
 
 ## What differs from one kumobad
 
