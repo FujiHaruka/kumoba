@@ -21,6 +21,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 - kumobad logs `token_file_readable` with the path and mode, at startup and after each reload, when a token file is readable by its group or others.
 - `kumobad host init [--address ...]` prepares a host for a fleet: it writes a self-signed server certificate for every address it knows plus `--address`, and a client CA, to `$KUMOBA_HOME/tls/`, and prints a pairing code. Without the `KUMOBAD_TLS_*` variables kumobad then serves those files over TLS on `0.0.0.0:7788` and `0.0.0.0:7789` with client certificates required. `kumobad host pair-code` prints another code.
 - `POST /v1/pair` takes a pairing code's one-time token and a CSR and returns a client certificate the host's CA signed, that CA and the bearer token. A TLS connection without a client certificate may make only this request; every other request on it is refused with 403. A token works once, expires after an hour and is stored hashed; 5 wrong tokens within a minute lock pairing for the rest of that minute.
+- Rust crate: `kumoba::local_ipv4_addresses` lists this machine's IPv4 addresses, the set egress checks treat as the host's own.
 - `POST /v1/sandboxes` and `POST /v1/run` take a `placement` object, such as `{"zone": "a"}`, for a fleet of kumobad hosts to pick a host by. A single kumobad accepts and ignores it, so one request works against both.
 
 ### Changed

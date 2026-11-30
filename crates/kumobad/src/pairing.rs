@@ -622,8 +622,12 @@ mod listener_tests {
         }
 
         fn code(&self) -> Code {
+            self.code_issued_at(now_ms())
+        }
+
+        fn code_issued_at(&self, issued_ms: u64) -> Code {
             let state = self.home.path().join("state");
-            let (token, _) = issue(&state, now_ms()).unwrap();
+            let (token, _) = issue(&state, issued_ms).unwrap();
             let text = encode(&Code {
                 url: format!("https://localhost:{}", self.api.port()),
                 preview_url: None,
@@ -834,6 +838,19 @@ mod listener_tests {
             .unwrap();
             assert_eq!(reply.status, status, "{}", reply.body);
         }
+        let stale = host.code_issued_at(now_ms() - TOKEN_LIFETIME_MS);
+        let (fresh, _) = testing::csr("fleet");
+        let expired = call(
+            host.api,
+            anonymous.clone(),
+            "POST",
+            "/v1/pair",
+            &pair_body(&stale.pairing_token, &fresh),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(expired.status, 403, "{}", expired.body);
         let (again, _) = testing::csr("fleet");
         let replay = call(
             host.api,
@@ -851,14 +868,6 @@ mod listener_tests {
     #[tokio::test]
     async fn certificates_the_host_ca_did_not_issue_fail_the_handshake() {
         let host = running_host().await;
-        let stranger = crate::tls::testing::Authority::new("another CA").client();
-        let foreign = host.client(Some((&stranger.pem, &stranger.key_pem)));
-        let refused = call(host.api, foreign, "GET", "/v1/images", "", &[BEARER]).await;
-        assert!(
-            refused.is_err(),
-            "a certificate from another CA was let in, as an anonymous pairing connection or otherwise"
-        );
-
         let code = host.code();
         let (csr, leaf_key) = testing::csr("fleet");
         let paired = call(
@@ -872,6 +881,24 @@ mod listener_tests {
         .await
         .unwrap();
         let leaf = paired.body["certificate"].as_str().unwrap().to_string();
+        let leaf_key_pem = leaf_key.serialize_pem();
+        let issued = host.client(Some((&leaf, &leaf_key_pem)));
+        let control = call(host.api, issued, "GET", "/v1/images", "", &[BEARER])
+            .await
+            .unwrap();
+        assert_eq!(
+            control.status, 200,
+            "the issued certificate itself must work"
+        );
+
+        let stranger = crate::tls::testing::Authority::new("another CA").client();
+        let foreign = host.client(Some((&stranger.pem, &stranger.key_pem)));
+        let refused = call(host.api, foreign, "GET", "/v1/images", "", &[BEARER]).await;
+        assert!(
+            refused.is_err(),
+            "a certificate from another CA was let in, as an anonymous pairing connection or otherwise"
+        );
+
         let issuer = Issuer::from_ca_cert_pem(&leaf, leaf_key).unwrap();
         let child_key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::default();
