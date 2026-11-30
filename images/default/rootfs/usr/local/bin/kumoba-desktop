@@ -15,6 +15,10 @@ NOVNC_PORT = 6080
 VIEW_PORT = 6090
 VIEW = "/usr/local/bin/kumoba-view"
 STATE = Path.home() / ".kumoba-desktop"
+VIEW_TOKEN = STATE / "view.token"
+WATCH_TOKEN = STATE / "view-watch.token"
+HANDED_OVER = {"KUMOBA_DESKTOP_VIEW_TOKEN": VIEW_TOKEN, "KUMOBA_DESKTOP_WATCH_TOKEN": WATCH_TOKEN}
+TOKEN_FLAGS = ["--token-file", str(VIEW_TOKEN), "--watch-token-file", str(WATCH_TOKEN)]
 PROCESSES = {
     "xvfb": ["Xvfb", DISPLAY, "-screen", "0", f"{WIDTH}x{HEIGHT}x24", "-ac", "-nolisten", "tcp"],
     "xfce4": ["startxfce4"],
@@ -50,7 +54,8 @@ BUTTONS = {"left": "1", "middle": "2", "right": "3"}
 
 def env():
     values = dict(os.environ, DISPLAY=DISPLAY)
-    values.pop("KUMOBA_VIEW_TOKEN", None)
+    for name in ["KUMOBA_VIEW_TOKEN", "KUMOBA_VIEW_WATCH_TOKEN", *HANDED_OVER]:
+        values.pop(name, None)
     bus = STATE / "dbus.env"
     if bus.is_file():
         for line in bus.read_text().splitlines():
@@ -64,10 +69,43 @@ def running(name):
     return subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", PATTERNS[name]], capture_output=True).returncode == 0
 
 
+def handed():
+    tokens = {path: os.environ.get(name, "") for name, path in HANDED_OVER.items()}
+    return tokens if all(tokens.values()) else None
+
+
+def command(name):
+    return PROCESSES[name] + (TOKEN_FLAGS if name == "view" and handed() else [])
+
+
+def watching():
+    return VIEW_TOKEN.is_file() and WATCH_TOKEN.is_file() and subprocess.run(
+        ["pgrep", "-u", str(os.getuid()), "-f", " ".join(PROCESSES["view"] + TOKEN_FLAGS)], capture_output=True
+    ).returncode == 0
+
+
+def take_tokens():
+    tokens = handed()
+    if not tokens:
+        return False
+    changed = False
+    STATE.mkdir(parents=True, exist_ok=True)
+    for path, token in tokens.items():
+        if path.is_file() and path.read_text().strip() == token:
+            continue
+        fresh = path.with_name(path.name + ".new")
+        fresh.unlink(missing_ok=True)
+        with os.fdopen(os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+            file.write(token + "\n")
+        fresh.replace(path)
+        changed = True
+    return changed
+
+
 def spawn(name):
     STATE.mkdir(parents=True, exist_ok=True)
     log = open(STATE / f"{name}.log", "ab")
-    subprocess.Popen(PROCESSES[name], env=env(), stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    subprocess.Popen(command(name), env=env(), stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
 
 
 def wait_for(check, seconds=15):
@@ -112,11 +150,15 @@ def stop_process(name):
 
 
 def start():
-    names = ["xvfb", "xfce4", "x11vnc", "novnc"] + (["view"] if os.access(VIEW, os.X_OK) else [])
+    viewing = os.access(VIEW, os.X_OK)
+    changed = viewing and take_tokens()
+    if viewing and running("view") and (changed or (handed() and not watching())):
+        stop_process("view")
+    names = ["xvfb", "xfce4", "x11vnc", "novnc"] + (["view"] if viewing else [])
     for name in names:
         if not running(name):
             start_process(name)
-    print(json.dumps({name: running(name) for name in PROCESSES}))
+    print(json.dumps({**{name: running(name) for name in PROCESSES}, "watch": watching()}))
 
 
 def restart(name):

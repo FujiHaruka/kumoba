@@ -5,22 +5,24 @@ import { createDecoder } from "../src/view/decoder.js";
 
 const live = process.env.KUMOBA_DESKTOP_LIVE === "1";
 
-async function firstFrame(base: string) {
+async function firstFrame(base: string, search = "") {
   const codec = await createDecoder();
-  const url = new URL("stream", base);
+  const url = new URL(`stream${search}`, base);
   url.protocol = "ws:";
   const socket = new WebSocket(url);
   socket.binaryType = "arraybuffer";
   try {
-    return await new Promise<{ width: number; height: number; colours: number }>(
+    return await new Promise<{ width: number; height: number; colours: number; watch: boolean }>(
       (resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("the stream sent no frame")), 30_000);
         let size = { width: 0, height: 0 };
+        let watch = false;
         socket.onerror = () => reject(new Error("the stream did not open"));
         socket.onmessage = (event) => {
           const view = new DataView(event.data as ArrayBuffer);
           if (view.getUint8(0) === 1) {
             size = { width: view.getUint16(1, true), height: view.getUint16(3, true) };
+            watch = (view.getUint8(7) & 2) !== 0;
             if (!codec.kv_open(size.width, size.height)) reject(new Error("unsupported size"));
             return;
           }
@@ -34,7 +36,7 @@ async function firstFrame(base: string) {
             codec.kv_pixels(),
             size.width * size.height
           );
-          resolve({ ...size, colours: new Set(pixels).size });
+          resolve({ ...size, colours: new Set(pixels).size, watch });
         };
       }
     );
@@ -101,7 +103,18 @@ describe.skipIf(!live)("default image desktop", () => {
     const base = view.url ?? "";
     expect(await (await fetch(base)).text()).toContain("viewer.js");
     const frame = await firstFrame(base);
-    expect(frame).toMatchObject({ width: 1024, height: 768 });
+    expect(frame).toMatchObject({ width: 1024, height: 768, watch: false });
     expect(frame.colours).toBeGreaterThan(8);
+
+    const watching = await sandbox.desktop.liveView({ ttlSeconds: 60, watchOnly: true });
+    expect(watching.viewer).toBe("stream");
+    expect(watching.path).not.toBe(view.path);
+    const watched = watching.url ?? "";
+    expect(await (await fetch(watched)).text()).toContain("viewer.js");
+    expect(await firstFrame(watched)).toMatchObject({ width: 1024, watch: true });
+    expect(await firstFrame(watched, "?token=guess")).toMatchObject({ watch: true });
+    expect(await firstFrame(base)).toMatchObject({ width: 1024, watch: false });
+    const again = await sandbox.desktop.liveView({ ttlSeconds: 60 });
+    expect(await firstFrame(again.url ?? "")).toMatchObject({ watch: false });
   }, 600_000);
 });

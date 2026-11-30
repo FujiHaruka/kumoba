@@ -4,6 +4,9 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- Live view: the desktop link comes with a watch-only one. `kumoba desktop` and `POST /v1/sandboxes/{id}/desktop` return `watchUrl` and `watchPath` next to `url`, and in the TypeScript SDK `desktop.liveView({ watchOnly: true })` returns that link. It shows the desktop and the engine ignores its keyboard, mouse and clipboard, so changing the link or the page doesn't give control: the access is signed into the link, and kumobad opens the stream with a watch token the browser never sees. There is no watch link for the noVNC viewer, or for an image whose desktop helper is from 0.7.1 or earlier; the response then leaves `watchUrl` out, and the SDK throws `upgrade_required` instead of returning a link that controls the desktop. An older kumobad refuses a watch link instead of reading it as a full one.
 ### Changed
 
 - HTTP API: preview replies carry their own error codes: `forbidden` (403, the preview token is invalid or expired), `bad_gateway` (502, the port or live view in the sandbox could not be reached or sent a reply kumobad cannot read) and `gateway_timeout` (504, no response headers within 30 s). They carried `internal` before, which read as a daemon failure. The TypeScript SDK's `KumobaErrorCode` lists the new codes.

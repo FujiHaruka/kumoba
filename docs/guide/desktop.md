@@ -58,6 +58,16 @@ Only text is exchanged, up to 200,000 bytes.
 
 The live view's engine also runs on its own, in any Linux container or VM with an X display. See [Use the live view in any container](/guide/live-view-anywhere).
 
+## Share a link that only watches
+
+`kumoba desktop` also prints `watchUrl`, a link to the same desktop without keyboard, mouse or clipboard, for someone who should see what happens but not take part. The viewer page shows "Watching only". It expires with `url`.
+
+```sh
+kumoba desktop "$id" --user kumoba --json | jq -r .watchUrl
+```
+
+Changing the link or the page doesn't give control: the access is signed into the link, and the engine ignores the input of a stream kumobad opened for watching. `watchUrl` is missing when the link opens noVNC, which has no watch-only mode, and with an image from kumoba 0.7.1 or earlier, whose desktop helper doesn't start the engine for it. From code, `sandbox.desktop.liveView({ watchOnly: true })` returns the link, and throws instead of returning one that controls the desktop.
+
 ## Use the noVNC viewer instead
 
 Images built for kumoba 0.4 or earlier don't include the viewer, so `kumoba desktop` opens noVNC for them. To get noVNC on a newer image, ask for it:
