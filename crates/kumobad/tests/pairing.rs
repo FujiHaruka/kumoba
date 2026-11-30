@@ -55,6 +55,10 @@ fn post(socket: &Path, path: &str, body: &str) -> (u16, serde_json::Value) {
     (status, serde_json::from_str(body).unwrap())
 }
 
+fn parsed(line: &str) -> serde_json::Value {
+    serde_json::from_str(line).unwrap_or_else(|_| panic!("a stderr line is not JSON: {line}"))
+}
+
 fn csr() -> String {
     let key = rcgen::KeyPair::generate().unwrap();
     rcgen::CertificateParams::new(Vec::<String>::new())
@@ -109,16 +113,16 @@ fn host_init_prints_a_code_the_daemon_accepts_once() {
     let (sender, lines) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if let Ok(line) = serde_json::from_str::<serde_json::Value>(&line) {
-                let _ = sender.send(line);
-            }
+            let _ = sender.send(line);
         }
     });
     let mut seen = Vec::new();
     let mut next_event = |event: &str| loop {
-        let line: serde_json::Value = lines
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|_| panic!("no {event} line"));
+        let line = parsed(
+            &lines
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("no {event} line")),
+        );
         seen.push(line.clone());
         if line["event"] == event {
             break line;
@@ -150,7 +154,7 @@ fn host_init_prints_a_code_the_daemon_accepts_once() {
         0
     );
     assert!(daemon.wait().unwrap().success());
-    seen.extend(lines.iter());
+    seen.extend(lines.iter().map(|line| parsed(&line)));
     for line in &seen {
         assert_eq!(line["type"], "kumobad", "{line}");
         assert!(

@@ -154,4 +154,81 @@ mod tests {
             .collect();
         assert!(offenders.is_empty(), "{offenders:?}");
     }
+
+    fn function_of(lines: &[&str], index: usize) -> Option<String> {
+        lines[..=index].iter().rev().find_map(|line| {
+            let mut words = line.split_whitespace().skip_while(|word| {
+                [
+                    "pub",
+                    "pub(crate)",
+                    "pub(super)",
+                    "async",
+                    "const",
+                    "unsafe",
+                ]
+                .contains(word)
+            });
+            (words.next() == Some("fn")).then(|| {
+                words
+                    .next()
+                    .unwrap_or_default()
+                    .split(['(', '<'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+        })
+    }
+
+    #[test]
+    fn only_command_line_paths_write_to_stderr_outside_this_module() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&src, &mut files);
+        let allowed = [
+            ("main.rs", "main"),
+            ("main.rs", "host_command"),
+            ("main.rs", "print_pair_code"),
+            ("fleet/mod.rs", "main"),
+        ];
+        let mut offenders = Vec::new();
+        for path in &files {
+            let relative = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            if relative == "stderr.rs" || relative.starts_with("bin/") {
+                continue;
+            }
+            let text = std::fs::read_to_string(path).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if !["eprintln!", "eprint!", "stderr()", "io::stderr"]
+                    .iter()
+                    .any(|writer| line.contains(writer))
+                {
+                    continue;
+                }
+                let function = function_of(&lines, index).unwrap_or_default();
+                if !allowed.contains(&(relative.as_str(), function.as_str())) {
+                    offenders.push(format!("{relative}:{} in {function}", index + 1));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "{offenders:?}");
+    }
+
+    #[test]
+    fn the_stderr_guard_names_the_function_a_line_is_in() {
+        let lines = [
+            "pub async fn serve(",
+            "    let x = 1;",
+            "    fn helper<T>(value: T) {",
+            "        eprintln!(\"x\");",
+        ];
+        assert_eq!(function_of(&lines, 1).as_deref(), Some("serve"));
+        assert_eq!(function_of(&lines, 3).as_deref(), Some("helper"));
+        assert_eq!(function_of(&lines[1..2], 0), None);
+    }
 }

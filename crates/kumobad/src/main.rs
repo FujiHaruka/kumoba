@@ -434,9 +434,13 @@ fn fatal(error: &str) {
 
 fn log_reload(event: &str, result: Result<serde_json::Value, String>) {
     let (level, line) = match result {
-        Ok(mut fields) => {
-            fields["ok"] = true.into();
-            (Level::Info, fields)
+        Ok(fields) => {
+            let mut line = match fields {
+                serde_json::Value::Object(fields) => fields,
+                _ => serde_json::Map::new(),
+            };
+            line.insert("ok".into(), true.into());
+            (Level::Info, serde_json::Value::Object(line))
         }
         Err(error) => (
             Level::Error,
@@ -616,6 +620,13 @@ mod tests {
             Ok(serde_json::json!({"next": "levels-ok"})),
         );
         log_reload("levels_reloaded", Err("levels-bad".to_string()));
+        log_reload("levels_reloaded_bare", Ok(serde_json::Value::Null));
+        assert_eq!(
+            crate::stderr::recorded::matching(|line| line["event"] == "levels_reloaded_bare"),
+            [
+                serde_json::json!({"type": "kumobad", "level": "info", "event": "levels_reloaded_bare", "ok": true})
+            ]
+        );
         fatal("levels-fatal");
         let lines = crate::stderr::recorded::matching(|line| {
             line["event"] == "levels_reloaded" || line["error"] == "levels-fatal"

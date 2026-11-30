@@ -11,10 +11,10 @@ fn fatal_line(args: &[&str], env: &[(&str, &str)]) -> (serde_json::Value, i32) {
         .output()
         .unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
-    let line = stderr
-        .lines()
-        .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .unwrap_or_else(|| panic!("no JSON line in {stderr:?}"));
+    let mut lines = stderr.lines();
+    let line = serde_json::from_str(lines.next().unwrap_or_default())
+        .unwrap_or_else(|_| panic!("the first line is not JSON: {stderr:?}"));
+    assert_eq!(lines.next(), None, "{stderr:?}");
     (line, output.status.code().unwrap())
 }
 

@@ -15,15 +15,21 @@ fn write(path: &Path, contents: &str, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+fn parsed(line: &str) -> serde_json::Value {
+    serde_json::from_str(line).unwrap_or_else(|_| panic!("a stderr line is not JSON: {line}"))
+}
+
 fn next_event(
-    lines: &mpsc::Receiver<serde_json::Value>,
+    lines: &mpsc::Receiver<String>,
     seen: &mut Vec<serde_json::Value>,
     event: &str,
 ) -> serde_json::Value {
     loop {
-        let line = lines
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|_| panic!("no {event} line"));
+        let line = parsed(
+            &lines
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("no {event} line")),
+        );
         seen.push(line.clone());
         if line["event"] == event {
             return line;
@@ -68,9 +74,7 @@ fn a_hangup_reloads_the_tokens_and_leaves_kumobad_running() {
     let (sender, lines) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if let Ok(line) = serde_json::from_str(&line) {
-                let _ = sender.send(line);
-            }
+            let _ = sender.send(line);
         }
     });
     let pid = libc::pid_t::try_from(daemon.id()).unwrap();
@@ -107,7 +111,7 @@ fn a_hangup_reloads_the_tokens_and_leaves_kumobad_running() {
 
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     assert!(daemon.wait().unwrap().success());
-    seen.extend(lines.iter());
+    seen.extend(lines.iter().map(|line| parsed(&line)));
     for line in &seen {
         assert_eq!(line["type"], "kumobad", "{line}");
         assert!(
