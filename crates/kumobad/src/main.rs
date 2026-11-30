@@ -361,7 +361,8 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let options = options()?;
-    let acceptors = options.network.tls.as_ref().map(tls::load).transpose()?;
+    let open_files = listen::raise_open_file_limit();
+    let prepared = listen::prepare(options.network)?;
     std::fs::create_dir_all(&options.state_dir).map_err(|error| error.to_string())?;
     let image_names: Vec<String> = options.images.keys().cloned().collect();
     let mut runtime_config =
@@ -398,31 +399,24 @@ async fn run() -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     let token = Arc::new(options.token);
 
-    let network = &options.network;
-    let listening = listen::bind(network, acceptors.as_ref()).await?;
-    let previewing = listening.preview_listen.clone();
-    let scheme = if acceptors.is_some() { "https" } else { "http" };
-    let preview_url = network.preview_url.clone().or_else(|| {
-        previewing
-            .as_ref()
-            .map(|address| format!("{scheme}://{address}"))
-    });
-    service.set_public_url(preview_url.clone());
+    let listening = prepared.bind().await?;
+    service.set_public_url(listening.preview_url.clone());
     let mut ready = serde_json::json!({
         "type": "kumobad",
         "event": "ready",
         "version": env!("CARGO_PKG_VERSION"),
-        "socket": network.socket,
+        "socket": listening.socket,
         "listen": listening.listen,
-        "previewListen": previewing,
-        "previewUrl": preview_url,
+        "previewListen": listening.preview_listen,
+        "previewUrl": listening.preview_url,
         "tokenFile": options.token_file,
         "images": image_names,
     });
-    if let Some(acceptors) = &acceptors {
-        ready["tls"] = serde_json::json!(if acceptors.mutual { "mutual" } else { "server" });
+    if let Some(mode) = listening.tls {
+        ready["tls"] = serde_json::json!(mode);
     }
     eprintln!("{ready}");
+    let socket = listening.socket.clone();
 
     let reaper = service.clone();
     tokio::spawn(async move {
@@ -435,17 +429,18 @@ async fn run() -> Result<(), String> {
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|error| error.to_string())?;
-    listening.serve(
+    let serving = listening.serve(
         service.clone(),
         token,
-        listen::Limits::for_open_files(listen::open_file_limit()),
+        listen::Limits::for_open_files(open_files),
     );
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}
     }
+    serving.stop();
     service.stop_all().await;
-    if let Some(path) = &options.network.socket {
+    if let Some(path) = &socket {
         let _ = std::fs::remove_file(path);
     }
     Ok(())
@@ -454,7 +449,7 @@ async fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{Network, discover_images, network};
-    use crate::tls::{self, testing::*};
+    use crate::tls::testing::*;
     use bytes::Bytes;
     use http_body_util::Empty;
     use hyper_util::rt::TokioIo;
@@ -609,12 +604,24 @@ mod tests {
             .map(|(name, value)| (*name, value.to_str().unwrap()))
             .collect();
         let network = configure(&pairs).unwrap();
-        let acceptors = network.tls.as_ref().map(tls::load).transpose().unwrap();
-        let listening = crate::listen::bind(&network, acceptors.as_ref())
+        let listening = crate::listen::prepare(network)
+            .unwrap()
+            .bind()
             .await
             .unwrap();
         let [api, preview] = listening.addresses().map(Option::unwrap);
-        listening.serve(service, Arc::new(b"token".to_vec()), limits);
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        assert_eq!(
+            listening.preview_url,
+            Some(format!("{scheme}://127.0.0.1:0")),
+            "the default preview URL follows the listener's scheme"
+        );
+        assert_eq!(
+            listening.tls,
+            tls.map(|mutual| if mutual { "mutual" } else { "server" })
+        );
+        assert_eq!(listening.socket.as_deref(), Some(socket.as_path()));
+        let _serving = listening.serve(service, Arc::new(b"token".to_vec()), limits);
         Running {
             _daemon: daemon,
             _dir: dir,
@@ -670,6 +677,29 @@ mod tests {
 
     async fn tcp(address: SocketAddr) -> tokio::net::TcpStream {
         tokio::net::TcpStream::connect(address).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_explicit_preview_url_wins_over_the_listen_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("kumobad.sock");
+        let network = configure(&[
+            ("KUMOBAD_SOCKET", socket.to_str().unwrap()),
+            ("KUMOBAD_PREVIEW_LISTEN", "127.0.0.1:0"),
+            ("KUMOBAD_PREVIEW_URL", "https://previews.example.com"),
+        ])
+        .unwrap();
+        let listening = crate::listen::prepare(network)
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        assert_eq!(
+            listening.preview_url.as_deref(),
+            Some("https://previews.example.com")
+        );
+        assert_eq!(listening.listen, None);
+        assert_eq!(listening.tls, None);
     }
 
     #[tokio::test]
