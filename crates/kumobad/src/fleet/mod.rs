@@ -27,6 +27,7 @@ pub const SETTINGS: listen::Settings = listen::Settings {
     socket: "fleet.sock",
     listen: "127.0.0.1:7798",
     preview_listen: "127.0.0.1:7799",
+    host_files: false,
 };
 
 pub struct Fleet {

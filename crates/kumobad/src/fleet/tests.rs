@@ -837,6 +837,7 @@ impl TlsHost {
                 cert: write(dir.path(), "cert.pem", &server.pem),
                 key: write(dir.path(), "key.pem", &server.key_pem),
                 client_ca: mutual.then(|| write(dir.path(), "ca.pem", &authority.pem())),
+                pairing: false,
             }),
         };
         let listening = crate::listen::prepare(network)

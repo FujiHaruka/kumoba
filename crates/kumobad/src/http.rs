@@ -67,14 +67,19 @@ fn stream_response(content_type: &str, receiver: mpsc::Receiver<Bytes>) -> Respo
 }
 
 pub(crate) async fn read_json<T: DeserializeOwned>(body: Incoming) -> ApiResult<T> {
-    let bytes = tokio::time::timeout(
-        Duration::from_secs(30),
-        Limited::new(body, JSON_LIMIT).collect(),
-    )
-    .await
-    .map_err(|_| ApiError::Status(408, "request body timed out".into()))?
-    .map_err(|_| ApiError::Status(413, "request body too large".into()))?
-    .to_bytes();
+    read_json_within(body, JSON_LIMIT, Duration::from_secs(30)).await
+}
+
+async fn read_json_within<T: DeserializeOwned>(
+    body: Incoming,
+    limit: usize,
+    timeout: Duration,
+) -> ApiResult<T> {
+    let bytes = tokio::time::timeout(timeout, Limited::new(body, limit).collect())
+        .await
+        .map_err(|_| ApiError::Status(408, "request body timed out".into()))?
+        .map_err(|_| ApiError::Status(413, "request body too large".into()))?
+        .to_bytes();
     let bytes = if bytes.is_empty() {
         Bytes::from_static(b"{}")
     } else {
@@ -144,6 +149,113 @@ pub fn authorized(request: &Request<Incoming>, tokens: &crate::tokens::Tokens) -
 pub enum Listener {
     Api,
     Browser,
+    Pairing(Option<std::net::IpAddr>),
+}
+
+const PAIR_LIMIT: usize = 16 * 1024;
+const PAIR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn pair_refused(status: u16, code: &str, message: impl Into<String>) -> Response<Body> {
+    json_response(status, json!({"error": code, "message": message.into()}))
+}
+
+async fn pair(
+    request: Request<Incoming>,
+    service: Arc<Service>,
+    tokens: Arc<crate::tokens::Tokens>,
+    peer: crate::pairing::Peer,
+) -> Response<Body> {
+    use crate::pairing::Refusal;
+    let Some(pairing) = service.pairing() else {
+        return pair_refused(
+            404,
+            "not_found",
+            "pairing is not set up on this host: run kumobad host init",
+        );
+    };
+    let body = match read_json_within::<crate::pairing::PairRequest>(
+        request.into_body(),
+        PAIR_LIMIT,
+        PAIR_BODY_TIMEOUT,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(error) => return error_response(error),
+    };
+    let host_id = service.host_id().to_string();
+    let token = tokens.current();
+    let outcome = tokio::task::spawn_blocking(move || {
+        pairing.pair(
+            &body,
+            &token,
+            &host_id,
+            peer,
+            std::time::Instant::now(),
+            crate::service::now_ms(),
+        )
+    })
+    .await
+    .unwrap_or_else(|error| Err(Refusal::Internal(error.to_string())));
+    match outcome {
+        Ok(paired) => {
+            crate::stderr::line(json!({
+                "type": "kumobad",
+                "event": "paired",
+                "name": paired.name,
+                "notAfterMs": paired.not_after_ms,
+            }));
+            json_response(
+                200,
+                serde_json::to_value(paired).expect("a pairing reply serializes"),
+            )
+        }
+        Err(Refusal::Locked(wait)) => {
+            let mut response = pair_refused(
+                429,
+                "rate_limited",
+                "too many failed pairing attempts; try again later",
+            );
+            response.headers_mut().insert(
+                hyper::header::RETRY_AFTER,
+                hyper::header::HeaderValue::from(wait.as_secs().max(1)),
+            );
+            response
+        }
+        Err(Refusal::Token) => {
+            crate::stderr::line(json!({
+                "type": "kumobad",
+                "event": "pair_refused",
+                "reason": "unknown, used or expired pairing token",
+            }));
+            pair_refused(
+                403,
+                "forbidden",
+                "the pairing token is unknown, used or expired: print a new code with kumobad host pair-code",
+            )
+        }
+        Err(Refusal::Invalid(message)) => pair_refused(400, "invalid_request", message),
+        Err(Refusal::Stale) => {
+            crate::stderr::line(json!({
+                "type": "kumobad",
+                "event": "pair_refused",
+                "reason": "the client CA on disk is not the one kumobad has loaded",
+            }));
+            pair_refused(
+                503,
+                "unavailable",
+                "the host's client CA was replaced on disk but kumobad has not loaded it yet: send kumobad SIGHUP, then pair again with the same code",
+            )
+        }
+        Err(Refusal::Internal(message)) => {
+            crate::stderr::line(json!({
+                "type": "kumobad",
+                "event": "pair_failed",
+                "error": message,
+            }));
+            pair_refused(500, "internal", "pairing failed on the host")
+        }
+    }
 }
 
 pub(crate) fn closing(mut response: Response<Body>) -> Response<Body> {
@@ -177,6 +289,20 @@ pub async fn handle(
     tokens: Arc<crate::tokens::Tokens>,
     listener: Listener,
 ) -> Result<Response<Body>, Infallible> {
+    let pairing = request.method() == hyper::Method::POST && request.uri().path() == "/v1/pair";
+    if matches!(listener, Listener::Pairing(_)) && !pairing {
+        return Ok(closing(json_response(
+            403,
+            json!({"error": "forbidden", "message": "this connection has no client certificate, so it may only call POST /v1/pair"}),
+        )));
+    }
+    if pairing && listener != Listener::Browser {
+        let peer = match listener {
+            Listener::Pairing(peer) => peer,
+            Listener::Api | Listener::Browser => None,
+        };
+        return Ok(closing(pair(request, service, tokens, peer).await));
+    }
     if request.uri().path() == "/healthz" {
         return Ok(closing(json_response(200, json!({"ok": true}))));
     }
@@ -2898,6 +3024,38 @@ mod tests {
                 "sandboxMib": 8192,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_create_takes_and_ignores_fleet_placement() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let (mut sender, _connection) = connect(service).await;
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request(
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","placement":{"zone":"a","weights":{"gpu":2}}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.get("placement").is_none(), "{body}");
+        for (path, request) in [
+            (
+                "/v1/sandboxes",
+                r#"{"image":"default","placement":"zone=a"}"#,
+            ),
+            ("/v1/sandboxes", r#"{"image":"default","placment":{}}"#),
+            ("/v1/run", r#"{"argv":["true"],"placement":["a"]}"#),
+        ] {
+            let (status, _, body) = reply(&mut sender, json_request("POST", path, request)).await;
+            assert_eq!(status, 400, "{request}: {body}");
+        }
+        let run: crate::model::RunRequest =
+            serde_json::from_str(r#"{"argv":["true"],"placement":{"zone":"a"}}"#).unwrap();
+        assert_eq!(run.split().0.placement["zone"], "a");
     }
 
     #[tokio::test]

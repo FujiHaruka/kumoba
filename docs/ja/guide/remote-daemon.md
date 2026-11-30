@@ -87,6 +87,51 @@ kumobadは`SIGHUP`を受け取ると、証明書、鍵、クライアントCA、
 2. すべてのクライアントを新しいトークンに切り替えます。
 3. 新しいトークンをトークンのファイルに書き、次のトークンのファイルを消して`SIGHUP`を送ります。それ以降、古いトークンは拒否されます。
 
+## フリート用にホストを準備する
+
+`kumobad host init`は、証明書を手で作らずにマシンBをkumobadホストのフリート用に準備します。kumobadを動かすユーザーで、サービスと同じ`KUMOBA_HOME`、`KUMOBAD_STATE_DIR`、リッスンの変数を設定して実行します。そうしないと、ファイルやコードがデーモンの見ない場所に作られます:
+
+```sh
+kumobad host init --address sandboxes.example.com
+```
+
+次のファイルを`$KUMOBA_HOME/tls/`に書きます。どれもモード0600で、ディレクトリは0700です:
+
+- `server.pem`と`server.key`: `--address`の名前(複数あればフラグを繰り返します)、マシンのホスト名、IPv4アドレス、`localhost`、`127.0.0.1`、`::1`を含む自己署名証明書。最初の`--address`が、ペアリングコードに入る名前になります。
+- `client-ca.pem`と`client-ca.key`: ペアリングしたフリートに渡すクライアント証明書だけに署名するCA。
+- `host.json`: そのアドレスと、証明書が含む名前。
+
+最後にペアリングコードを標準出力に出します。もう一度実行すると鍵はそのままで、新しいコードを出します。証明書が含まない`--address`を渡すとエラーになり、`--force`を付けると両方の鍵と証明書を作り直し、使われていないペアリングコードをすべて無効にします。このときはすべてのフリートがペアリングし直します。
+
+`KUMOBAD_TLS_CERT`、`KUMOBAD_TLS_KEY`、`KUMOBAD_TLS_CLIENT_CA`がどれも未設定で、`$KUMOBA_HOME/tls/host.json`があれば、kumobadはこれらのファイルを使います。`KUMOBAD_LISTEN`や`KUMOBAD_PREVIEW_LISTEN`の指定がなければ、APIは`0.0.0.0:7788`で、プレビューは`0.0.0.0:7789`でリッスンします。`KUMOBAD_PREVIEW_URL`がなければプレビューのリンクは`https://<アドレス>:7789`になり、Unixソケットも使えます。ポートが使用中ならkumobadは起動を止めます。readyの行には`"tls":"mutual"`と`"pairing":true`が出ます。最初の`host init`のあとはkumobadを再起動します。`--force`のあとは`SIGHUP`で足ります。
+
+### ペアリングコード
+
+`kumobad host pair-code`は新しいコードを出します。コードは`kfp1.`のあとにbase64urlのJSONが続きます:
+
+```json
+{"url": "https://sandboxes.example.com:7788", "previewUrl": "https://sandboxes.example.com:7789", "fingerprint": "<server.pemの証明書のSHA-256、16進>", "pairingToken": "..."}
+```
+
+トークンは1回だけ使え、1時間で期限が切れます。kumobadはそのSHA-256だけを`$KUMOBAD_STATE_DIR/pairing-tokens.json`に保存します。使われるまでは、コードをパスワードと同じように扱ってください。
+
+### コードでペアリングする
+
+証明書をまだ持たないクライアントもAPIのリスナーとのTLSハンドシェイクを終えられますが、その接続でkumobadが答えるのは`POST /v1/pair`だけです。`/healthz`やプレビューのリンクも含め、ほかのリクエストはすべて403で、接続は閉じられます。別のCAが署名したクライアント証明書は、これまでどおりハンドシェイクで拒否され、Unixソケットは影響を受けません。手でペアリングするには、コードのトークンを`$TOKEN`に入れて次のようにします:
+
+```sh
+openssl s_client -connect sandboxes.example.com:7788 </dev/null 2>/dev/null | openssl x509 > host.pem
+openssl x509 -in host.pem -outform der | shasum -a 256    # コードのfingerprintと同じはず
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -subj /CN=fleet -keyout fleet.key -out fleet.csr
+jq -n --arg token "$TOKEN" --rawfile csr fleet.csr \
+  '{pairingToken: $token, csr: $csr, name: "fleet-a"}' |
+  curl --cacert host.pem -H 'content-type: application/json' -d @- \
+    https://sandboxes.example.com:7788/v1/pair
+```
+
+応答には`certificate`、`caCertificate`、ベアラートークンの`token`、`hostId`、`name`、`notAfterMs`が入ります。kumobadは証明書にクライアントCAで署名します。有効期間は1年、用途はクライアント認証だけで、共通名は`name`です。CSRからは公開鍵だけを使います。証明書、`fleet.key`、トークンは[クライアント証明書を必須にする](#クライアント証明書を必須にする)と同じように使います。kumobadは名前つきで`paired`を記録します。間違った、使用済みの、または期限切れのトークンには403で答えて`pair_refused`を記録します。1つのアドレス(IPv6では1つの/64)から1分以内にそれが5回あると、その1分が過ぎるまで、そこからの間違ったトークンには`Retry-After`つきの429 `rate_limited`で答えます。有効なトークンは常にペアリングできます。ペアリングしたフリートの証明書を無効にするには、`kumobad host init --force`を実行して`SIGHUP`を送ります。残すフリートはペアリングし直します。kumobadが新しいファイルを読み込むまで、ペアリングは503 `unavailable`で答えてコードを使わずに残すので、リスナーが拒否する証明書を渡すことはありません。`--force`は新しいファイルを`tls`の隣の`tls.new`に書いてからディレクトリを入れ替えるので、途中で止まっても古いファイルが残り、次の`host init`が後始末をします。
+
 ## プレビューとライブビューを開く
 
 `expose`と`desktop`のリンクは`KUMOBAD_PREVIEW_URL`、ここでは`https://sandboxes.example.com:7789`を指します。開くブラウザがその証明書を信頼している必要があります。プライベートCAなら、`ca.pem`をブラウザかシステムの信頼する証明書に追加します。ブラウザは普通クライアント証明書を持たないので、プレビューのリスナーはクライアント証明書を求めません。リンクには署名があり、1つのサンドボックスとポートに限られ、期限が切れます。パスワードと同じように扱って共有してください。
