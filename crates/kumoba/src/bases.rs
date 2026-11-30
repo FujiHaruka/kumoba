@@ -13,22 +13,18 @@ pub(crate) type CopyFn<'a> = &'a mut dyn FnMut(&Path, &Path) -> Result<u64>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
-    dev: u64,
     ino: u64,
     len: u64,
     mtime: (i64, i64),
-    ctime: (i64, i64),
 }
 
 impl Stamp {
     fn of(path: &Path) -> std::io::Result<Self> {
         let meta = std::fs::metadata(path)?;
         Ok(Self {
-            dev: meta.dev(),
             ino: meta.ino(),
             len: meta.len(),
             mtime: (meta.mtime(), meta.mtime_nsec()),
-            ctime: (meta.ctime(), meta.ctime_nsec()),
         })
     }
 }
@@ -90,11 +86,19 @@ impl Bases {
         let stamp = Stamp::of(source)?;
         let key = Self::key(source, &stamp)?;
         let lock = self.lock(&key)?;
-        lock.lock_exclusive()?;
         let base = self.file(&key, "raw");
-        if !base.is_file() {
-            self.build(source, &stamp, &base, copy)?;
-            self.forget_older(source, &key);
+        loop {
+            lock.lock_shared()?;
+            if base.is_file() {
+                break;
+            }
+            FileExt::unlock(&lock)?;
+            lock.lock_exclusive()?;
+            if !base.is_file() {
+                self.build(source, &stamp, &base, copy)?;
+                self.forget_older(source, &key);
+            }
+            FileExt::unlock(&lock)?;
         }
         let placed = place(&base);
         drop(lock);
@@ -155,10 +159,15 @@ impl Bases {
         self.write_record(base, &record)
     }
 
-    fn remove(&self, key: &str) {
+    fn remove(&self, key: &str) -> std::io::Result<()> {
+        let mut result = Ok(());
         for extension in ["raw", "json", "lock"] {
-            let _ = std::fs::remove_file(self.file(key, extension));
+            match std::fs::remove_file(self.file(key, extension)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => result = Err(error),
+                _ => {}
+            }
         }
+        result
     }
 
     fn forget_older(&self, source: &Path, current: &str) {
@@ -168,7 +177,7 @@ impl Bases {
                 && let Ok(lock) = self.lock(&key)
                 && lock.try_lock_exclusive().is_ok()
             {
-                self.remove(&key);
+                let _ = self.remove(&key);
             }
         }
     }
@@ -191,19 +200,25 @@ impl Bases {
     }
 
     pub(crate) fn collect(&self) -> Result<()> {
-        for entry in std::fs::read_dir(&self.dir)? {
-            let entry = entry?;
+        let mut first = None;
+        let mut note = |result: std::io::Result<()>| {
+            if let Err(error) = result {
+                first.get_or_insert(error);
+            }
+        };
+        let entries = std::fs::read_dir(&self.dir)?;
+        for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if name.starts_with('.') && entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
+            if name.starts_with('.') && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                note(std::fs::remove_dir_all(entry.path()));
                 continue;
             }
             if let Some(key) = name.strip_suffix(".lock") {
                 if !self.file(key, "raw").exists() {
-                    self.remove(key);
+                    note(self.remove(key));
                 }
                 continue;
             }
@@ -214,16 +229,16 @@ impl Bases {
                 Stamp::of(&record.source).is_ok_and(|stamp| stamp == record.stamp)
             });
             if !current {
-                self.remove(key);
+                note(self.remove(key));
             }
         }
         for (key, _) in self.records() {
             if !self.file(&key, "raw").exists() {
-                self.remove(&key);
+                note(self.remove(&key));
             }
         }
-        File::open(&self.dir)?.sync_all()?;
-        Ok(())
+        note(File::open(&self.dir).and_then(|dir| dir.sync_all()));
+        first.map_or(Ok(()), |error| Err(error.into()))
     }
 }
 
@@ -275,6 +290,12 @@ mod tests {
             std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
             0o400
         );
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(
+            bases.ready(&image),
+            "a chmod changes nothing the base copied"
+        );
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o644)).unwrap();
         let linked = first.with_file_name("sandbox-link");
         std::fs::hard_link(&first, &linked).unwrap();
 

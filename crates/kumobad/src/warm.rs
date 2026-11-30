@@ -5,13 +5,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub const SPARE_BYTES: u64 = 2 << 30;
+
 pub struct Warmer {
     pending: Mutex<HashSet<PathBuf>>,
     queue: tokio::sync::mpsc::UnboundedSender<PathBuf>,
 }
 
 impl Warmer {
-    pub fn start(runtime: kumoba::Runtime) -> Arc<Self> {
+    pub fn start(runtime: kumoba::Runtime, spare: u64) -> Arc<Self> {
         let (queue, mut requests) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
         let warmer = Arc::new(Self {
             pending: Mutex::default(),
@@ -21,7 +23,7 @@ impl Warmer {
         tokio::spawn(async move {
             let mut skipped = HashSet::new();
             while let Some(image) = requests.recv().await {
-                warm(&runtime, &image, &mut skipped).await;
+                warm(&runtime, spare, &image, &mut skipped).await;
                 let Some(warmer) = handle.upgrade() else {
                     break;
                 };
@@ -45,11 +47,11 @@ impl Warmer {
     }
 }
 
-async fn warm(runtime: &kumoba::Runtime, image: &Path, skipped: &mut HashSet<PathBuf>) {
+async fn warm(runtime: &kumoba::Runtime, spare: u64, image: &Path, skipped: &mut HashSet<PathBuf>) {
     if runtime.base_ready(image) != Some(false) {
         return;
     }
-    match runtime.prepare_base(image).await {
+    match runtime.prepare_base(image, spare).await {
         Ok(()) => {
             skipped.remove(image);
         }
@@ -103,8 +105,8 @@ mod tests {
             config.min_free_disk_bytes = min_free_disk_bytes;
             kumoba::Runtime::open(config)
         };
-        let full = runtime("full", u64::MAX).await.unwrap();
-        let warmer = Warmer::start(full.clone());
+        let full = runtime("full", 0).await.unwrap();
+        let warmer = Warmer::start(full.clone(), u64::MAX >> 1);
         warmer.request(&image);
         warmer.request(&image);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -117,7 +119,7 @@ mod tests {
             1
         );
         let roomy = runtime("roomy", 0).await.unwrap();
-        Warmer::start(roomy.clone()).request(&image);
+        Warmer::start(roomy.clone(), 0).request(&image);
         for _ in 0..100 {
             if roomy.base_ready(&image) == Some(true) {
                 return;

@@ -1,4 +1,4 @@
-use kumoba::{Command, Runtime, RuntimeConfig, SandboxConfig, Termination};
+use kumoba::{Command, DiskMode, Runtime, RuntimeConfig, SandboxConfig, Termination};
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 
 fn required(name: &str) -> PathBuf {
@@ -168,17 +168,15 @@ async fn agent_operations_survive_timeouts_aborts_and_run_concurrently()
 
 #[tokio::test]
 #[ignore = "requires a host worker, libkrun and a test image; run scripts/test-vm.sh"]
-async fn a_killed_sandbox_boots_again_with_its_synced_writes()
+async fn a_killed_layer_sandbox_boots_again_with_its_synced_writes()
 -> Result<(), Box<dyn std::error::Error>> {
     let state = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    let runtime = Runtime::open(RuntimeConfig::for_host(
-        required("KUMOBA_TEST_WORKER"),
-        state.path(),
-    )?)
-    .await?;
-    eprintln!("disk mode: {:?}", runtime.disk_mode());
+    let mut runtime_config = RuntimeConfig::for_host(required("KUMOBA_TEST_WORKER"), state.path())?;
+    runtime_config.disk_mode = Some(DiskMode::Layer);
+    let runtime = Runtime::open(runtime_config).await?;
+    assert_eq!(runtime.disk_mode(), DiskMode::Layer);
     let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
     config.memory_mib = 512;
     let mut sandbox = runtime.create(config).await?;

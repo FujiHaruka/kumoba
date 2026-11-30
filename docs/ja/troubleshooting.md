@@ -88,7 +88,7 @@ macOS サンドボックスで `kumoba desktop` を実行すると、`the live v
 
 ## サンドボックスの作成に数分かかる
 
-kumobad がイメージをコピーしています。`kumoba info` で `diskMode` と、イメージごとの `baseReady` を確認してください。`diskMode` が `layer` か `reflink` で `baseReady` が `false` のときは、イメージの現在の版の共有コピーがまだありません。kumobad は起動後とイメージが変わった後にバックグラウンドで作り、それより先に来た作成はその場で作ります。以降の作成はミリ秒で終わります。共有コピーがいつまでもできないときは、kumobad のログに理由が出ます。`neededMib`、`freeMib`、`minFreeMib` を含む `base_skipped` の行は、コピーすると空きが `KUMOBAD_MIN_FREE_DISK_MIB` を下回ることを示すので、ディスクの空きを増やしてください（次の項目を参照）。`base_failed` の行にはエラーが入ります。`diskMode` が `copy` のときは、作成のたびにイメージ全体をコピーします。レイヤーを使うには `KUMOBAD_DISK_MODE=copy` を外してください。
+kumobad がイメージをコピーしています。`kumoba info` で `diskMode` と、イメージごとの `baseReady` を確認してください。`diskMode` が `layer` か `reflink` で `baseReady` が `false` のときは、イメージの現在の版の共有コピーがまだありません。kumobad は起動後とイメージが変わった後にバックグラウンドで作り、それより先に来た作成はその場で作ります。以降の作成はミリ秒で終わります。共有コピーがいつまでもできないときは、kumobad のログに理由が出ます。`neededMib`、`freeMib`、`minFreeMib` を含む `base_skipped` の行は、コピーすると空きが `minFreeMib`（`KUMOBAD_MIN_FREE_DISK_MIB` に、作成と動作中のサンドボックスのための 2 GiB を足した値）を下回ることを示すので、ディスクの空きを増やしてください（次の項目を参照）。`base_failed` の行にはエラーが入ります。`diskMode` が `copy` のときは、作成のたびにイメージ全体をコピーします。レイヤーを使うには `KUMOBAD_DISK_MODE=copy` を外してください。
 
 ## `not enough free disk`（507 `disk_full`）になる
 

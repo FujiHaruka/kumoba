@@ -3060,6 +3060,29 @@ mod tests {
             matches!(body["diskMode"].as_str(), Some("reflink" | "layer")),
             "{body}"
         );
+        let bases = daemon.state_dir().join("bases");
+        let shared = || {
+            let mut files: Vec<(std::ffi::OsString, u64)> = std::fs::read_dir(&bases)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "raw"))
+                .map(|entry| {
+                    let inode = std::os::unix::fs::MetadataExt::ino(&entry.metadata().unwrap());
+                    (entry.file_name(), inode)
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let before = shared();
+        assert_eq!(before.len(), 1, "{before:?}");
+        for _ in 0..3 {
+            let (status, _, reply) = reply(&mut sender, json_request("GET", "/v1/info", "")).await;
+            assert_eq!(status, 200);
+            assert_eq!(reply["images"][0]["baseReady"], true);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(shared(), before);
         assert_eq!(body["platform"]["os"], std::env::consts::OS);
         assert_eq!(body["platform"]["arch"], std::env::consts::ARCH);
         assert!(body["platform"]["cpus"].as_u64().unwrap() > 0);

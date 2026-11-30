@@ -169,6 +169,45 @@ fn flatten_of_an_untouched_layer_is_the_base() {
 }
 
 #[test]
+fn a_base_that_looks_like_qcow2_is_read_as_raw() {
+    let fixture = fixture(4 * MIB);
+    let secret = fixture.base.with_file_name("secret");
+    std::fs::write(&secret, b"host file the guest must not see").unwrap();
+    let mut header = Layout::for_size(4 * MIB).unwrap().header().unwrap();
+    header.truncate(usize::try_from(BACKING_NAME_OFFSET).unwrap());
+    header[16..20].copy_from_slice(&6u32.to_be_bytes());
+    header[112..120].copy_from_slice(b"qcow2\0\0\0");
+    header.extend_from_slice(b"secret");
+    std::fs::set_permissions(&fixture.base, std::fs::Permissions::from_mode(0o600)).unwrap();
+    File::options()
+        .write(true)
+        .open(&fixture.base)
+        .unwrap()
+        .write_all_at(&header, 0)
+        .unwrap();
+    let disk = open(&fixture.layer, false);
+    assert_eq!(read(&disk, 0, header.len()), header);
+    assert_eq!(read(&disk, 2 * MIB, 4096), pattern(2 * MIB, 4096));
+}
+
+#[test]
+fn repair_changes_nothing_after_a_clean_close() {
+    let fixture = fixture(64 * MIB);
+    let mut disk = open(&fixture.layer, true);
+    disk.write(&pattern(0, MIB_BYTES)[..], 3 * MIB).unwrap();
+    disk.write_zeroes(10 * MIB, CLUSTER).unwrap();
+    disk.discard_to_zero(20 * MIB, CLUSTER).unwrap();
+    disk.flush().unwrap();
+    drop(disk);
+    let before = std::fs::read(&fixture.layer).unwrap();
+    assert_eq!(
+        repair(&fixture.layer, &fixture.base).unwrap(),
+        Repair::default()
+    );
+    assert!(std::fs::read(&fixture.layer).unwrap() == before);
+}
+
+#[test]
 fn tiny_images_get_a_layer() {
     let fixture = fixture(4);
     let disk = open(&fixture.layer, true);
@@ -269,6 +308,16 @@ fn an_unexpected_layout_fails_closed() {
             entry(CLUSTER * 900),
         ),
         ("l1", layout.l1() * CLUSTER, entry(data | COPIED)),
+        (
+            "l1 tail",
+            layout.l1() * CLUSTER + layout.l1_entries * 8,
+            entry(data | COPIED),
+        ),
+        (
+            "reftable tail",
+            layout.reftable() * CLUSTER + layout.refblocks * 8,
+            entry(CLUSTER * 900),
+        ),
         ("compressed", l2, entry(COMPRESSED | data)),
         ("reserved bits", l2, entry(data | 0x100)),
         ("unaligned", l2, entry((data + 512) | COPIED)),

@@ -155,10 +155,20 @@ impl Layout {
             .map_err(|_| invalid("header is truncated"))?;
         let size = u64::from_be_bytes(fixed[24..32].try_into().expect("eight bytes"));
         let layout = Self::for_size(size).map_err(|_| invalid("unexpected disk size"))?;
+        let padded = |mut bytes: Vec<u8>, clusters: u64| -> io::Result<Vec<u8>> {
+            bytes.resize(index(clusters * CLUSTER)?, 0);
+            Ok(bytes)
+        };
         for (offset, expected) in [
             (0, layout.header()?),
-            (layout.reftable() * CLUSTER, layout.reftable_bytes()),
-            (layout.l1() * CLUSTER, layout.l1_bytes()),
+            (
+                layout.reftable() * CLUSTER,
+                padded(layout.reftable_bytes(), layout.reftable_clusters)?,
+            ),
+            (
+                layout.l1() * CLUSTER,
+                padded(layout.l1_bytes(), layout.l1_clusters)?,
+            ),
         ] {
             let mut actual = vec![0u8; expected.len()];
             file.read_exact_at(&mut actual, offset)
@@ -359,7 +369,7 @@ pub(crate) fn flatten(
         match mapping {
             Mapping::Data(host) => {
                 if read_full_at(&source, &mut buffer[..length], host * CLUSTER)? < length {
-                    return Err(invalid("a data cluster is truncated"));
+                    return Err(invalid("a data cluster is truncated").into());
                 }
             }
             Mapping::Zero | Mapping::ZeroAt(_) => buffer[..length].fill(0),

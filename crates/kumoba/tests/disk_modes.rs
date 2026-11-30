@@ -114,6 +114,7 @@ async fn layer_sandboxes_share_one_base_and_keep_only_their_writes() {
             ["base.raw", "disk.lock", "manifest.json", "root.qcow2"]
         );
         assert_eq!(manifest(directory)["disk"], "layer");
+        assert_eq!(manifest(directory)["version"], 3);
         let layer = std::fs::metadata(directory.join("root.qcow2")).unwrap();
         assert!(
             layer.blocks() * 512 < 4 * MIB,
@@ -241,7 +242,7 @@ async fn copy_mode_keeps_full_copies_and_no_bases() {
     let host = host();
     let runtime = open_runtime(&host, Some(DiskMode::Copy)).await;
     assert_eq!(runtime.base_ready(&host.image), None);
-    runtime.prepare_base(&host.image).await.unwrap();
+    runtime.prepare_base(&host.image, 0).await.unwrap();
     let mut sandbox = runtime
         .create(SandboxConfig::new(&host.image))
         .await
@@ -252,6 +253,7 @@ async fn copy_mode_keeps_full_copies_and_no_bases() {
         ["disk.lock", "manifest.json", "root.raw"]
     );
     assert_eq!(manifest(&directory)["disk"], "raw");
+    assert_eq!(manifest(&directory)["version"], 2);
     assert!(names(&host.state.join("bases")).is_empty());
     sandbox.delete().await.unwrap();
 }
@@ -260,7 +262,7 @@ async fn copy_mode_keeps_full_copies_and_no_bases() {
 async fn a_prepared_base_makes_the_first_create_free_of_copies() {
     let host = host();
     let runtime = open_runtime(&host, Some(DiskMode::Layer)).await;
-    runtime.prepare_base(&host.image).await.unwrap();
+    runtime.prepare_base(&host.image, 0).await.unwrap();
     assert_eq!(runtime.base_ready(&host.image), Some(true));
     let bases = names(&host.state.join("bases"));
     let mut sandbox = runtime
@@ -275,4 +277,30 @@ async fn a_prepared_base_makes_the_first_create_free_of_copies() {
     let runtime = open_runtime(&host, Some(DiskMode::Layer)).await;
     assert_eq!(runtime.base_ready(&host.image), Some(false));
     assert!(names(&host.state.join("bases")).is_empty());
+}
+
+#[tokio::test]
+async fn a_full_disk_does_not_stop_the_runtime_from_opening() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let host = host();
+    drop(open_runtime(&host, None).await);
+    let bases = host.state.join("bases");
+    std::fs::write(bases.join("orphan.raw"), b"left behind").unwrap();
+    std::fs::set_permissions(&bases, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let runtime = open_runtime(&host, None).await;
+    assert!(runtime.collect_bases().is_err());
+    assert!(matches!(
+        runtime.disk_mode(),
+        DiskMode::Layer | DiskMode::Copy
+    ));
+    drop(runtime);
+    let copy = open_runtime(&host, Some(DiskMode::Copy)).await;
+    assert_eq!(copy.disk_mode(), DiskMode::Copy);
+    drop(copy);
+    std::fs::set_permissions(&bases, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = open_runtime(&host, None).await;
+    runtime.collect_bases().unwrap();
+    assert!(!bases.join("orphan.raw").exists());
 }

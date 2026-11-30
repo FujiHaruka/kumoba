@@ -24,6 +24,8 @@ fi
 printf '%s  %s\n' 3e80db0928be7b00e2b94910ef782613aad40ede692c629e7d909b7d73dc891d "$archive" | sha256sum -c -
 source_dir=$(mktemp -d "$cache/source-$mode.XXXXXX")
 tar -xzf "$archive" --strip-components=1 -C "$source_dir"
+imago=$(awk '/^name = "imago"$/ { getline; gsub(/"/, "", $3); print $3 }' "$source_dir/Cargo.lock")
+[[ "$imago" == "$(<"$patches/imago-version")" ]] || { echo "libkrun links imago $imago; update patches/libkrun-1.19.6/imago-version and the imago dev-dependency of the kumoba crate to match" >&2; exit 1; }
 patch -d "$source_dir" -p1 < "$patches/0001-close-regressions.patch"
 if [[ "$mode" == patched ]]; then
   patch -d "$source_dir" -p1 < "$patches/0002-drain-before-reset.patch"
