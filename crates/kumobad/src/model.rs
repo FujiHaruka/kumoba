@@ -20,7 +20,9 @@ pub struct NetworkSpec {
     )]
     pub mode: NetworkMode,
     #[serde(default)]
-    #[schemars(description = "Hosts an allowlist permits; *.example.com matches subdomains")]
+    #[schemars(
+        description = "What an allowlist permits: host names, *.example.com for subdomains, IP addresses and CIDR ranges, each on ports 80 and 443 or on the one given as :port"
+    )]
     pub hosts: Vec<String>,
 }
 
@@ -95,7 +97,9 @@ pub struct UpdateRequest {
     )]
     pub labels: Option<BTreeMap<String, String>>,
     #[serde(default)]
-    #[schemars(description = "Replace the network policy; the sandbox must be stopped")]
+    #[schemars(
+        description = "Replace the network policy; on a started sandbox it applies at once and closes open connections it no longer allows"
+    )]
     pub network: Option<NetworkSpec>,
     #[serde(default)]
     #[schemars(description = "Stop after this many idle minutes; 0 never stops")]

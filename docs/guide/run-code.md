@@ -26,7 +26,7 @@ By default a sandbox can reach the public internet. To run untrusted code with n
 kumoba run --network.mode blocked -- python3 untrusted.py
 ```
 
-To allow only some hosts, list them. `*.example.com` matches subdomains:
+To allow only some hosts, list them. `*.example.com` matches subdomains, `10.20.0.0/16` an address range, and `host:7999` that port instead of 80 and 443:
 
 ```sh
 kumoba run --network.mode allowlist --network.hosts example.com -- curl -sS https://example.com

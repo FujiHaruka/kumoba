@@ -998,8 +998,21 @@ describe("Sandbox.update", () => {
       hosts: ["pypi.org", "*.github.com"],
     });
     expect(sandbox.info.autoStopMinutes).toBe(3);
-    await sandbox.start();
-    await expect(sandbox.update({ network: "blocked" })).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("changes the network of a started sandbox unless it started blocked", async () => {
+    const sandbox = await kumoba.create({ network: { allow: ["pypi.org"] } });
+    await sandbox.update({ network: "open" });
+    expect(sandbox.info).toMatchObject({ state: "started", network: { mode: "open" } });
+    await sandbox.update({ network: "blocked" });
+    await sandbox.update({ network: { allow: ["10.20.0.0/16"] } });
+    expect(sandbox.info.network).toEqual({ mode: "allowlist", hosts: ["10.20.0.0/16"] });
+    const offline = await kumoba.create({ network: "blocked" });
+    await expect(offline.update({ network: "open" })).rejects.toMatchObject({
+      status: 409,
+      code: "conflict",
+    });
+    await offline.update({ network: "blocked" });
   });
 });
 
@@ -1050,6 +1063,41 @@ describe("idle sandboxes", () => {
       await expect(call()).rejects.toMatchObject({ code: "invalid_request" });
     }
     expect(fake.listIdle.length).toBe(asked);
+  });
+
+  it("stops a sandbox only while it is idle when asked to", async () => {
+    const busy = await kumoba.create({ labels: { role: "stop-idle-test" } });
+    const quiet = await kumoba.create({ labels: { role: "stop-idle-test" } });
+    const stored = (sandbox: Sandbox) => {
+      const found = fake.sandboxes.get(sandbox.id);
+      if (!found) throw new Error("missing");
+      return found;
+    };
+    Object.assign(stored(busy), { state: "started", activeOperations: 1 });
+    Object.assign(stored(quiet), {
+      state: "started",
+      activeOperations: 0,
+      lastActivityAtMs: Date.now() - 60_000,
+    });
+    fake.stopIdle = [];
+
+    await expect(busy.stop({ ifIdleForMs: 0 })).rejects.toMatchObject({
+      status: 409,
+      code: "not_idle",
+      retryable: false,
+    });
+    expect(stored(busy).state).toBe("started");
+    await quiet.stop({ ifIdleForMs: 30_000 });
+    expect(quiet.info.state).toBe("stopped");
+    expect(fake.stopIdle).toEqual(["0", "30000"]);
+
+    for (const ifIdleForMs of [-1, 1.5, Number.NaN]) {
+      await expect(busy.stop({ ifIdleForMs })).rejects.toMatchObject({ code: "invalid_request" });
+    }
+    expect(fake.stopIdle).toEqual(["0", "30000"]);
+    await busy.stop();
+    expect(busy.info.state).toBe("stopped");
+    expect(fake.stopIdle).toEqual(["0", "30000"]);
   });
 });
 

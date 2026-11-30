@@ -1,6 +1,7 @@
 use crate::service::{Drain, DroppedRecords, Service, ServiceConfig};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use kumoba::{ExitSink, Runtime, RuntimeConfig, SandboxId, SecretStore};
-use kumoba_protocol::{Request, Response, VERSION, receive, send};
+use kumoba_protocol::{ExecEvent, OutputKind, Request, Response, VERSION, receive, send};
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
@@ -59,6 +60,17 @@ async fn serve_guest(dir: PathBuf) {
         let dir = dir.clone();
         tokio::spawn(async move {
             while let Ok(request) = receive::<_, Request>(&mut stream).await {
+                if matches!(request, Request::Exec(_)) {
+                    let started = ExecEvent::Output {
+                        stream: OutputKind::Stdout,
+                        data: STANDARD.encode("started\n"),
+                    };
+                    if send(&mut stream, &started).await.is_ok() && stream.read_u8().await.is_ok() {
+                        let mut rest = [0u8; 64];
+                        while matches!(stream.read(&mut rest).await, Ok(count) if count > 0) {}
+                    }
+                    return;
+                }
                 if matches!(request, Request::Connect { .. }) {
                     if send(&mut stream, &Response::Connected).await.is_ok()
                         && stream.read_u8().await.is_ok()

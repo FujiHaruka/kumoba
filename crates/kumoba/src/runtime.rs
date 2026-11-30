@@ -129,7 +129,7 @@ impl Inner {
             .ok_or_else(|| Error::InvalidInput("runtime has no host secret store".into()))?;
         let crate::Network::HttpConnect(policy) = &config.network else {
             return Err(Error::InvalidInput(
-                "network secrets require an HTTPS proxy policy".into(),
+                "a sandbox with secrets needs an open or allowlist network; remove its secrets or change its network".into(),
             ));
         };
         store.validate_bindings(&config.secrets, policy)

@@ -142,7 +142,7 @@ impl SandboxConfig {
         crate::mounts::validate_host_mounts(&self.mounts)?;
         if !self.secrets.is_empty() && matches!(self.network, Network::Disabled) {
             return Err(Error::InvalidInput(
-                "network secrets require an HTTPS proxy policy".into(),
+                "a sandbox with secrets needs an open or allowlist network; remove its secrets or change its network".into(),
             ));
         }
         if !SANDBOX_VCPUS.contains(&self.vcpus) || !SANDBOX_MEMORY_MIB.contains(&self.memory_mib) {

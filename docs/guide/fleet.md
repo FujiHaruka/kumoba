@@ -122,6 +122,21 @@ Through the fleet API, `GET /v1/sandboxes/{id}/export` reaches the sandbox's hos
 
 A host whose `/v1/info` reports a different `hostId` than the one it was added with is `refused`, and calls on its ids answer `host_unavailable`, because the machine at that address is no longer the one the fleet knew. Remove and add it again.
 
+## Metrics
+
+`GET /metrics` on the fleet, with the fleet's token, serves every active or draining host's own metrics with a `host` label, plus each host's state, drain and running slots. One Prometheus job on the fleet is enough to graph capacity, boot times and refusals across hosts:
+
+```yaml
+scrape_configs:
+  - job_name: kumobad-fleet
+    authorization:
+      credentials_file: /etc/prometheus/kumobad-fleet.token
+    static_configs:
+      - targets: ["127.0.0.1:7798"]
+```
+
+`kumobad_fleet_host_metrics_up` is 0 for a host the fleet could not read or whose answer was not valid Prometheus text, and `kumobad_fleet_host_state` tells a host that is down from one that answered badly. See [Metrics](/http-api#metrics) for every series.
+
 ## What differs from one kumobad
 
 The fleet answers kumobad's API with these differences; the [HTTP API](/http-api#fleet) lists them in full.

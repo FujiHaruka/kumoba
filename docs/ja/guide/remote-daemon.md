@@ -156,6 +156,12 @@ kumoba list --idle --idle-for-ms 600000
 
 自動停止と同じ判定を使います。開いているコマンド、シェル、転送、プレビュー、ライブビューがなく、10分間操作がないものだけが返ります。ライブビューが開いているサンドボックスは、どれだけ静かでも使用中として扱われ、`activeOperations`と`openPreviews`にそれが表れます。
 
+一覧を取ってから停止するまでの間に、誰かがそのサンドボックスを使い始めることがあります。まだ使われていない場合だけ停止するようにすれば、間に合わなかった停止は相手の作業を止めずに`not_idle`で失敗します:
+
+```sh
+kumoba stop "$id" --if-idle-for-ms 600000
+```
+
 ## kumobadが拒否する設定
 
 - TLSが無効なときの、ループバック以外の`KUMOBAD_LISTEN`や`KUMOBAD_PREVIEW_LISTEN`。kumobadは起動時に止まり、`KUMOBAD_TLS_CERT`と`KUMOBAD_TLS_KEY`を指定するよう表示します。

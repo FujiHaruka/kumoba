@@ -16,7 +16,9 @@ mod disk_space;
 pub use disk_space::{DiskClaim, DiskSpace, disk_space};
 mod egress;
 mod layer;
-pub use egress::{AccessDecision, AccessRecord, EgressConfig, PrivateAllow, UpstreamProxy};
+pub use egress::{
+    AccessDecision, AccessRecord, EgressConfig, PrivateAllow, PrivatePorts, UpstreamProxy,
+};
 mod execution;
 mod public_http;
 mod runtime;
@@ -70,6 +72,8 @@ pub enum Error {
     },
     #[error("sandbox has a pending disk operation")]
     Busy,
+    #[error("the sandbox started with its network blocked; stop it to turn the network on")]
+    NetworkOff,
     #[error("boot failed: {0}")]
     Boot(String),
     #[error("guest operation failed: {0}")]

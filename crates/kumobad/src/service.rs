@@ -48,7 +48,9 @@ impl ApiError {
             ApiError::Sandbox(kumoba::Error::Capacity) => 429,
             ApiError::Sandbox(kumoba::Error::ExceedsHostMemory { .. }) => 422,
             ApiError::Sandbox(kumoba::Error::DiskFull { .. }) => 507,
-            ApiError::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => 409,
+            ApiError::Sandbox(
+                kumoba::Error::Busy | kumoba::Error::InUse | kumoba::Error::NetworkOff,
+            ) => 409,
             ApiError::Sandbox(kumoba::Error::Guest(_)) => 422,
             _ => 500,
         }
@@ -93,6 +95,16 @@ impl ApiError {
             status: 409,
             code: "draining",
             message: message.into(),
+        }
+    }
+
+    pub fn not_idle(idle_ms: u64) -> Self {
+        ApiError::Coded {
+            status: 409,
+            code: "not_idle",
+            message: format!(
+                "the sandbox has open operations or was active in the last {idle_ms} ms, so it was left running"
+            ),
         }
     }
 }
@@ -224,13 +236,19 @@ pub struct OperationGuard {
     preview: bool,
 }
 
+impl OperationGuard {
+    pub fn entry(&self) -> &Arc<Entry> {
+        &self.entry
+    }
+}
+
 impl Drop for OperationGuard {
     fn drop(&mut self) {
+        self.entry.touch();
         if self.preview {
             self.entry.previews.fetch_sub(1, Ordering::SeqCst);
         }
         self.entry.operations.fetch_sub(1, Ordering::SeqCst);
-        self.entry.touch();
     }
 }
 
@@ -279,10 +297,11 @@ impl Entry {
     }
 
     pub fn snapshot(&self) -> EntrySnapshot {
+        let operations = self.operations.load(Ordering::SeqCst);
         EntrySnapshot {
             activity_ms: self.activity_ms.load(Ordering::SeqCst),
             stopped_at_ms: self.stopped_at_ms.load(Ordering::SeqCst),
-            operations: self.operations.load(Ordering::SeqCst),
+            operations,
         }
     }
 
@@ -311,7 +330,7 @@ impl Entry {
         self.activity_ms.store(now_ms(), Ordering::SeqCst);
     }
 
-    fn operation(self: &Arc<Self>, preview: bool) -> OperationGuard {
+    fn begin(self: &Arc<Self>, preview: bool) -> OperationGuard {
         if preview {
             self.previews.fetch_add(1, Ordering::SeqCst);
         }
@@ -321,14 +340,6 @@ impl Entry {
             entry: self.clone(),
             preview,
         }
-    }
-
-    pub fn begin(self: &Arc<Self>) -> OperationGuard {
-        self.operation(false)
-    }
-
-    pub fn begin_preview(self: &Arc<Self>) -> OperationGuard {
-        self.operation(true)
     }
 
     fn admit(&self, state: State) -> ApiResult<()> {
@@ -421,6 +432,7 @@ pub struct Service {
     digests: crate::host::ImageDigests,
     warmer: Arc<crate::warm::Warmer>,
     drain: tokio::sync::watch::Sender<Drain>,
+    pub metrics: crate::metrics::Metrics,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
 }
@@ -437,20 +449,7 @@ pub fn network_policy(spec: &crate::model::NetworkSpec) -> ApiResult<Network> {
     Ok(match spec.mode {
         NetworkMode::Blocked => Network::Disabled,
         NetworkMode::Open => Network::HttpConnect(HttpConnectPolicy::public_web()),
-        NetworkMode::Allowlist => {
-            let mut endpoints = Vec::new();
-            let mut domains = Vec::new();
-            for host in &spec.hosts {
-                if let Some(domain) = host.strip_prefix("*.") {
-                    domains.push(domain.to_string());
-                    continue;
-                }
-                for port in [80, 443] {
-                    endpoints.push(EgressEndpoint::new(host.clone(), port)?);
-                }
-            }
-            Network::HttpConnect(HttpConnectPolicy::with_domains(endpoints, domains)?)
-        }
+        NetworkMode::Allowlist => Network::HttpConnect(HttpConnectPolicy::allowlist(&spec.hosts)?),
     })
 }
 
@@ -508,6 +507,7 @@ impl Service {
             digests,
             warmer,
             drain,
+            metrics: crate::metrics::Metrics::default(),
             #[cfg(test)]
             copy_gate: RwLock::new(()),
         });
@@ -554,6 +554,7 @@ impl Service {
     }
 
     fn record(&self, event: Event) {
+        self.metrics.record(&event);
         self.events.record(event, now_ms());
     }
 
@@ -852,6 +853,10 @@ impl Service {
             .map(|base| format!("{base}{path}"))
     }
 
+    pub fn state_dir(&self) -> &std::path::Path {
+        &self.config.state_dir
+    }
+
     pub fn max_running_source(&self) -> crate::max_running::Source {
         self.config.max_running_source
     }
@@ -930,6 +935,26 @@ impl Service {
         self.observe(entry, &mut sandbox).map(Some)
     }
 
+    pub async fn tally(&self) -> crate::metrics::Tally {
+        let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
+        let mut tally = crate::metrics::Tally::default();
+        for entry in entries {
+            let state = match self.try_observe(&entry) {
+                Ok(Some(state)) => state,
+                Ok(None) => entry.last_state(),
+                Err(_) => continue,
+            };
+            match state {
+                State::Running => tally.running += 1,
+                State::Stopped => tally.stopped += 1,
+                State::Deleted => continue,
+            }
+            tally.operations += entry.operations.load(Ordering::SeqCst);
+            tally.previews += entry.previews.load(Ordering::SeqCst);
+        }
+        tally
+    }
+
     pub fn summary(&self, entry: &Arc<Entry>) -> ApiResult<Summary> {
         let state = match self.try_observe(entry)? {
             Some(state) => state,
@@ -1000,7 +1025,9 @@ impl Service {
         let config = self.sandbox_config(&request)?;
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
+        let copying = std::time::Instant::now();
         let sandbox = self.runtime.create(config).await?;
+        self.metrics.disk_copied(copying.elapsed());
         let meta = Meta {
             id: sandbox.id().to_string(),
             image: request.image,
@@ -1165,12 +1192,6 @@ impl Service {
         if let Some(network) = &request.network {
             let policy = network_policy(network)?;
             let mut sandbox = entry.sandbox.lock().await;
-            if sandbox.state()? != State::Stopped {
-                return Err(ApiError::Status(
-                    409,
-                    "stop the sandbox before changing its network".into(),
-                ));
-            }
             sandbox.set_network(policy)?;
             entry.meta.lock().expect("meta lock").network = network.clone();
         }
@@ -1185,7 +1206,12 @@ impl Service {
             if let Some(minutes) = request.auto_delete_minutes {
                 meta.auto_delete_minutes = minutes;
             }
-            self.persist(&meta)?;
+            if let Err(error) = self.persist(&meta).or_else(|_| self.persist(&meta)) {
+                if request.network.is_none() {
+                    return Err(error);
+                }
+                log("network_persist_failed", id, Some(error));
+            }
         }
         self.summary(&entry)
     }
@@ -1205,15 +1231,18 @@ impl Service {
             let mut sandbox = entry.sandbox.lock().await;
             if self.observe(&entry, &mut sandbox)? != State::Running {
                 self.admit_lifecycle()?;
-                match reservation {
-                    Some(reservation) => sandbox.start_reserved(reservation).await?,
-                    None if self.drain().is_strict() => {
-                        return Err(ApiError::draining(
-                            "kumobad is draining strictly and starts no stopped sandboxes",
-                        ));
-                    }
-                    None => sandbox.start().await?,
+                if reservation.is_none() && self.drain().is_strict() {
+                    return Err(ApiError::draining(
+                        "kumobad is draining strictly and starts no stopped sandboxes",
+                    ));
                 }
+                let boot = self.metrics.boot();
+                let booted = match reservation {
+                    Some(reservation) => sandbox.start_reserved(reservation).await,
+                    None => sandbox.start().await,
+                };
+                boot.ended(&booted);
+                booted?;
             }
             if !entry.meta.lock().expect("meta lock").running() {
                 self.record_start(&entry);
@@ -1230,10 +1259,24 @@ impl Service {
     }
 
     pub async fn stop(&self, id: &str) -> ApiResult<Summary> {
+        self.stop_when(id, None).await
+    }
+
+    pub async fn stop_if_idle(&self, id: &str, idle_ms: u64) -> ApiResult<Summary> {
+        self.stop_when(id, Some(idle_ms)).await
+    }
+
+    async fn stop_when(&self, id: &str, idle_ms: Option<u64>) -> ApiResult<Summary> {
         let entry = self.entry(id).await?;
         {
             let mut sandbox = entry.sandbox.lock().await;
-            self.observe(&entry, &mut sandbox)?;
+            let state = self.observe(&entry, &mut sandbox)?;
+            if let Some(idle_ms) = idle_ms
+                && state == State::Running
+                && !idle_for(entry.snapshot(), now_ms(), idle_ms)
+            {
+                return Err(ApiError::not_idle(idle_ms));
+            }
             self.halt(&entry, &mut sandbox, StopReason::Api).await?;
         }
         self.summary(&entry)
@@ -1383,11 +1426,15 @@ impl Service {
         entry.sandbox.lock().await.supports_shell()
     }
 
-    pub async fn live_view(
-        &self,
-        id: &str,
-        start: bool,
-    ) -> ApiResult<Option<(Arc<Entry>, PathBuf)>> {
+    pub async fn live_socket(&self, id: &str) -> ApiResult<Option<PathBuf>> {
+        let entry = self.entry(id).await?;
+        let sandbox = entry.sandbox.lock().await;
+        Ok(sandbox
+            .screen_socket()
+            .map(|screen| screen.with_file_name(LIVE_SOCKET)))
+    }
+
+    pub async fn live_view(&self, id: &str) -> ApiResult<Option<(OperationGuard, PathBuf)>> {
         let entry = self.entry(id).await?;
         let sandbox = entry.sandbox.lock().await;
         let Some(screen) = sandbox.screen_socket() else {
@@ -1397,10 +1444,8 @@ impl Service {
         let unavailable = |detail: String| {
             ApiError::Status(422, format!("the live view did not start ({detail})"))
         };
-        if start {
-            screen_answers(&screen).await.map_err(unavailable)?;
-        }
-        if start && tokio::net::UnixStream::connect(&live).await.is_err() {
+        screen_answers(&screen).await.map_err(unavailable)?;
+        if tokio::net::UnixStream::connect(&live).await.is_err() {
             if !self.config.view.is_file() {
                 return Err(unavailable(format!(
                     "{} is missing; install it next to kumobad or set KUMOBAD_VIEW",
@@ -1435,15 +1480,21 @@ impl Service {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+        let operation = entry.begin(false);
         drop(sandbox);
-        Ok(Some((entry, live)))
+        Ok(Some((operation, live)))
+    }
+
+    pub async fn operation(&self, id: &str) -> ApiResult<OperationGuard> {
+        Ok(self.entry(id).await?.begin(false))
     }
 
     pub async fn running_agent(
         &self,
         id: &str,
         command: Option<kumoba::Command>,
-    ) -> ApiResult<(Arc<Entry>, kumoba::Agent, Option<kumoba::Command>)> {
+        preview: bool,
+    ) -> ApiResult<(OperationGuard, kumoba::Agent, Option<kumoba::Command>)> {
         let entry = self.entry(id).await?;
         let mut sandbox = entry.sandbox.lock().await;
         entry.admit(sandbox.state()?)?;
@@ -1451,8 +1502,9 @@ impl Service {
             .map(|command| sandbox.prepare_command(command))
             .transpose()?;
         let agent = sandbox.agent()?;
+        let operation = entry.begin(preview);
         drop(sandbox);
-        Ok((entry, agent, prepared))
+        Ok((operation, agent, prepared))
     }
 
     pub async fn reap(&self) {
@@ -1717,6 +1769,36 @@ fn newest_first(mut matched: Vec<Summary>, limit: usize) -> (Vec<Summary>, bool)
 mod tests {
     use super::*;
 
+    fn allowlist(hosts: &[&str]) -> ApiResult<Network> {
+        network_policy(&crate::model::NetworkSpec {
+            mode: NetworkMode::Allowlist,
+            hosts: hosts.iter().map(ToString::to_string).collect(),
+        })
+    }
+
+    #[test]
+    fn allowlists_take_address_ranges_and_ports() {
+        let Network::HttpConnect(policy) =
+            allowlist(&["10.20.0.0/16", "git.example.com:7999"]).unwrap()
+        else {
+            panic!("allowlist is an HTTP CONNECT policy");
+        };
+        assert_eq!(
+            policy,
+            HttpConnectPolicy::allowlist(["10.20.0.0/16", "git.example.com:7999"]).unwrap()
+        );
+        for (hosts, status) in [
+            (vec!["10.20.0.1/16"], 400),
+            (vec!["git.example.com:0"], 400),
+            (vec!["git.example.com:65536"], 400),
+            (vec!["fe80::1%eth0"], 400),
+            (vec!["10.0.0.0/33"], 400),
+        ] {
+            let error = allowlist(&hosts).unwrap_err();
+            assert_eq!(error.status(), status, "{hosts:?}");
+        }
+    }
+
     fn logged(event: &str, id: &str) -> Vec<serde_json::Value> {
         crate::stderr::recorded::matching(|line| line["event"] == event && line["sandboxId"] == id)
     }
@@ -1817,6 +1899,28 @@ mod tests {
         assert!(!adopted.meta().ephemeral);
         let summary = serde_json::to_value(service.summary(&adopted).unwrap()).unwrap();
         assert!(summary.get("ephemeral").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_network_change_in_force_is_answered_even_when_its_metadata_cannot_be_saved() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let request = serde_json::from_str(r#"{"image":"default"}"#).unwrap();
+        let id = service.create(request, false).await.unwrap().meta.id;
+        let path = daemon.meta_dir().join(format!("{id}.json"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("occupied"), b"x").unwrap();
+        let labels = serde_json::from_str(r#"{"labels":{"team":"a"}}"#).unwrap();
+        assert!(service.update(&id, labels).await.is_err());
+        let network = serde_json::from_str(r#"{"network":{"mode":"blocked"}}"#).unwrap();
+        let summary = service.update(&id, network).await.unwrap();
+        assert_eq!(summary.meta.network.mode, NetworkMode::Blocked);
+        let failed = crate::stderr::recorded::matching(|line| {
+            line["event"] == "network_persist_failed" && line["sandboxId"] == id.as_str()
+        });
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["level"], "error");
     }
 
     #[tokio::test]
@@ -1957,6 +2061,51 @@ mod tests {
     }
 
     const PROMPTLY: Duration = Duration::from_millis(500);
+
+    fn scraped(text: crate::metrics::Text) -> String {
+        let text = text.into_string();
+        crate::metrics::tests::check_format(&text);
+        text
+    }
+
+    #[tokio::test]
+    async fn a_scrape_does_not_wait_for_a_boot() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, id) = booting_service(root.path(), Duration::from_secs(60)).await;
+        let booting = begin_boot(&service, &id).await;
+        let during = tokio::time::timeout(PROMPTLY, crate::metrics::host(&service))
+            .await
+            .expect("the scrape waited for the boot");
+        let during = scraped(during);
+        assert!(!booting.is_finished());
+        assert!(during.contains("\nkumobad_running 1\n"), "{during}");
+        assert!(during.contains("\nkumobad_boot_failures_total 0\n"));
+        booting.abort();
+        assert!(booting.await.unwrap_err().is_cancelled());
+        let after = scraped(crate::metrics::host(&service).await);
+        assert!(
+            after.contains("\nkumobad_boot_cancellations_total 1\n"),
+            "{after}"
+        );
+        assert!(after.contains("\nkumobad_boot_failures_total 0\n"));
+        assert!(after.contains("\nkumobad_boot_seconds_count 0\n"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_boot_is_counted_and_not_timed() {
+        let root = tempfile::tempdir().unwrap();
+        let (service, id) = booting_service(root.path(), Duration::from_millis(200)).await;
+        assert!(service.start(&id).await.is_err());
+        let after = scraped(crate::metrics::host(&service).await);
+        assert!(
+            after.contains("\nkumobad_boot_failures_total 1\n"),
+            "{after}"
+        );
+        assert!(after.contains("\nkumobad_boot_seconds_count 0\n"));
+        assert!(after.contains("\nkumobad_boot_cancellations_total 0\n"));
+        assert!(after.contains("\nkumobad_sandboxes_started_total 0\n"));
+        assert!(after.contains("\nkumobad_disk_copy_seconds_count 1\n"));
+    }
 
     #[tokio::test]
     async fn listing_and_reaping_do_not_wait_for_a_boot() {

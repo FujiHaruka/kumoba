@@ -309,7 +309,11 @@ pub static SPECS: &[Spec] = &[
         summary: "Shut a sandbox down, keeping its disk",
         method: Method::POST,
         path: "/v1/sandboxes/{id}/stop",
-        query: &[],
+        query: &[param(
+            "ifIdleForMs",
+            Kind::Integer,
+            "Stop only if the sandbox has no open operations and no activity for at least this many milliseconds, checked when the stop takes the sandbox; otherwise answer 409 not_idle and leave it running",
+        )],
         input: Input::None,
         output: Output::Json,
         rest: None,

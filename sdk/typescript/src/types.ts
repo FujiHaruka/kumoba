@@ -7,7 +7,9 @@ export type Network = { mode: NetworkMode; hosts: string[] };
  * How a new sandbox may reach the network.
  * - `"open"` lets it reach any public host (private and link-local ranges are always blocked).
  * - `"blocked"` gives it no network at all.
- * - `{ allow: [...] }` permits only the listed hosts.
+ * - `{ allow: [...] }` permits only the listed hosts: names, `*.example.com` subdomains,
+ *   IP addresses and CIDR ranges, on ports 80 and 443 or the one given as `:port`
+ *   (`git.example.com:7999`, `10.20.0.0/16`, `[2001:db8::/32]:443`).
  */
 export type NetworkOption = "open" | "blocked" | { allow: string[] };
 
@@ -159,6 +161,16 @@ export type PruneResult = {
   freedBytes: number;
 };
 
+export type StopOptions = CallOptions & {
+  /**
+   * Stop only if the sandbox has no open operation and no activity for this many
+   * milliseconds when kumobad takes it, the test `list({ idle: true })` uses. Otherwise
+   * the call throws a `KumobaError` with code `not_idle`, which is not retryable, and the
+   * sandbox keeps running. kumobad 0.10 and earlier refuse it with `invalid_request`.
+   */
+  ifIdleForMs?: number;
+};
+
 export type ListOptions = CallOptions & {
   labels?: Record<string, string>;
   limit?: number;
@@ -174,7 +186,11 @@ export type ListOptions = CallOptions & {
 export type UpdateOptions = CallOptions & {
   labels?: Record<string, string>;
   autoStopMinutes?: number;
-  /** New network policy; only accepted while the sandbox is stopped, applied on the next start. */
+  /**
+   * New network policy. On a started sandbox it applies at once: new connections follow it and
+   * open connections it no longer allows are closed. A sandbox started with `"blocked"` must be
+   * stopped before its network can be turned on.
+   */
   network?: NetworkOption;
 };
 
@@ -281,7 +297,13 @@ export type DisplayInfo = { width: number; height: number };
  * What happened to a proxied connection. Newer daemons may report values this SDK does
  * not know yet; those come through as plain strings.
  */
-export type AccessDecision = "allowed" | "denied" | "failed" | "dropped" | (string & {});
+export type AccessDecision =
+  | "allowed"
+  | "denied"
+  | "failed"
+  | "revoked"
+  | "dropped"
+  | (string & {});
 
 /** One proxied connection attempt, as recorded by kumobad's egress broker. */
 export type AccessEntry = {
@@ -294,6 +316,7 @@ export type AccessEntry = {
    * `denied` covers allowlist misses and attempts at private or metadata addresses.
    * `failed` means the destination was allowed but could not be reached: the DNS lookup
    * failed or timed out, or the connection or the upstream proxy failed.
+   * `revoked` means it was allowed, then closed because the sandbox's network changed.
    * `dropped` is a marker, not a connection: `dropped` says how many records from this
    * sandbox were not kept because it exceeded 10000 per hour or the daemon fell behind.
    */

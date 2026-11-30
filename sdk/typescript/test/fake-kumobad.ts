@@ -25,6 +25,7 @@ export type FakeSandbox = {
   activeOperations?: number;
   openPreviews?: number;
   state: "started" | "stopped" | "destroyed";
+  bootedNetworkMode?: string;
   files: Map<string, Buffer>;
   secrets: { name: string; envVars: string[] }[];
 };
@@ -82,6 +83,7 @@ export type FakeKumobad = {
   listFilters: string[][];
   listLimits: (string | null)[];
   listIdle: [string | null, string | null][];
+  stopIdle: (string | null)[];
   listCap: number;
   downloadCut: { bytes: number; finish: "end" | "abort" | "hang" } | undefined;
   downloadsClosed: number;
@@ -187,6 +189,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     listFilters: [],
     listLimits: [],
     listIdle: [],
+    stopIdle: [],
     listCap: Number.POSITIVE_INFINITY,
     downloadCut: undefined,
     downloadsClosed: 0,
@@ -446,6 +449,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           createdAtMs: Date.now() + counter,
           lastActivityAtMs: Date.now(),
           state: raw.start === true ? "started" : "stopped",
+          bootedNetworkMode: (input.network ?? { mode: "open" }).mode,
           files: new Map(),
           secrets: [],
         };
@@ -516,10 +520,15 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         if (patch.labels) sandbox.labels = patch.labels;
         if (patch.autoStopMinutes !== undefined) sandbox.autoStopMinutes = patch.autoStopMinutes;
         if (patch.network) {
-          if (sandbox.state === "started") {
+          if (
+            sandbox.state === "started" &&
+            sandbox.bootedNetworkMode === "blocked" &&
+            patch.network.mode !== "blocked"
+          ) {
             send(response, 409, {
               error: "conflict",
-              message: "stop the sandbox before changing its network",
+              message:
+                "the sandbox started with its network blocked; stop it to turn the network on",
             });
             return;
           }
@@ -546,7 +555,26 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         running(fake) >= fake.maxRunning
       ) {
         capacityExhausted(response);
+      } else if (method === "POST" && action === "stop" && url.searchParams.has("ifIdleForMs")) {
+        const idleForMs = Number(url.searchParams.get("ifIdleForMs"));
+        fake.stopIdle.push(url.searchParams.get("ifIdleForMs"));
+        if (
+          sandbox.state === "started" &&
+          ((sandbox.activeOperations ?? 0) > 0 || Date.now() - sandbox.lastActivityAtMs < idleForMs)
+        ) {
+          send(response, 409, {
+            error: "not_idle",
+            message:
+              "the sandbox has open operations or was active recently, so it was left running",
+          });
+        } else {
+          sandbox.state = "stopped";
+          send(response, 200, summary(sandbox));
+        }
       } else if (method === "POST" && (action === "start" || action === "stop")) {
+        if (action === "start" && sandbox.state !== "started") {
+          sandbox.bootedNetworkMode = sandbox.network.mode;
+        }
         sandbox.state = action === "start" ? "started" : "stopped";
         send(response, 200, summary(sandbox));
       } else if (method === "PUT" && action === "secrets") {
