@@ -2655,3 +2655,17 @@ async fn a_host_with_a_broken_metrics_body_is_dropped_and_the_fleet_scrape_still
     }
     assert_eq!(body.matches("# TYPE kumobad_fleet_host_state ").count(), 1);
 }
+
+#[test]
+fn a_host_change_is_routine_while_it_serves_and_a_warning_when_it_does_not() {
+    use super::{health::State, host_level};
+    use crate::stderr::Level;
+    for (state, level) in [
+        (State::Active, Level::Info),
+        (State::Draining, Level::Info),
+        (State::Unhealthy, Level::Warn),
+        (State::Refused, Level::Warn),
+    ] {
+        assert_eq!(host_level(state), level, "{state:?}");
+    }
+}
