@@ -1,7 +1,8 @@
 use crate::hourly::{Cursor, Durability, HourlyLog};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -112,8 +113,42 @@ pub struct Page {
 
 pub struct EventLog {
     log: HourlyLog,
+    dir: PathBuf,
     id: String,
+    pruned: Mutex<Watermark>,
     dropped: Mutex<BTreeMap<String, Event>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunMark {
+    #[serde(rename = "type")]
+    kind: EventKind,
+    sandbox_id: String,
+    at_ms: u64,
+}
+
+const PRUNED: &str = "pruned-through";
+
+struct Watermark {
+    through: Option<Cursor>,
+    stale: bool,
+}
+
+fn write_durably(dir: &Path, name: &str, contents: &str) -> std::io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut file, contents.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join(name)).map_err(|error| error.error)?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
+fn pruned_through(dir: &Path) -> std::io::Result<Option<Cursor>> {
+    match std::fs::read_to_string(dir.join(PRUNED)) {
+        Ok(text) => Ok(Cursor::parse(text.trim())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn log_id(dir: &Path) -> std::io::Result<String> {
@@ -129,11 +164,7 @@ fn log_id(dir: &Path) -> std::io::Result<String> {
     let mut bytes = [0u8; 8];
     crate::preview::getrandom(&mut bytes)?;
     let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    std::io::Write::write_all(&mut file, id.as_bytes())?;
-    file.as_file().sync_all()?;
-    file.persist(&path).map_err(|error| error.error)?;
-    std::fs::File::open(dir)?.sync_all()?;
+    write_durably(dir, "log-id", &id)?;
     Ok(id)
 }
 
@@ -143,22 +174,40 @@ impl EventLog {
         Ok(Self {
             log,
             id: log_id(&dir)?,
+            pruned: Mutex::new(Watermark {
+                through: pruned_through(&dir)?,
+                stale: false,
+            }),
+            dir,
             dropped: Mutex::new(BTreeMap::new()),
         })
     }
 
-    pub fn last_runs(&self) -> std::io::Result<HashMap<String, (EventKind, u64)>> {
-        let scan = self.log.scan::<Event>(
+    pub fn last_runs(
+        &self,
+        sandboxes: &HashSet<String>,
+    ) -> std::io::Result<HashMap<String, (EventKind, u64)>> {
+        let mut runs = HashMap::new();
+        self.log.visit::<RunMark>(
             None,
-            usize::MAX,
             |_| true,
-            |event| matches!(event.kind, EventKind::Started | EventKind::Stopped),
+            |_, mark| {
+                if let Some(mark) = mark
+                    && matches!(mark.kind, EventKind::Started | EventKind::Stopped)
+                    && sandboxes.contains(&mark.sandbox_id)
+                {
+                    runs.insert(mark.sandbox_id, (mark.kind, mark.at_ms));
+                }
+                ControlFlow::Continue(())
+            },
         )?;
-        Ok(scan
-            .items
-            .into_iter()
-            .map(|event| (event.sandbox_id, (event.kind, event.at_ms)))
-            .collect())
+        Ok(runs)
+    }
+
+    fn watermark(&self) -> std::sync::MutexGuard<'_, Watermark> {
+        self.pruned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Event>> {
@@ -198,17 +247,35 @@ impl EventLog {
     pub fn page(&self, cursor: Option<EventCursor>, limit: usize) -> std::io::Result<Page> {
         let reset = cursor.as_ref().is_some_and(|cursor| cursor.log != self.id);
         let position = cursor.filter(|_| !reset).map(|cursor| cursor.position);
+        let watermark = self.watermark();
+        let pruned = watermark.through;
+        let before_oldest = |position: Cursor| -> std::io::Result<bool> {
+            Ok(self
+                .log
+                .hours()?
+                .first()
+                .is_some_and(|oldest| position.hour < *oldest))
+        };
         let gap = match position {
-            Some(position) => !self.log.hours()?.contains(&position.hour),
             None => false,
+            Some(position) => {
+                pruned.is_some_and(|pruned| position < pruned)
+                    || ((pruned.is_none() || watermark.stale) && before_oldest(position)?)
+            }
         };
         let scan =
             self.log
                 .scan::<Event>(position, limit.clamp(1, MAX_PAGE), |_| true, |_| true)?;
+        drop(watermark);
+        let next = if gap {
+            scan.last.max(pruned)
+        } else {
+            scan.last
+        };
         Ok(Page {
             events: scan.items,
             truncated: scan.truncated,
-            next_cursor: scan.last.map(|position| EventCursor {
+            next_cursor: next.map(|position| EventCursor {
                 log: self.id.clone(),
                 position,
             }),
@@ -218,6 +285,30 @@ impl EventLog {
     }
 
     pub fn prune(&self, now_ms: u64) -> std::io::Result<usize> {
+        let mut last = None;
+        for hour in self.log.expired(now_ms, RETENTION)?.into_iter().rev() {
+            if let Some(position) = self.log.last_position(hour)? {
+                last = Some(position);
+                break;
+            }
+        }
+        let mut pruned = self.watermark();
+        if let Some(last) = last.filter(|last| Some(*last) > pruned.through) {
+            match write_durably(&self.dir, PRUNED, &last.to_string()) {
+                Ok(()) => {
+                    pruned.through = Some(last);
+                    pruned.stale = false;
+                }
+                Err(error) => {
+                    pruned.stale = true;
+                    crate::service::log(
+                        "event_watermark_failed",
+                        "",
+                        Some(crate::service::ApiError::Io(error)),
+                    );
+                }
+            }
+        }
         self.log.prune(now_ms, RETENTION)
     }
 }
@@ -299,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_from_another_log_resets_and_one_past_retention_reports_a_gap() {
+    fn a_cursor_from_another_log_resets_and_a_pruned_hour_alone_is_no_gap() {
         let dir = tempfile::tempdir().unwrap();
         let log = EventLog::open(dir.path().join("events")).unwrap();
         let other = EventLog::open(dir.path().join("other")).unwrap();
@@ -327,13 +418,119 @@ mod tests {
         );
         log.prune(80 * HOUR_MS).unwrap();
         let page = log.page(Some(mine.clone()), 10).unwrap();
-        assert!(page.gap && !page.reset);
+        assert!(
+            !page.gap && !page.reset,
+            "nothing after the cursor was pruned"
+        );
         assert_eq!(kinds(&page), [(EventKind::Deleted, "here")]);
-        let current = log.page(page.next_cursor.clone(), 10).unwrap();
-        assert!(!current.gap && current.events.is_empty());
         for junk in ["", "1:2", "zz:1:2", ":1:2", "ab:1"] {
             assert_eq!(EventCursor::parse(junk), None, "{junk}");
         }
+    }
+
+    fn created(log: &EventLog, id: &str, now_ms: u64) {
+        log.record(
+            Event::new(EventKind::Created, id, BTreeMap::new(), now_ms),
+            now_ms,
+        );
+    }
+
+    #[test]
+    fn last_runs_keeps_only_the_last_run_mark_of_the_named_sandboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path().join("events")).unwrap();
+        for (kind, id, at) in [
+            (EventKind::Started, "kept", 1),
+            (EventKind::Stopped, "kept", 2),
+            (EventKind::Deleted, "kept", 3),
+            (EventKind::Started, "gone", 4),
+        ] {
+            log.record(Event::new(kind, id, BTreeMap::new(), at), HOUR_MS + at);
+        }
+        let runs = log
+            .last_runs(&HashSet::from(["kept".to_string(), "never".to_string()]))
+            .unwrap();
+        assert_eq!(
+            runs,
+            HashMap::from([("kept".to_string(), (EventKind::Stopped, 2))])
+        );
+    }
+
+    #[test]
+    fn an_idle_reader_whose_hour_was_pruned_sees_no_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path().join("events")).unwrap();
+        created(&log, "a", HOUR_MS);
+        created(&log, "b", HOUR_MS + 1);
+        let caught_up = log.page(None, 10).unwrap().next_cursor;
+        log.prune(80 * HOUR_MS).unwrap();
+        let reopened = EventLog::open(dir.path().join("events")).unwrap();
+        for log in [&log, &reopened] {
+            let page = log.page(caught_up.clone(), 10).unwrap();
+            assert!(!page.gap && page.events.is_empty());
+            assert_eq!(page.next_cursor, caught_up);
+        }
+    }
+
+    #[test]
+    fn a_gap_is_reported_once_for_events_pruned_after_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path().join("events")).unwrap();
+        created(&log, "read", HOUR_MS);
+        let cursor = log.page(None, 10).unwrap().next_cursor;
+        created(&log, "missed", HOUR_MS + 1);
+        created(&log, "missed too", 2 * HOUR_MS);
+        log.prune(80 * HOUR_MS).unwrap();
+        let reopened = EventLog::open(dir.path().join("events")).unwrap();
+        let page = reopened.page(cursor, 10).unwrap();
+        assert!(page.gap && page.events.is_empty());
+        let next = reopened.page(page.next_cursor.clone(), 10).unwrap();
+        assert!(!next.gap, "the gap is reported again");
+        assert_eq!(next.next_cursor, page.next_cursor);
+        created(&reopened, "new", 80 * HOUR_MS);
+        let fresh = reopened.page(next.next_cursor, 10).unwrap();
+        assert_eq!(kinds(&fresh), [(EventKind::Created, "new")]);
+        assert!(!fresh.gap);
+    }
+
+    #[test]
+    fn a_log_pruned_before_it_kept_a_watermark_reports_the_gap_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let log = EventLog::open(path.clone()).unwrap();
+        created(&log, "read", HOUR_MS);
+        let cursor = log.page(None, 10).unwrap().next_cursor;
+        created(&log, "missed", HOUR_MS + 1);
+        created(&log, "kept", 2 * HOUR_MS);
+        std::fs::remove_file(path.join(format!("{HOUR_MS}.jsonl"))).unwrap();
+        let upgraded = EventLog::open(path).unwrap();
+        let page = upgraded.page(cursor, 10).unwrap();
+        assert!(page.gap);
+        assert_eq!(kinds(&page), [(EventKind::Created, "kept")]);
+        let next = upgraded.page(page.next_cursor, 10).unwrap();
+        assert!(!next.gap && next.events.is_empty());
+    }
+
+    #[test]
+    fn a_watermark_that_cannot_be_saved_does_not_stop_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let log = EventLog::open(path.clone()).unwrap();
+        created(&log, "first", HOUR_MS);
+        created(&log, "read", 2 * HOUR_MS);
+        log.prune(74 * HOUR_MS).unwrap();
+        let cursor = log.page(None, 10).unwrap().next_cursor;
+        created(&log, "missed", 2 * HOUR_MS + 1);
+        created(&log, "kept", 79 * HOUR_MS);
+        std::fs::remove_file(path.join(PRUNED)).unwrap();
+        std::fs::create_dir(path.join(PRUNED)).unwrap();
+        std::fs::write(path.join(PRUNED).join("keep"), b"").unwrap();
+        assert_eq!(log.prune(80 * HOUR_MS).unwrap(), 1);
+        assert_eq!(log.log.hours().unwrap(), [79 * HOUR_MS]);
+        let page = log.page(cursor, 10).unwrap();
+        assert!(page.gap, "a missed event behind a stale watermark");
+        assert_eq!(kinds(&page), [(EventKind::Created, "kept")]);
+        assert!(!log.page(page.next_cursor, 10).unwrap().gap);
     }
 
     #[test]

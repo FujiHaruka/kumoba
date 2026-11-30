@@ -135,7 +135,7 @@ for (;;) {
 }
 ```
 
-`events()` returns one page of the [event feed](/http-api#events): every sandbox being created, started, stopped (with `reason`) or deleted, in the order kumobad recorded them, for 72 hours, deleted sandboxes included. Save `nextCursor` to carry on where you left off, also after kumobad or your program restarts. `reset` is true when the cursor came from another kumobad's log and the page starts over from the oldest event; `gap` is true when the cursor was older than 72 hours and events may have been missed. A stopped sandbox's `info.stoppedAt` is when it stopped, and `info.startedAt` when it last finished booting.
+`events()` returns one page of the [event feed](/http-api#events): every sandbox being created, started, stopped (with `reason`) or deleted, in the order kumobad recorded them, for 72 hours, deleted sandboxes included. Save `nextCursor` to carry on where you left off, also after kumobad or your program restarts. `reset` is true when the cursor came from another kumobad's log and the page starts over from the oldest event; `gap` is true, once, when events after the cursor were deleted after 72 hours before you read them. A stopped sandbox's `info.stoppedAt` is when it stopped, and `info.startedAt` when it last finished booting.
 
 ## Cancel a call or give it a time limit
 

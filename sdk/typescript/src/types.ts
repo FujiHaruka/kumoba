@@ -326,7 +326,10 @@ export type EventsPage = {
    * was recreated, so this page starts from the oldest kept event instead.
    */
   reset: boolean;
-  /** The cursor was older than the 72 hours kumobad keeps, so events may have been missed. */
+  /**
+   * Events after the cursor were deleted after 72 hours, so some were missed. Reported once:
+   * `nextCursor` moves past them.
+   */
   gap: boolean;
 };
 

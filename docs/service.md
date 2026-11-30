@@ -18,7 +18,11 @@ On a server, give each setting an explicit path instead of relying on `~/.kumoba
    Environment=KUMOBAD_MAX_RUNNING=4
    ExecStart=/opt/kumoba/bin/kumobad
    ExecReload=/bin/kill -HUP $MAINPID
+   KillMode=mixed
+   TimeoutStopSec=90
    ```
+
+   `KillMode=mixed` sends the stop signal to kumobad alone, so it can shut each guest down cleanly and record why each sandbox stopped; the default sends it to every VM process too, which ends the guests at once and records them as `crash`. kumobad gives up on sandboxes that are still stopping after 60 seconds, so `TimeoutStopSec=90` leaves it time to finish before systemd kills what is left.
 
    `systemctl reload kumobad` then re-reads the token and TLS files without stopping sandboxes; see [Rotate certificates and tokens](/guide/remote-daemon#rotate-certificates-and-tokens).
 

@@ -125,6 +125,7 @@ const DRAINING: &str = "kumobad is draining and creates no sandboxes";
 const RESTART_DELETE_GRACE_MS: u64 = 60 * 60 * 1000;
 const SHUTDOWN_PARALLEL: usize = 16;
 const SHUTDOWN_STOP: Duration = Duration::from_secs(15);
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(60);
 
 async fn screen_answers(screen: &std::path::Path) -> Result<(), String> {
     use kumoba_protocol::screen::{HELLO, Parser, REFUSED};
@@ -165,7 +166,7 @@ pub struct Entry {
     secrets: std::sync::Mutex<BTreeMap<String, (SecretId, Vec<String>)>>,
     uploads: Semaphore,
     deleted: AtomicBool,
-    stop_intent: std::sync::Mutex<Option<StopReason>>,
+    stop_intent: std::sync::Mutex<Option<(StopReason, SystemTime)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,8 +247,21 @@ impl Entry {
         }
     }
 
-    fn intend(&self, reason: Option<StopReason>) -> Option<StopReason> {
-        std::mem::replace(&mut *self.stop_intent.lock().expect("intent lock"), reason)
+    fn intent(&self) -> std::sync::MutexGuard<'_, Option<(StopReason, SystemTime)>> {
+        self.stop_intent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn intend(&self, reason: Option<StopReason>) -> Option<(StopReason, SystemTime)> {
+        std::mem::replace(
+            &mut *self.intent(),
+            reason.map(|reason| (reason, SystemTime::now())),
+        )
+    }
+
+    fn intend_unless_set(&self, reason: StopReason) {
+        self.intent().get_or_insert((reason, SystemTime::now()));
     }
 
     fn last_state(&self) -> State {
@@ -414,6 +428,7 @@ impl Service {
             copy_gate: RwLock::new(()),
         });
         service.reconcile().await?;
+        service.beat();
         let watcher = Arc::downgrade(&service);
         tokio::spawn(async move {
             while let Some(id) = exits.recv().await {
@@ -462,14 +477,16 @@ impl Service {
         let state = sandbox.state()?;
         if state != State::Running && entry.meta.lock().expect("meta lock").running() {
             let exit = sandbox.take_exit();
-            let reason =
-                entry
-                    .intend(None)
-                    .unwrap_or(if exit.as_ref().is_some_and(kumoba::VmExit::clean) {
-                        StopReason::GuestExit
-                    } else {
-                        StopReason::Crash
-                    });
+            let intended = entry.intend(None).and_then(|(reason, since)| {
+                exit.as_ref()
+                    .is_none_or(|exit| exit.at >= since)
+                    .then_some(reason)
+            });
+            let reason = intended.unwrap_or(if exit.as_ref().is_some_and(kumoba::VmExit::clean) {
+                StopReason::GuestExit
+            } else {
+                StopReason::Crash
+            });
             let at = exit.map_or_else(now_ms, |exit| crate::access_log::epoch_ms(exit.at));
             self.record_stop(entry, at, reason);
             entry.stopped_at_ms.store(at, Ordering::SeqCst);
@@ -643,13 +660,35 @@ impl Service {
         }
     }
 
+    fn heartbeat_path(&self) -> PathBuf {
+        self.config.state_dir.join("heartbeat")
+    }
+
+    fn beat(&self) {
+        let beat = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.heartbeat_path())
+            .and_then(|file| file.set_modified(SystemTime::now()));
+        if let Err(error) = beat {
+            log("heartbeat_failed", "", Some(ApiError::Io(error)));
+        }
+    }
+
     async fn reconcile(&self) -> ApiResult<()> {
-        let logged = self.events.last_runs().unwrap_or_else(|error| {
+        let ids = self.runtime.list().await?;
+        let names: std::collections::HashSet<String> =
+            ids.iter().map(ToString::to_string).collect();
+        let logged = self.events.last_runs(&names).unwrap_or_else(|error| {
             log("event_log_read_failed", "", Some(ApiError::Io(error)));
             HashMap::new()
         });
+        let last_beat = std::fs::metadata(self.heartbeat_path())
+            .and_then(|metadata| metadata.modified())
+            .ok();
         let mut entries = self.entries.write().await;
-        for id in self.runtime.list().await? {
+        for id in ids {
             let key = id.to_string();
             let meta = match std::fs::read(self.meta_path(&key)) {
                 Ok(bytes) => {
@@ -668,14 +707,13 @@ impl Service {
                 self.align_with_log(&mut meta, kind, at_ms);
             }
             if meta.running() {
-                let started = meta.started_at_ms.unwrap_or(0);
-                let died = sandbox
-                    .worker_log_modified()
-                    .map_or_else(now_ms, |modified| {
-                        crate::access_log::epoch_ms(modified)
-                            .max(started)
-                            .min(now_ms())
-                    });
+                let seen = [sandbox.worker_log_modified(), last_beat]
+                    .into_iter()
+                    .flatten()
+                    .map(crate::access_log::epoch_ms)
+                    .chain(meta.started_at_ms)
+                    .max();
+                let died = seen.map_or_else(now_ms, |seen| seen.min(now_ms()));
                 self.close_run(&mut meta, died, StopReason::Crash);
             }
             if meta.ephemeral {
@@ -1194,6 +1232,7 @@ impl Service {
     }
 
     pub async fn reap(&self) {
+        self.beat();
         self.flush_dropped_markers().await;
         if let Err(error) = self
             .access_log
@@ -1256,12 +1295,26 @@ impl Service {
         }
     }
 
+    fn give_up(&self, entry: &Entry) {
+        let reason = entry
+            .intend(None)
+            .map_or(StopReason::Shutdown, |(reason, _)| reason);
+        self.record_stop(entry, now_ms(), reason);
+    }
+
     pub async fn stop_all(self: &Arc<Self>) {
+        self.stop_all_within(SHUTDOWN_DEADLINE).await;
+    }
+
+    pub async fn stop_all_within(self: &Arc<Self>, deadline: Duration) {
         self.shutting_down.store(true, Ordering::SeqCst);
         let entries: Vec<Arc<Entry>> = self.entries.read().await.values().cloned().collect();
+        for entry in &entries {
+            entry.intend_unless_set(StopReason::Shutdown);
+        }
         let slots = Arc::new(Semaphore::new(SHUTDOWN_PARALLEL));
         let mut stops = tokio::task::JoinSet::new();
-        for entry in entries {
+        for entry in entries.iter().cloned() {
             let service = self.clone();
             let slots = slots.clone();
             stops.spawn(async move {
@@ -1275,10 +1328,20 @@ impl Service {
                     }
                 })
                 .await;
-                service.record_stop(&entry, now_ms(), StopReason::Shutdown);
+                service.give_up(&entry);
             });
         }
-        while stops.join_next().await.is_some() {}
+        let finished = tokio::time::timeout(deadline, async {
+            while stops.join_next().await.is_some() {}
+        })
+        .await;
+        drop(stops);
+        if finished.is_err() {
+            log("shutdown_deadline", "", None);
+            for entry in &entries {
+                self.give_up(entry);
+            }
+        }
     }
 }
 
@@ -2077,6 +2140,92 @@ mod tests {
         ] {
             assert_eq!(result.map(|error| error.status()), Some(503));
         }
+    }
+
+    #[tokio::test]
+    async fn a_vm_killed_while_kumobad_shuts_down_records_shutdown() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let id = created(&service, BLOCKED).await;
+        service.start(&id).await.unwrap();
+        let entry = service.entry(&id).await.unwrap();
+        let held = entry.sandbox.lock().await;
+        let stopping = {
+            let service = service.clone();
+            tokio::spawn(async move { service.stop_all().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        daemon.end_last_boot(143);
+        daemon.until_last_boot_ended().await;
+        drop(held);
+        stopping.await.unwrap();
+        let stop = all_events(&service).await.pop().unwrap();
+        assert_eq!(
+            (stop.kind, stop.reason),
+            (EventKind::Stopped, Some(StopReason::Shutdown))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_past_its_deadline_still_closes_every_run_with_its_intent() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let stuck = created(&service, BLOCKED).await;
+        let stopping = created(&service, BLOCKED).await;
+        service.start(&stuck).await.unwrap();
+        service.start(&stopping).await.unwrap();
+        let stuck_entry = service.entry(&stuck).await.unwrap();
+        let stopping_entry = service.entry(&stopping).await.unwrap();
+        let _stuck = stuck_entry.sandbox.lock().await;
+        let _stopping = stopping_entry.sandbox.lock().await;
+        stopping_entry.intend(Some(StopReason::Api));
+        let begun = std::time::Instant::now();
+        service.stop_all_within(Duration::from_millis(200)).await;
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        let mut stops: Vec<_> = all_events(&service)
+            .await
+            .into_iter()
+            .filter(|event| event.kind == EventKind::Stopped)
+            .map(|event| (event.sandbox_id, event.reason))
+            .collect();
+        stops.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut expected = vec![
+            (stuck, Some(StopReason::Shutdown)),
+            (stopping, Some(StopReason::Api)),
+        ];
+        expected.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(stops, expected);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_lost_with_its_vms_is_stamped_at_its_last_heartbeat() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime.clone()).await;
+        let id = created(&service, BLOCKED).await;
+        service.start(&id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before_beat = now_ms();
+        service.reap().await;
+        shut(&runtime, service).await;
+        let started = std::fs::metadata(
+            daemon
+                .state_dir()
+                .join("sandboxes")
+                .join(&id)
+                .join("worker.log"),
+        )
+        .unwrap()
+        .modified()
+        .unwrap();
+        assert!(crate::access_log::epoch_ms(started) < before_beat);
+        let service = daemon.service(runtime.clone()).await;
+        let entry = service.entry(&id).await.unwrap();
+        let stopped = entry.meta().stopped_at_ms.unwrap();
+        assert!(
+            stopped >= before_beat,
+            "{stopped} is before the last heartbeat {before_beat}"
+        );
     }
 
     #[tokio::test]
