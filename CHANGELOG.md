@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- Port previews and `Sandbox::connect` tunnels in the Rust crate: a connection to an app in the sandbox no longer stays open for good when the app goes quiet. Once one side has closed its end, the connection ends after 30 s in which nothing more arrives, and any connection, a WebSocket included, ends after 1 hour with no data in either direction. Before, an app that ignored the closed end and sent nothing kept the connection, and one of the guest agent's 64 connection slots, until the sandbox stopped; enough of them blocked commands and file transfers in that sandbox. A WebSocket or a pooled `Sandbox::connect` connection that sends anything, such as a heartbeat, at least once an hour is not affected.
+
 ## [0.7.1] - 2026-11-26
 
 ### Changed
