@@ -88,7 +88,7 @@ The reader of `kumoba exec` or `kumoba run` output closed early, as in `kumoba e
 
 ## `running sandbox capacity exhausted` (429 `capacity`)
 
-`KUMOBAD_MAX_RUNNING` sandboxes are already running or booting. A create that starts, `kumoba run` and the TypeScript SDK's `create()` refuse at once, before any disk is copied, so retrying costs little; the reply carries `Retry-After: 5`. Stop or delete a sandbox, raise `KUMOBAD_MAX_RUNNING` (with `auto`, lower `KUMOBAD_SANDBOX_MEMORY_MIB` or `KUMOBAD_RESERVED_MEMORY_MIB`), or pass `waitMs` (`--wait-ms` in the CLI) to wait for a free slot. `kumoba capacity` shows how many slots are in use.
+`KUMOBAD_MAX_RUNNING` sandboxes are already running or booting. A create that starts, `kumoba run` and the TypeScript SDK's `create()` refuse at once, before any disk is copied, so retrying costs little; the reply carries `Retry-After: 5`. Stop or delete a sandbox, raise `KUMOBAD_MAX_RUNNING` (with `auto`, lower `KUMOBAD_SANDBOX_MEMORY_MIB` or `KUMOBAD_RESERVED_MEMORY_MIB`), or pass `waitMs` (`--wait-ms` in the CLI) to wait for a free slot. `kumoba capacity` shows how many slots are in use. With `KUMOBAD_ADMIT_BY_MEMORY=1` the same 429 also means the new sandbox's `memoryMib` does not fit in what is left of the memory budget: `memoryMibInUse` and `memoryMibBudget` in `kumoba capacity` show how much is taken. Ask for less memory, stop a large sandbox, or lower `KUMOBAD_RESERVED_MEMORY_MIB`.
 
 ## `running sandbox capacity exhausted` when starting a macOS sandbox
 

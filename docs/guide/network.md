@@ -5,7 +5,7 @@ A sandbox has no network device of its own. Its traffic goes through a proxy in 
 | Mode | The sandbox can reach |
 | --- | --- |
 | `open` (default) | The public internet |
-| `allowlist` | Only the listed hosts, on ports 80 and 443. `*.example.com` matches subdomains |
+| `allowlist` | Only the listed host names, `*.example.com` subdomains, IP addresses and ranges, on ports 80 and 443 or the `:port` given |
 | `blocked` | Nothing |
 
 Private, link-local and cloud metadata addresses are never reachable, whatever the mode.
@@ -17,6 +17,15 @@ kumoba create --image default --network.mode allowlist --network.hosts pypi.org,
 ```
 
 `kumoba run` takes the same options.
+
+An entry can be an IP address or a CIDR range, and any entry can name one port instead of 80 and 443:
+
+```sh
+kumoba create --image default --network.mode allowlist \
+  --network.hosts 10.20.0.0/16,git.example.com:7999,'[2001:db8::/32]:443' -q
+```
+
+Address and range entries match connections to an IP address; a host name is matched only by a name entry, even when it resolves into a listed range. A private range such as `10.20.0.0/16`, and any IPv6 address, is reachable only when the operator also opens it, on that port, with `KUMOBAD_ALLOW_PRIVATE_HOSTS`, and link-local, metadata and the host's own addresses never are. The CLI reads a list that starts with `[` as JSON, so pass a lone bracketed IPv6 entry as `'["[2001:db8::7]:8443"]'`. See [Allowlist entries](/http-api#allowlist-entries) for the full syntax.
 
 ## Change the policy of a sandbox
 
@@ -36,13 +45,13 @@ A sandbox with secrets can't switch to `blocked`, because secrets are injected b
 kumoba access-log
 ```
 
-Each entry has the sandbox, host, port, whether the connection was allowed, denied, or allowed but failed to connect (`failed`), and the bytes in each direction. By default you get the last two hours; `--since-ms` and `--until-ms` choose another window.
+Each entry has the sandbox, host (the address, for a connection to an IP address), port, whether the connection was allowed, denied, or allowed but failed to connect (`failed`), and the bytes in each direction. By default you get the last two hours; `--since-ms` and `--until-ms` choose another window.
 
 ## Reach an intranet or go through a corporate proxy
 
 These are daemon settings, set in kumobad's environment:
 
-- `KUMOBAD_ALLOW_PRIVATE_HOSTS=gitlab.corp.example,10.20.0.0/16` lets sandboxes reach those private hosts and ranges. Loopback, link-local and the host's own addresses stay blocked.
+- `KUMOBAD_ALLOW_PRIVATE_HOSTS=gitlab.corp.example,10.20.0.0/16,10.30.0.0/16:5432` lets sandboxes reach those private hosts and ranges, on ports 80 and 443 unless an entry adds `:port` or `:*`. IPv6 ranges (`[2600:1f18:abcd::/56]:443`) are reachable only when listed here. Loopback, link-local, metadata and the host's own addresses stay blocked.
 - `KUMOBAD_UPSTREAM_PROXY=http://proxy.corp.example:3128` sends outbound traffic through your proxy, except hosts in `KUMOBAD_NO_PROXY`.
 
 See [Configuration](/configuration) for every setting.

@@ -189,11 +189,21 @@ impl Daemon {
     }
 
     pub async fn runtime_with(&self, boot_timeout: Duration, max_running: usize) -> Runtime {
+        self.runtime_within(boot_timeout, max_running, None).await
+    }
+
+    pub async fn runtime_within(
+        &self,
+        boot_timeout: Duration,
+        max_running: usize,
+        memory_budget_mib: Option<u64>,
+    ) -> Runtime {
         let worker = self.root.path().join("worker");
         let mut config =
             RuntimeConfig::new(&worker, &worker, &worker, self.root.path().join("runtime"));
         config.boot_timeout = boot_timeout;
         config.max_running = max_running;
+        config.memory_budget_mib = memory_budget_mib;
         let (exit_tx, exits) = tokio::sync::mpsc::unbounded_channel();
         config.exit_sink = Some(ExitSink::new(move |id| {
             let _ = exit_tx.send(id);

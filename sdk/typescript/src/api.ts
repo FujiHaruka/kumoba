@@ -46,6 +46,8 @@ const capacitySchema = z.object({
   maxRunningSource: maxRunningSourceSchema.optional().catch(undefined),
   macosRunning: z.number().optional(),
   macosMaxRunning: z.number().optional(),
+  memoryMibInUse: z.number().optional(),
+  memoryMibBudget: z.number().optional(),
   draining: z.boolean().optional(),
   drainStrict: z.boolean().optional(),
 });

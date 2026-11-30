@@ -34,6 +34,15 @@ pub struct HostMemory {
     pub from: MemoryFrom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryBudget {
+    pub budget_mib: u64,
+    pub host_memory_mib: u64,
+    pub memory_from: MemoryFrom,
+    pub reserved_mib: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaxRunning {
     pub value: usize,
@@ -100,16 +109,51 @@ pub fn short_of_one_sandbox(source: &Source) -> bool {
     }
 }
 
+fn reserved_mib(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<u64, String> {
+    mib(
+        lookup,
+        "KUMOBAD_RESERVED_MEMORY_MIB",
+        DEFAULT_RESERVED_MIB,
+        0..=u64::MAX,
+    )
+}
+
+pub fn memory_budget(
+    lookup: impl Fn(&str) -> Option<OsString>,
+    host_memory: impl FnOnce() -> Result<HostMemory, String>,
+) -> Result<Option<MemoryBudget>, String> {
+    match setting(&lookup, "KUMOBAD_ADMIT_BY_MEMORY")?.as_deref() {
+        None | Some("0") => return Ok(None),
+        Some("1") => {}
+        Some(other) => {
+            return Err(format!(
+                "KUMOBAD_ADMIT_BY_MEMORY must be 0 or 1, not {other}"
+            ));
+        }
+    }
+    let reserved_mib = reserved_mib(&lookup)?;
+    let memory = host_memory()?;
+    let budget_mib = memory.mib.saturating_sub(reserved_mib);
+    let smallest = u64::from(*kumoba::SANDBOX_MEMORY_MIB.start());
+    if budget_mib < smallest {
+        return Err(format!(
+            "KUMOBAD_ADMIT_BY_MEMORY leaves {budget_mib} MiB for sandboxes: {} MiB of memory less KUMOBAD_RESERVED_MEMORY_MIB={reserved_mib}, and the smallest sandbox takes {smallest} MiB",
+            memory.mib
+        ));
+    }
+    Ok(Some(MemoryBudget {
+        budget_mib,
+        host_memory_mib: memory.mib,
+        memory_from: memory.from,
+        reserved_mib,
+    }))
+}
+
 pub fn resolve(
     lookup: impl Fn(&str) -> Option<OsString>,
     host_memory: impl FnOnce() -> Result<HostMemory, String>,
 ) -> Result<MaxRunning, String> {
-    let reserved_mib = mib(
-        &lookup,
-        "KUMOBAD_RESERVED_MEMORY_MIB",
-        DEFAULT_RESERVED_MIB,
-        0..=u64::MAX,
-    )?;
+    let reserved_mib = reserved_mib(&lookup)?;
     let sandbox_mib = mib(
         &lookup,
         "KUMOBAD_SANDBOX_MEMORY_MIB",
@@ -205,7 +249,7 @@ fn physical_memory() -> Result<u64, String> {
         Ok(bytes)
     } else {
         Err(format!(
-            "KUMOBAD_MAX_RUNNING=auto cannot read the host memory size: {}",
+            "kumobad cannot read the host memory size: {}",
             std::io::Error::last_os_error()
         ))
     }
@@ -220,7 +264,7 @@ fn physical_memory() -> Result<u64, String> {
             Ok(pages.saturating_mul(page_size))
         }
         _ => Err(format!(
-            "KUMOBAD_MAX_RUNNING=auto cannot read the host memory size: {}",
+            "kumobad cannot read the host memory size: {}",
             std::io::Error::last_os_error()
         )),
     }
@@ -544,6 +588,89 @@ mod tests {
         assert!(short_of_one_sandbox(&auto(6143)));
         assert!(!short_of_one_sandbox(&auto(6144)));
         assert!(!short_of_one_sandbox(&Source::Fixed));
+    }
+
+    #[test]
+    fn memory_admission_is_off_unless_asked_for() {
+        assert_eq!(memory_budget(env(&[]), no_memory), Ok(None));
+        assert_eq!(
+            memory_budget(env(&[("KUMOBAD_ADMIT_BY_MEMORY", "0")]), no_memory),
+            Ok(None)
+        );
+        assert_eq!(
+            memory_budget(
+                env(&[
+                    ("KUMOBAD_ADMIT_BY_MEMORY", " "),
+                    ("KUMOBAD_RESERVED_MEMORY_MIB", "lots"),
+                ]),
+                no_memory
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn the_memory_budget_is_what_is_left_after_the_reserve() {
+        assert_eq!(
+            memory_budget(env(&[("KUMOBAD_ADMIT_BY_MEMORY", "1")]), memory(16 * GIB)),
+            Ok(Some(MemoryBudget {
+                budget_mib: 14 * GIB,
+                host_memory_mib: 16 * GIB,
+                memory_from: MemoryFrom::Host,
+                reserved_mib: 2048,
+            }))
+        );
+        let budget = memory_budget(
+            env(&[
+                ("KUMOBAD_ADMIT_BY_MEMORY", "1"),
+                ("KUMOBAD_RESERVED_MEMORY_MIB", "0"),
+            ]),
+            || {
+                Ok(HostMemory {
+                    mib: 8 * GIB,
+                    from: MemoryFrom::Cgroup,
+                })
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (budget.budget_mib, budget.memory_from),
+            (8 * GIB, MemoryFrom::Cgroup)
+        );
+    }
+
+    #[test]
+    fn a_memory_budget_too_small_for_one_sandbox_stops_kumobad() {
+        for host in [2048, 2303, 0] {
+            let error =
+                memory_budget(env(&[("KUMOBAD_ADMIT_BY_MEMORY", "1")]), memory(host)).unwrap_err();
+            assert!(error.contains("KUMOBAD_RESERVED_MEMORY_MIB"), "{error}");
+        }
+        assert!(
+            memory_budget(env(&[("KUMOBAD_ADMIT_BY_MEMORY", "1")]), memory(2304))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn memory_admission_takes_only_0_or_1_and_reports_host_memory_failures() {
+        for value in ["yes", "true", "2", "on"] {
+            let error =
+                memory_budget(env(&[("KUMOBAD_ADMIT_BY_MEMORY", value)]), no_memory).unwrap_err();
+            assert!(
+                error.contains("KUMOBAD_ADMIT_BY_MEMORY"),
+                "{value}: {error}"
+            );
+            assert!(error.contains(value), "{value}: {error}");
+        }
+        assert_eq!(
+            memory_budget(env(&[("KUMOBAD_ADMIT_BY_MEMORY", "1")]), || Err(
+                "no memory".to_string()
+            )),
+            Err("no memory".to_string())
+        );
     }
 
     #[test]
