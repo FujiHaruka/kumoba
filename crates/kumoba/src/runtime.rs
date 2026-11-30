@@ -230,38 +230,45 @@ impl<R: tokio::io::AsyncRead + Unpin> Importing<R> {
         config.validate()?;
         inner.validate_secrets(&config)?;
         inner.admission.check(config.memory_mib.into())?;
-        let claim = inner.disk.claim(reading.info.data_bytes)?;
-        let id = SandboxId(uuid::Uuid::new_v4());
-        let parent = inner.config.state_dir.join("sandboxes");
-        let staging = tempfile::Builder::new()
-            .prefix(".creating-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(&parent)?;
-        claim.writing_into(staging.path());
-        let disk = staging.path().join("root.raw");
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&disk)?;
-        let directory = parent.join(id.to_string());
+        let data_bytes = reading.info.data_bytes;
+        let prepared = inner.clone();
+        let (claim, staging, id, directory) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let claim = prepared.disk.claim(data_bytes)?;
+            let id = SandboxId(uuid::Uuid::new_v4());
+            let parent = prepared.config.state_dir.join("sandboxes");
+            let staging = tempfile::Builder::new()
+                .prefix(".creating-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(&parent)?;
+            claim.writing_into(staging.path());
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(staging.path().join("root.raw"))?;
+            Ok((claim, staging, id, parent.join(id.to_string())))
+        })
+        .await??;
         config.image = directory.join("root.raw");
-        reading.copy_into(&disk).await?;
-        let manifest = Manifest {
-            version: Disk::Raw.manifest_version(),
-            id,
-            config,
-            clean: true,
-            disk: Disk::Raw,
-        };
-        save_manifest(staging.path(), &manifest)?;
-        std::fs::rename(staging.path(), &directory)?;
-        let _ = staging.keep();
-        drop(claim);
-        File::open(&parent)?.sync_all()?;
-        let lock = locked(&directory.join("disk.lock"))?;
-        Ok(Sandbox::new(inner, directory, manifest, lock))
+        reading.copy_into(&staging.path().join("root.raw")).await?;
+        tokio::task::spawn_blocking(move || -> Result<Sandbox> {
+            let manifest = Manifest {
+                version: Disk::Raw.manifest_version(),
+                id,
+                config,
+                clean: true,
+                disk: Disk::Raw,
+            };
+            save_manifest(staging.path(), &manifest)?;
+            std::fs::rename(staging.path(), &directory)?;
+            let _ = staging.keep();
+            drop(claim);
+            File::open(directory.parent().unwrap_or(Path::new("/")))?.sync_all()?;
+            let lock = locked(&directory.join("disk.lock"))?;
+            Ok(Sandbox::new(inner, directory, manifest, lock))
+        })
+        .await?
     }
 }
 
@@ -384,6 +391,9 @@ impl Runtime {
         let lock = locked(&config.state_dir.join("owner.lock"))?;
         private_dir(&config.state_dir.join("sandboxes"))?;
         private_dir(&config.state_dir.join("snapshots"))?;
+        for kind in ["sandboxes", "snapshots"] {
+            sweep_staging(&config.state_dir.join(kind));
+        }
         let clones = std::sync::Mutex::new(crate::disk_copy::clones_in(
             &config.state_dir.join("sandboxes"),
         ));
@@ -822,6 +832,22 @@ fn private_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn sweep_staging(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".creating-")
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn locked(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)

@@ -45,6 +45,9 @@ impl ArchiveInfo {
         if self.disk_bytes == 0 || self.disk_bytes > MAX_DISK_BYTES {
             return refuse("the archive's disk size is out of range");
         }
+        if !self.disk_bytes.is_multiple_of(512) {
+            return refuse("the archive's disk size is not a whole number of 512-byte sectors");
+        }
         if self.data_bytes > self.disk_bytes {
             return refuse("the archive holds more data than its disk");
         }
@@ -253,6 +256,12 @@ pub(crate) fn plan(
         memory_mib: config.memory_mib,
         host,
     };
+    let manifest = serde_json::to_vec(&info)?.len();
+    if !u32::try_from(manifest).is_ok_and(|manifest| manifest <= MAX_MANIFEST_BYTES) {
+        return Err(Error::InvalidInput(
+            "the sandbox's labels and settings are too large to export".into(),
+        ));
+    }
     Ok((info, extents, files))
 }
 

@@ -972,12 +972,12 @@ impl Sandbox {
         let (ready, prepared) = oneshot::channel();
         let (sender, receiver) = tokio::sync::mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
             let _lock = lock;
             let plan = crate::archive::plan(&directory, disk, clean, &config, host);
             let (info, extents, files) = match plan {
                 Ok(plan) => plan,
                 Err(error) => {
+                    drop(guard);
                     let _ = ready.send(Err(error));
                     return;
                 }
@@ -991,6 +991,7 @@ impl Sandbox {
                     .blocking_send(Ok(bytes))
                     .map_err(|_| std::io::Error::other("the export reader went away"))
             });
+            drop(guard);
             if let Err(error) = result {
                 let _ = sender.blocking_send(Err(std::io::Error::other(error.to_string())));
             }

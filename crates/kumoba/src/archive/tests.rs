@@ -254,6 +254,7 @@ async fn a_forged_archive_imports_only_when_it_is_well_formed() {
         ("architecture", serde_json::json!("sparc")),
         ("diskBytes", serde_json::json!(0)),
         ("diskBytes", serde_json::json!(MAX_DISK_BYTES + 1)),
+        ("diskBytes", serde_json::json!(4 * MIB + 100)),
         ("dataBytes", serde_json::json!(5 * MIB)),
         ("dataBytes", serde_json::json!(5)),
         ("dataBytes", serde_json::json!(7)),
@@ -323,4 +324,21 @@ async fn an_import_that_does_not_fit_on_disk_is_refused_before_writing() {
         result.err()
     );
     assert!(sandboxes(&host.root.path().join("b")).is_empty());
+}
+
+#[tokio::test]
+async fn settings_too_large_to_export_are_refused_before_any_byte() {
+    let host = host();
+    let source = runtime(&host, "a", DiskMode::Copy).await;
+    let mut sandbox = source
+        .create(SandboxConfig::new(&host.image))
+        .await
+        .unwrap();
+    let mut large = serde_json::Map::new();
+    large.insert("note".into(), serde_json::json!("x".repeat(70 * 1024)));
+    assert!(matches!(
+        sandbox.export(large).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(sandbox.export(host_meta()).await.is_ok());
 }
