@@ -48,11 +48,11 @@ kumobad and `kumobad fleet` log to stderr, one JSON object per line, such as `{"
 
 | `level` | Meaning | Events |
 | --- | --- | --- |
-| `error` | Something failed. Every line whose `error` is not null has this level, whatever its event | `fatal` (kumobad could not start), a failed reload, `pair_failed`, `tls_refused`, `listen_skipped`, `preview_listen_skipped`, `fleet_hosts_unreadable`, and any sandbox event with an `error` |
-| `warn` | kumobad carries on, but something needs a look | `token_file_readable`, `fleet_key_readable`, `max_running_short_of_memory`, `connections_full`, `pair_refused`, `shutdown_deadline`, and `fleet_host` for a host that turned `unhealthy` or `refused`, unless the line carries an `error` |
+| `error` | kumobad failed to do something | `fatal` (kumobad could not start), a failed reload, `pair_failed`, `fleet_hosts_unreadable`, and any other event that carries an `error`, such as `meta_persist_failed` or a failed `auto_stop` |
+| `warn` | kumobad carries on, but something needs a look, such as a client it refused | `tls_refused`, `listen_skipped`, `preview_listen_skipped`, `connections_full`, `pair_refused`, `token_file_readable`, `fleet_key_readable`, `max_running_short_of_memory`, `shutdown_deadline`, and `fleet_host` for a host that turned `unhealthy` or `refused` |
 | `info` | Routine | `ready`, `fleet_ready`, `drain`, `paired`, a successful reload, `fleet_host` for a host that is `active` or `draining`, and sandbox events such as `auto_stop` without an `error` |
 
-A supervisor can filter on `level` instead of reading every line from stderr as an error. When `kumobad` or `kumobad fleet` cannot start, the reason is a `fatal` line too, not plain text. Commands that print for a person, such as `kumobad host init` and `kumobad fleet add`, still write plain text.
+A line with an `error` that is not null is never `info`: it is `error`, or `warn` when kumobad carries on and the cause is usually outside it, such as a client that failed the TLS handshake or a default port already in use. A supervisor can filter on `level` instead of reading every line from stderr as an error. When `kumobad` or `kumobad fleet` cannot start, the reason is a `fatal` line too, not plain text. Commands that print for a person, such as `kumobad host init` and `kumobad fleet add`, still write plain text.
 
 ## Clients (CLI and SDK)
 

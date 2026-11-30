@@ -6,7 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
-- Every log line kumobad and `kumobad fleet` write to stderr has a `level`: `error` when something failed (every line whose `error` is not null), `warn` when kumobad carries on but something needs a look (such as `token_file_readable` and `max_running_short_of_memory`), and `info` for routine lines such as `ready`, `drain` and `auto_stop`. A supervisor can now tell a failure from routine output. See "Log lines" in the configuration guide.
+- Every log line kumobad and `kumobad fleet` write to stderr has a `level`: `error` when kumobad failed to do something, `warn` when it carries on but something needs a look (such as `token_file_readable`, `max_running_short_of_memory` and `tls_refused`), and `info` for routine lines such as `ready`, `drain` and `auto_stop`. A line with an `error` is never `info`. A supervisor can now tell a failure from routine output. See "Log lines" in the configuration guide.
 
 ### Changed
 

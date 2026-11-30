@@ -23,8 +23,8 @@ fn structured(level: Level, event: &str, fields: Value) -> Value {
         Value::Object(fields) => fields,
         _ => Map::new(),
     };
-    let level = match line.get("error") {
-        Some(error) if !error.is_null() => Level::Error,
+    let level = match (level, line.get("error")) {
+        (Level::Info, Some(error)) if !error.is_null() => Level::Error,
         _ => level,
     };
     line.insert("type".into(), "kumobad".into());
@@ -107,14 +107,14 @@ mod tests {
     }
 
     #[test]
-    fn a_line_with_an_error_is_an_error_whatever_level_it_was_given() {
-        for (level, name) in [
-            (Level::Error, "error"),
-            (Level::Warn, "warn"),
-            (Level::Info, "info"),
+    fn an_error_makes_a_routine_line_an_error_and_leaves_a_warning_a_warning() {
+        for (level, name, failed_name) in [
+            (Level::Error, "error", "error"),
+            (Level::Warn, "warn", "warn"),
+            (Level::Info, "info", "error"),
         ] {
             let failed = structured(level, "auto_stop", json!({"error": "broke"}));
-            assert_eq!(failed["level"], "error");
+            assert_eq!(failed["level"], failed_name);
             assert_eq!(failed["error"], "broke");
             let fine = structured(level, "auto_stop", json!({"error": null}));
             assert_eq!(fine["level"], name);

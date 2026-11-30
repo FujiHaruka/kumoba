@@ -369,7 +369,7 @@ fn accept<H: Handler>(
             };
         if let Some(suppressed) = refusals.admit(Instant::now()) {
             crate::stderr::event(
-                Level::Error,
+                Level::Warn,
                 "tls_refused",
                 serde_json::json!({"peer": peer, "error": error, "suppressed": suppressed}),
             );
@@ -450,7 +450,7 @@ async fn bind_tcp(
         Ok(listener) => Ok(Some(listener)),
         Err(error) if skippable => {
             crate::stderr::event(
-                Level::Error,
+                Level::Warn,
                 skipped_event,
                 serde_json::json!({"listen": address, "error": error.to_string()}),
             );
@@ -613,7 +613,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn a_skipped_listener_is_an_error_and_a_full_one_a_warning() {
+    async fn a_skipped_or_full_listener_is_a_warning() {
         let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = taken.local_addr().unwrap().to_string();
         assert!(
@@ -625,7 +625,7 @@ mod tests {
         let skipped = crate::stderr::recorded::matching(|line| line["listen"] == address.as_str());
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0]["event"], "levels_skipped");
-        assert_eq!(skipped[0]["level"], "error");
+        assert_eq!(skipped[0]["level"], "warn");
         assert!(skipped[0]["error"].is_string());
 
         log_full("levels-listener", 7)(3);
