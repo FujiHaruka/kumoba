@@ -3241,37 +3241,40 @@ fn a_code_file_takes_the_place_of_the_code_argument_and_not_both() {
         .err()
         .unwrap();
     assert!(error.contains("needs a value"), "{error}");
+    for labels_allowed in [true, false] {
+        let error = super::parse_add(&strings(&["--code-file", &code]), labels_allowed)
+            .err()
+            .unwrap();
+        assert!(error.contains("--code-file -"), "{error}");
+        assert!(!error.contains("kfp1."), "the code was echoed: {error}");
+    }
 }
 
 #[test]
-fn a_code_file_or_stdin_gives_its_trimmed_text_as_the_code() {
+fn a_code_file_or_stdin_gives_its_text_without_a_bom_or_surrounding_space() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("code");
-    std::fs::write(&file, "  kfp1.from-file\r\n").unwrap();
+    std::fs::write(&file, "\u{feff}  kfp1.from-file\r\n").unwrap();
     let options = |path: &std::path::Path| super::AddOptions {
         code_file: Some(path.to_path_buf()),
         ..super::AddOptions::default()
     };
     let read = |path: &std::path::Path, stdin: &str| {
-        super::read_code(options(path), std::io::Cursor::new(stdin.to_string()))
+        super::read_code(
+            options(path),
+            std::io::Cursor::new(stdin.to_string()),
+            false,
+        )
     };
-    let from_stdin = read(std::path::Path::new("-"), "\nkfp1.from-stdin\n\n").unwrap();
+    let stdin = std::path::Path::new("-");
+    let from_stdin = read(stdin, "\u{feff}\nkfp1.from-stdin\n\n").unwrap();
     assert_eq!(from_stdin.code.as_deref(), Some("kfp1.from-stdin"));
     assert_eq!(from_stdin.code_file, None);
     assert_eq!(
         read(&file, "kfp1.ignored").unwrap().code.as_deref(),
         Some("kfp1.from-file")
     );
-    assert_eq!(
-        read(std::path::Path::new("-"), "").unwrap().code.as_deref(),
-        Some("")
-    );
-    let huge = format!("kfp1.{}", "a".repeat(200 * 1024));
-    let cut = read(std::path::Path::new("-"), &huge)
-        .unwrap()
-        .code
-        .unwrap();
-    assert!(cut.len() < huge.len());
+    assert_eq!(read(stdin, "").unwrap().code.as_deref(), Some(""));
     let missing = read(&dir.path().join("missing"), "").err().unwrap();
     assert!(missing.starts_with("cannot read"), "{missing}");
     let untouched = super::read_code(
@@ -3280,6 +3283,7 @@ fn a_code_file_or_stdin_gives_its_trimmed_text_as_the_code() {
             ..super::AddOptions::default()
         },
         std::io::Cursor::new("kfp1.stdin"),
+        false,
     )
     .unwrap();
     assert_eq!(untouched.code.as_deref(), Some("kfp1.argument"));
@@ -3299,16 +3303,49 @@ async fn a_code_from_stdin_or_a_file_pairs_and_repairs_as_the_argument_does() {
     let stdin = |text: String| std::io::Cursor::new(text);
 
     let code = host.code();
-    for bad in ["", "\n", "not-a-code\n", "kfp1.!!!\n"] {
-        let error = super::add(&lookup, &strings(&["--code-file", "-"]), stdin(bad.into()))
-            .await
-            .unwrap_err();
+    for bad in ["", "\n", "\u{feff}", "not-a-code\n", "kfp1.!!!\n"] {
+        let error = super::add(
+            &lookup,
+            &strings(&["--code-file", "-"]),
+            stdin(bad.into()),
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("not a pairing code"), "{bad:?}: {error}");
     }
+    let error = super::add(&lookup, &strings(&["kfp1.!!!"]), std::io::empty(), false)
+        .await
+        .unwrap_err();
+    assert!(error.contains("not a pairing code"), "{error}");
+    let oversized = format!("{code}{}", " ".repeat(64 * 1024));
+    let error = super::add(
+        &lookup,
+        &strings(&["--code-file", "-"]),
+        stdin(oversized),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("too large"), "{error}");
+    let file = dir.path().join("code");
+    std::fs::write(&file, " ".repeat(64 * 1024 + 1)).unwrap();
+    let error = super::add(
+        &lookup,
+        &strings(&["--code-file", file.to_str().unwrap()]),
+        std::io::empty(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("too large"), "{error}");
+    assert!(!key.exists(), "a bad code created the fleet key");
+    assert!(!hosts.exists(), "a bad code created the hosts file");
     let error = super::add(
         &lookup,
         &strings(&["--code-file", "-", "--url", "http://127.0.0.1:1"]),
         stdin(code.clone()),
+        false,
     )
     .await
     .unwrap_err();
@@ -3332,7 +3369,8 @@ async fn a_code_from_stdin_or_a_file_pairs_and_repairs_as_the_argument_does() {
             "--label",
             "rack=r1",
         ]),
-        stdin(format!("{code}\n")),
+        stdin(format!("\u{feff}{code}\n")),
+        false,
     )
     .await
     .unwrap();
@@ -3353,19 +3391,23 @@ async fn a_code_from_stdin_or_a_file_pairs_and_repairs_as_the_argument_does() {
         issued(&record).describe()
     );
 
-    let file = dir.path().join("code");
+    let before = store().load().unwrap().remove(0);
+    let before_credentials = store().credentials(&before).unwrap();
     for bad in ["", "kfp1.\n"] {
         std::fs::write(&file, bad).unwrap();
         let error = super::repair(
             &lookup,
             &strings(&["piped", "--code-file", file.to_str().unwrap()]),
             std::io::empty(),
+            false,
         )
         .await
         .unwrap_err();
         assert!(error.contains("not a pairing code"), "{bad:?}: {error}");
     }
-    let before = store().credentials(&store().load().unwrap()[0]).unwrap();
+    let unchanged = store().load().unwrap().remove(0);
+    assert_eq!(unchanged, before);
+    assert_eq!(store().credentials(&unchanged).unwrap(), before_credentials);
     std::fs::write(&file, host.code()).unwrap();
     let repaired = super::repair(
         &lookup,
@@ -3377,6 +3419,7 @@ async fn a_code_from_stdin_or_a_file_pairs_and_repairs_as_the_argument_does() {
             "renamed",
         ]),
         std::io::empty(),
+        false,
     )
     .await
     .unwrap();
@@ -3386,7 +3429,7 @@ async fn a_code_from_stdin_or_a_file_pairs_and_repairs_as_the_argument_does() {
     assert_eq!(record.labels.get("rack").map(String::as_str), Some("r1"));
     let after = store().credentials(&record).unwrap();
     assert_ne!(
-        before.key_pem, after.key_pem,
+        before_credentials.key_pem, after.key_pem,
         "repair kept the old client key"
     );
     assert!(issued(&record).describe().contains("CN=renamed "));

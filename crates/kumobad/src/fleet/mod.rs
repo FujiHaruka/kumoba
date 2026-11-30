@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    io::Read,
+    io::{IsTerminal, Read},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
@@ -154,14 +154,15 @@ Environment, all optional:
 pub async fn main(args: &[String]) -> i32 {
     let lookup = |name: &str| std::env::var_os(name);
     let serving = matches!(args.first().map(String::as_str), None | Some("serve"));
+    let interactive = std::io::stdin().is_terminal();
     let result = match args.first().map(String::as_str) {
         None | Some("serve") => serve(&lookup).await,
         Some("--help" | "-h" | "help") => {
             print!("{USAGE}");
             Ok(0)
         }
-        Some("add") => add(&lookup, &args[1..], std::io::stdin()).await,
-        Some("repair") => repair(&lookup, &args[1..], std::io::stdin()).await,
+        Some("add") => add(&lookup, &args[1..], std::io::stdin(), interactive).await,
+        Some("repair") => repair(&lookup, &args[1..], std::io::stdin(), interactive).await,
         Some("list") => list(&lookup).await,
         Some("check") => check(&lookup).await,
         Some("remove") => with_host(&args[1..]).and_then(|host| {
@@ -735,6 +736,11 @@ fn parse_add(args: &[String], labels_allowed: bool) -> Result<AddOptions, String
             "--preview-url" => &mut options.preview_url,
             "--fingerprint" => &mut options.fingerprint,
             "--name" => &mut options.name,
+            "--code-file" if pairing::is_code(&value) => {
+                return Err(
+                    "--code-file takes a file path; pipe the code in with --code-file -".into(),
+                );
+            }
             "--code-file" => {
                 options.code_file = Some(value.into());
                 continue;
@@ -798,17 +804,24 @@ fn parse_add(args: &[String], labels_allowed: bool) -> Result<AddOptions, String
 
 const CODE_FILE_LIMIT: u64 = 64 * 1024;
 
-fn read_code(mut options: AddOptions, stdin: impl Read) -> Result<AddOptions, String> {
+fn read_code(
+    mut options: AddOptions,
+    stdin: impl Read,
+    interactive: bool,
+) -> Result<AddOptions, String> {
     let Some(path) = options.code_file.take() else {
         return Ok(options);
     };
     let from_stdin = path == Path::new("-");
+    if from_stdin && interactive {
+        eprintln!("kumobad fleet: paste the pairing code, then press Ctrl-D");
+    }
     let mut text = Vec::new();
     let read = if from_stdin {
-        stdin.take(CODE_FILE_LIMIT).read_to_end(&mut text)
+        stdin.take(CODE_FILE_LIMIT + 1).read_to_end(&mut text)
     } else {
         std::fs::File::open(&path)
-            .and_then(|file| file.take(CODE_FILE_LIMIT).read_to_end(&mut text))
+            .and_then(|file| file.take(CODE_FILE_LIMIT + 1).read_to_end(&mut text))
     };
     read.map_err(|error| {
         if from_stdin {
@@ -817,7 +830,28 @@ fn read_code(mut options: AddOptions, stdin: impl Read) -> Result<AddOptions, St
             format!("cannot read {}: {error}", path.display())
         }
     })?;
-    options.code = Some(String::from_utf8_lossy(&text).trim().to_string());
+    if text.len() as u64 > CODE_FILE_LIMIT {
+        return Err(if from_stdin {
+            "the pairing code on stdin is too large".into()
+        } else {
+            "the pairing code file is too large".into()
+        });
+    }
+    let text = String::from_utf8_lossy(&text);
+    options.code = Some(text.trim_start_matches('\u{feff}').trim().to_string());
+    Ok(options)
+}
+
+fn options_from(
+    args: &[String],
+    labels_allowed: bool,
+    stdin: impl Read,
+    interactive: bool,
+) -> Result<AddOptions, String> {
+    let options = read_code(parse_add(args, labels_allowed)?, stdin, interactive)?;
+    if let Some(code) = &options.code {
+        pairing::decode(code)?;
+    }
     Ok(options)
 }
 
@@ -1056,8 +1090,9 @@ async fn add(
     lookup: &impl Fn(&str) -> Option<OsString>,
     args: &[String],
     stdin: impl Read,
+    interactive: bool,
 ) -> Result<i32, String> {
-    let options = read_code(parse_add(args, true)?, stdin)?;
+    let options = options_from(args, true, stdin, interactive)?;
     let store = open_store(lookup)?;
     println!("{}", add_host(&store, options).await?);
     Ok(0)
@@ -1067,9 +1102,10 @@ async fn repair(
     lookup: &impl Fn(&str) -> Option<OsString>,
     args: &[String],
     stdin: impl Read,
+    interactive: bool,
 ) -> Result<i32, String> {
     let host_id = with_host(args)?;
-    let options = read_code(parse_add(&args[1..], false)?, stdin)?;
+    let options = options_from(&args[1..], false, stdin, interactive)?;
     let store = open_store(lookup)?;
     println!("{}", repair_host(&store, host_id, options).await?);
     Ok(0)

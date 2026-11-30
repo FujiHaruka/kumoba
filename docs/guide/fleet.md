@@ -44,7 +44,7 @@ printf '%s\n' "$CODE" | kumobad fleet add --code-file - --label rack=r1
 kumobad fleet repair HOST_ID --code-file /run/secrets/pair-code
 ```
 
-Surrounding whitespace and line breaks are ignored. A file that does not hold a pairing code is refused as a bad code would be, before anything is spent, and `--code-file` together with a code argument is refused.
+A byte order mark and surrounding whitespace and line breaks are ignored. A file that does not hold a pairing code, or is larger than 64 KiB, is refused before anything is spent or written, and `--code-file` together with a code argument is refused.
 
 The fleet checks what it can before it uses a code: the URL and preview URL, and whether the code's fingerprint belongs to a host already in the fleet (then `add` points you to `repair`, and the code stays unused). A check that needs the host's answer, such as its version or the `hostId` it reports, can only fail after pairing; the error then names the client certificate the host issued (its CN and serial), which stays valid until it expires or `kumobad host init --force` on the host replaces its client CA.
 
