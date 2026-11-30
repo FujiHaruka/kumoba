@@ -239,11 +239,21 @@ impl EventLog {
     pub fn page(&self, cursor: Option<EventCursor>, limit: usize) -> std::io::Result<Page> {
         let reset = cursor.as_ref().is_some_and(|cursor| cursor.log != self.id);
         let position = cursor.filter(|_| !reset).map(|cursor| cursor.position);
-        let pruned = *self.watermark();
-        let gap = position.is_some_and(|position| pruned.is_some_and(|pruned| position < pruned));
+        let watermark = self.watermark();
+        let pruned = *watermark;
+        let gap = match (position, pruned) {
+            (Some(position), Some(pruned)) => position < pruned,
+            (Some(position), None) => self
+                .log
+                .hours()?
+                .first()
+                .is_some_and(|oldest| position.hour < *oldest),
+            (None, _) => false,
+        };
         let scan =
             self.log
                 .scan::<Event>(position, limit.clamp(1, MAX_PAGE), |_| true, |_| true)?;
+        drop(watermark);
         let next = if gap {
             scan.last.max(pruned)
         } else {
@@ -271,10 +281,15 @@ impl EventLog {
         }
         let mut pruned = self.watermark();
         if let Some(last) = last.filter(|last| Some(*last) > *pruned) {
-            write_durably(&self.dir, PRUNED, &last.to_string())?;
-            *pruned = Some(last);
+            match write_durably(&self.dir, PRUNED, &last.to_string()) {
+                Ok(()) => *pruned = Some(last),
+                Err(error) => crate::service::log(
+                    "event_watermark_failed",
+                    "",
+                    Some(crate::service::ApiError::Io(error)),
+                ),
+            }
         }
-        drop(pruned);
         self.log.prune(now_ms, RETENTION)
     }
 }
@@ -457,6 +472,36 @@ mod tests {
         let fresh = reopened.page(next.next_cursor, 10).unwrap();
         assert_eq!(kinds(&fresh), [(EventKind::Created, "new")]);
         assert!(!fresh.gap);
+    }
+
+    #[test]
+    fn a_log_pruned_before_it_kept_a_watermark_reports_the_gap_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let log = EventLog::open(path.clone()).unwrap();
+        created(&log, "read", HOUR_MS);
+        let cursor = log.page(None, 10).unwrap().next_cursor;
+        created(&log, "missed", HOUR_MS + 1);
+        created(&log, "kept", 2 * HOUR_MS);
+        std::fs::remove_file(path.join(format!("{HOUR_MS}.jsonl"))).unwrap();
+        let upgraded = EventLog::open(path).unwrap();
+        let page = upgraded.page(cursor, 10).unwrap();
+        assert!(page.gap);
+        assert_eq!(kinds(&page), [(EventKind::Created, "kept")]);
+        let next = upgraded.page(page.next_cursor, 10).unwrap();
+        assert!(!next.gap && next.events.is_empty());
+    }
+
+    #[test]
+    fn a_watermark_that_cannot_be_saved_does_not_stop_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let log = EventLog::open(path.clone()).unwrap();
+        created(&log, "old", HOUR_MS);
+        std::fs::create_dir(path.join(PRUNED)).unwrap();
+        std::fs::write(path.join(PRUNED).join("keep"), b"").unwrap();
+        assert_eq!(log.prune(80 * HOUR_MS).unwrap(), 1);
+        assert!(log.log.hours().unwrap().is_empty());
     }
 
     #[test]
