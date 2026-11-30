@@ -25,6 +25,7 @@ export type FakeSandbox = {
   activeOperations?: number;
   openPreviews?: number;
   state: "started" | "stopped" | "destroyed";
+  bootedNetworkMode?: string;
   files: Map<string, Buffer>;
   secrets: { name: string; envVars: string[] }[];
 };
@@ -405,6 +406,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           createdAtMs: Date.now() + counter,
           lastActivityAtMs: Date.now(),
           state: raw.start === true ? "started" : "stopped",
+          bootedNetworkMode: (input.network ?? { mode: "open" }).mode,
           files: new Map(),
           secrets: [],
         };
@@ -475,10 +477,15 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         if (patch.labels) sandbox.labels = patch.labels;
         if (patch.autoStopMinutes !== undefined) sandbox.autoStopMinutes = patch.autoStopMinutes;
         if (patch.network) {
-          if (sandbox.state === "started") {
+          if (
+            sandbox.state === "started" &&
+            sandbox.bootedNetworkMode === "blocked" &&
+            patch.network.mode !== "blocked"
+          ) {
             send(response, 409, {
               error: "conflict",
-              message: "stop the sandbox before changing its network",
+              message:
+                "the sandbox started with its network blocked; stop it to turn the network on",
             });
             return;
           }
@@ -522,6 +529,9 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           send(response, 200, summary(sandbox));
         }
       } else if (method === "POST" && (action === "start" || action === "stop")) {
+        if (action === "start" && sandbox.state !== "started") {
+          sandbox.bootedNetworkMode = sandbox.network.mode;
+        }
         sandbox.state = action === "start" ? "started" : "stopped";
         send(response, 200, summary(sandbox));
       } else if (method === "PUT" && action === "secrets") {

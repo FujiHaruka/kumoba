@@ -487,7 +487,7 @@
           "network": {
             "additionalProperties": false,
             "default": null,
-            "description": "Replace the network policy; the sandbox must be stopped",
+            "description": "Replace the network policy; on a started sandbox it applies at once and closes open connections it no longer allows",
             "properties": {
               "hosts": {
                 "default": [],

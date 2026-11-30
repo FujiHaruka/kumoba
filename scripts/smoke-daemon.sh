@@ -72,6 +72,11 @@ check access-log-host "$access" '"host":"169.254.169.254"'
 check access-log-denied "$access" '"decision":"denied"'
 check access-log-labels "$access" '"team":"o1"'
 check access-log-sandbox "$access" "\"sandboxId\":\"$open_id\""
+check network-live-update "$(api -X PATCH "http://d/v1/sandboxes/$open_id" -H 'content-type: application/json' -d '{"network":{"mode":"allowlist","hosts":["pypi.org"]}}')" '"state":"started"'
+check network-live-enforced "$(api -X POST "http://d/v1/sandboxes/$open_id/exec" -H 'content-type: application/json' \
+  -d '{"argv":["/bin/sh","-c","printf '"'"'CONNECT example.com:443 HTTP/1.1\\r\\n\\r\\n'"'"' | nc -w 3 127.0.0.1 3128"],"timeoutMs":15000}')" "$(printf 'HTTP/1.1 403' | base64)"
+sleep 0.5
+check network-live-logged "$(api "http://d/v1/access-log?sinceMs=0&untilMs=9999999999999" | python3 -c 'import json,sys; print(any(e["host"] == "example.com" and e["port"] == 443 and e["decision"] == "denied" for e in json.load(sys.stdin)["entries"]))')" True
 api -X DELETE "http://d/v1/sandboxes/$open_id" >/dev/null
 
 keep_id=$(api -X POST http://d/v1/sandboxes -H 'content-type: application/json' \
@@ -79,7 +84,7 @@ keep_id=$(api -X POST http://d/v1/sandboxes -H 'content-type: application/json' 
 api -X POST "http://d/v1/sandboxes/$keep_id/start" >/dev/null
 api -X POST "http://d/v1/sandboxes/$keep_id/exec" -H 'content-type: application/json' \
   -d '{"argv":["/bin/sh","-c","echo survived > /workspace/restart.txt"],"timeoutMs":10000}' >/dev/null
-check network-while-running "$(curl -sS --unix-socket "$socket" -H "authorization: Bearer $token" -X PATCH "http://d/v1/sandboxes/$keep_id" -H 'content-type: application/json' -d '{"network":{"mode":"allowlist","hosts":["pypi.org","*.github.com"]}}')" "stop the sandbox"
+check network-while-blocked "$(curl -sS --unix-socket "$socket" -H "authorization: Bearer $token" -X PATCH "http://d/v1/sandboxes/$keep_id" -H 'content-type: application/json' -d '{"network":{"mode":"allowlist","hosts":["pypi.org","*.github.com"]}}')" "started with its network blocked"
 KUMOBA_URL="unix://$socket" KUMOBA_TOKEN="$token" bash scripts/cli-smoke.sh .local/bin/kumoba
 kill "$daemon"; wait "$daemon" 2>/dev/null || true
 KUMOBAD_STATE_DIR="$work/state" KUMOBAD_WORKER="$PWD/.local/bin/kumoba-worker" \
