@@ -133,7 +133,7 @@ A host whose `/v1/info` reports a different `hostId` than the one it was added w
 
 ## Free disk on a host
 
-A create that every matching host refuses for disk answers 507 `disk_full` with `diskFullHosts`, the ids of those hosts. Prune their old stopped sandboxes through the fleet, then create again. With `KUMOBA_URL` pointing at the fleet:
+A create that every matching host refuses for disk answers 507 `disk_full` with `diskFullHosts`, the ids of those hosts. Prune their old stopped sandboxes through the fleet, then create again. A host with `KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS` set does this itself: it deletes its own old stopped sandboxes until the create fits, so it answers 507 only when those could not make room (see [Configuration](/configuration#daemon-kumobad)). With `KUMOBA_URL` pointing at the fleet:
 
 ```sh
 kumoba prune-stopped --older-than-ms 86400000 --host HOST_ID --dry-run   # list what would go

@@ -8,6 +8,7 @@ Upgrade notes: a sandbox started with network `blocked` now has the egress proxy
 
 ### Added
 
+- `KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS` (off by default) lets kumobad free disk by itself: a create, a create with `start` or `/v1/run` that would cut into `KUMOBAD_MIN_FREE_DISK_MIB` first deletes stopped sandboxes that stopped at least that long ago, oldest first and with the prune's safety rules, until it fits, so clients no longer prune and retry. Each one gets a `deleted` event with `"reason": "disk_pressure"` (`DeleteReason` in the TypeScript SDK), and kumobad logs `disk_pressure_pruned` with the bytes freed. When even those could not make room it deletes nothing and still answers 507 `disk_full`. Under a fleet each host does this on its own. The Rust crate's `RuntimeConfig` has `disk_probe` to measure free disk another way.
 - `PATCH /v1/sandboxes/{id}` takes `"dropUnreachableSecrets": true` with `network` (`kumoba update --drop-unreachable-secrets`, `sandbox.update({ dropUnreachableSecrets: true })`) to narrow a sandbox's network and remove the secrets the new policy no longer reaches in one call, for example when a host is taken away. It is all or nothing: either the new policy is in force and those secrets are gone when the call answers, or nothing changed. The answer lists the removed names in `droppedSecrets`, and a new event, `secrets_dropped`, records them, never the values. With `blocked` every secret is removed, also on a stopped sandbox. A kumobad from 0.12 or earlier refuses the field with 400 `invalid_request`. Rust crate: `Sandbox::set_network_and_secrets`, `Sandbox::network_settled` and `SecretStore::unreachable`.
 
 ### Changed
@@ -18,6 +19,7 @@ Upgrade notes: a sandbox started with network `blocked` now has the egress proxy
 
 ### Fixed
 
+- A create without `start` whose client hangs up now finishes, and the sandbox is listed with its `created` event. Before, its disk stayed behind unlisted until kumobad restarted.
 - A stopped sandbox with secrets can't switch to `blocked` without `dropUnreachableSecrets`; kumobad refuses before it saves anything, while a started one still can as an emergency stop. Starting a `blocked` sandbox that kept its secrets says to open its network or remove them, naming `dropUnreachableSecrets`.
 - A secret with no environment variables never blocks a network change or a secret set, and `dropUnreachableSecrets` keeps it, as the guest can't use it anyway. Before, kumobad refused changes kumoba would have allowed.
 - `PUT /v1/sandboxes/{id}/secrets` refuses an environment variable listed for two secrets with 400 `invalid_request` naming it. Before, the later secret silently won.

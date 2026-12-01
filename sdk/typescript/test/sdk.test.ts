@@ -1267,6 +1267,7 @@ describe("Kumoba.events", () => {
         atMs: 30,
         reason: "auto_stop",
       },
+      { type: "deleted", sandboxId: "sbx-0", labels: {}, atMs: 32, reason: "disk_pressure" },
       { type: "resized", sandboxId: "sbx-1", labels: {}, atMs: 35 },
       { type: "dropped", sandboxId: "sbx-2", labels: {}, atMs: 40, dropped: 3 },
       { type: "secrets_dropped", sandboxId: "sbx-1", labels: {}, atMs: 50, secrets: ["api"] },
@@ -1281,11 +1282,12 @@ describe("Kumoba.events", () => {
     const rest = await kumoba.events({ cursor: first.nextCursor ?? "", limit: 10 });
     expect(rest.events.map((event) => [event.type, event.reason, event.dropped])).toEqual([
       ["stopped", "auto_stop", undefined],
+      ["deleted", "disk_pressure", undefined],
       ["resized", undefined, undefined],
       ["dropped", undefined, 3],
       ["secrets_dropped", undefined, undefined],
     ]);
-    expect(rest.events[3]?.secrets).toEqual(["api"]);
+    expect(rest.events[4]?.secrets).toEqual(["api"]);
     expect(rest.events[0]).not.toHaveProperty("secrets");
     expect(rest.truncated).toBe(false);
     const idle = await kumoba.events({ cursor: rest.nextCursor ?? "" });

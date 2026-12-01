@@ -129,6 +129,19 @@ pub fn min_free_disk_bytes(lookup: impl Fn(&str) -> Option<OsString>) -> Result<
     Ok(mib << 20)
 }
 
+pub fn prune_stopped_on_disk_pressure_ms(
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<u64>, String> {
+    let name = "KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS";
+    setting(&lookup, name)?
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .map_err(|_| format!("{name} must be a whole number of milliseconds, not {value}"))
+        })
+        .transpose()
+}
+
 pub fn memory_budget(
     lookup: impl Fn(&str) -> Option<OsString>,
     host_memory: impl FnOnce() -> Result<HostMemory, String>,
@@ -702,6 +715,29 @@ mod tests {
                 error.contains("KUMOBAD_MIN_FREE_DISK_MIB"),
                 "{value}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn pruning_on_disk_pressure_is_off_unless_given_an_age() {
+        let name = "KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS";
+        assert_eq!(prune_stopped_on_disk_pressure_ms(env(&[])), Ok(None));
+        assert_eq!(
+            prune_stopped_on_disk_pressure_ms(env(&[(name, " ")])),
+            Ok(None)
+        );
+        assert_eq!(
+            prune_stopped_on_disk_pressure_ms(env(&[(name, "0")])),
+            Ok(Some(0))
+        );
+        assert_eq!(
+            prune_stopped_on_disk_pressure_ms(env(&[(name, "300000")])),
+            Ok(Some(300_000))
+        );
+        for value in ["-1", "5m", "off", "1.5"] {
+            let error = prune_stopped_on_disk_pressure_ms(env(&[(name, value)])).unwrap_err();
+            assert!(error.contains(name), "{value}: {error}");
+            assert!(error.contains(value), "{value}: {error}");
         }
     }
 

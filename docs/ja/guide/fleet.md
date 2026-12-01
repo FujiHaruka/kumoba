@@ -133,7 +133,7 @@ kumobad fleet drain HOST_A --move-stopped     # ドレインしてから、停�
 
 ## ホストのディスクを空ける
 
-条件に合うホストがすべてディスク不足で作成を断ると、フリートは507 `disk_full`を返し、それらのホストのIDを`diskFullHosts`に示します。フリート経由でそのホストの古い停止中サンドボックスを削除(prune)してから、もう一度作成してください。`KUMOBA_URL`をフリートに向けて:
+条件に合うホストがすべてディスク不足で作成を断ると、フリートは507 `disk_full`を返し、それらのホストのIDを`diskFullHosts`に示します。フリート経由でそのホストの古い停止中サンドボックスを削除(prune)してから、もう一度作成してください。`KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS`を設定したホストはこれを自分で行います。作成が収まるまで自分の古い停止中サンドボックスを削除し、それでも空きが足りないときだけ507を返します([設定](/configuration#daemon-kumobad)を参照)。`KUMOBA_URL`をフリートに向けて:
 
 ```sh
 kumoba prune-stopped --older-than-ms 86400000 --host HOST_ID --dry-run   # 削除されるものを一覧する

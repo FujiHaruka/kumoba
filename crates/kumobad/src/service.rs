@@ -1,4 +1,4 @@
-use crate::events::{Event, EventKind, StopReason};
+use crate::events::{DeleteReason, Event, EventKind, StopReason};
 use crate::model::{
     Archived, CreateRequest, MAX_IMAGE_NAME, MAX_WAIT_MS, Meta, NetworkMode, SecretSpec, Summary,
     UpdateRequest, Updated, check_label_keys, labels_match,
@@ -361,6 +361,7 @@ pub struct ServiceConfig {
     pub labels: BTreeMap<String, String>,
     pub drain: Drain,
     pub warm_spare_bytes: u64,
+    pub prune_stopped_on_disk_pressure_ms: Option<u64>,
 }
 
 const LIVE_SOCKET: &str = "live.sock";
@@ -430,6 +431,7 @@ pub struct Service {
     digests: crate::host::ImageDigests,
     warmer: Arc<crate::warm::Warmer>,
     drain: tokio::sync::watch::Sender<Drain>,
+    disk_pressure: Mutex<()>,
     pub metrics: crate::metrics::Metrics,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
@@ -522,6 +524,7 @@ impl Service {
             digests,
             warmer,
             drain,
+            disk_pressure: Mutex::new(()),
             metrics: crate::metrics::Metrics::default(),
             #[cfg(test)]
             copy_gate: RwLock::new(()),
@@ -670,18 +673,18 @@ impl Service {
         self.record(event);
     }
 
-    fn record_deleted(&self, entry: &Entry) {
+    fn record_deleted(&self, entry: &Entry, reason: Option<DeleteReason>) {
         if !entry.deleted.swap(true, Ordering::SeqCst) {
-            self.record_removed(&entry.meta());
+            self.record_removed(&entry.meta(), reason);
         }
     }
 
-    fn record_removed(&self, meta: &Meta) {
-        self.record(Event::new(
-            EventKind::Deleted,
+    fn record_removed(&self, meta: &Meta, reason: Option<DeleteReason>) {
+        self.record(Event::deleted(
             &meta.id,
             meta.labels.clone(),
             now_ms(),
+            reason,
         ));
     }
 
@@ -868,7 +871,7 @@ impl Service {
                     }
                     _ => {}
                 }
-                self.record_removed(&meta);
+                self.record_removed(&meta, None);
                 log("run_deleted_after_restart", &key, None);
                 continue;
             }
@@ -1100,7 +1103,7 @@ impl Service {
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
         let copying = std::time::Instant::now();
-        let sandbox = self.runtime.create(config).await?;
+        let sandbox = self.create_sandbox(config).await?;
         self.metrics.disk_copied(copying.elapsed());
         let meta = Meta {
             id: sandbox.id().to_string(),
@@ -1467,8 +1470,8 @@ impl Service {
         self.summary(&entry)
     }
 
-    async fn forget(&self, id: &str, entry: &Entry) {
-        self.record_deleted(entry);
+    async fn forget(&self, id: &str, entry: &Entry, reason: Option<DeleteReason>) {
+        self.record_deleted(entry, reason);
         let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
         for (secret, _) in secrets.into_values() {
             let _ = self.store.delete(secret);
@@ -1492,7 +1495,7 @@ impl Service {
             }
             sandbox.delete().await?;
         }
-        self.forget(id, &entry).await;
+        self.forget(id, &entry, None).await;
         Ok(())
     }
 
@@ -1505,7 +1508,7 @@ impl Service {
             }
             sandbox.delete().await?;
         }
-        self.record_deleted(&entry);
+        self.record_deleted(&entry, None);
         let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
         for (secret, _) in secrets.into_values() {
             self.store.delete(secret)?;
@@ -1812,7 +1815,7 @@ impl Service {
             }
             let stopped_at = entry.stopped_at_ms.load(Ordering::SeqCst);
             if let Some(result) = self
-                .delete_if_stopped(&id, &entry, |entry| {
+                .delete_if_stopped(&id, &entry, None, |entry| {
                     entry.stopped_at_ms.load(Ordering::SeqCst) == stopped_at
                 })
                 .await
@@ -1826,6 +1829,7 @@ impl Service {
         &self,
         id: &str,
         entry: &Entry,
+        reason: Option<DeleteReason>,
         unchanged: impl FnOnce(&Entry) -> bool,
     ) -> Option<ApiResult<()>> {
         let Ok(mut sandbox) = entry.sandbox.try_lock() else {
@@ -1842,7 +1846,7 @@ impl Service {
         #[cfg(test)]
         let _gate = self.delete_gate.read().await;
         if result.is_ok() {
-            self.forget(id, entry).await;
+            self.forget(id, entry, reason).await;
         }
         Some(result.map_err(ApiError::from))
     }
@@ -1877,8 +1881,7 @@ impl Service {
         })
     }
 
-    pub async fn prune_stopped(&self, older_than_ms: u64, dry_run: bool) -> ApiResult<Pruned> {
-        self.admit_lifecycle()?;
+    async fn stale_stopped(&self, older_than_ms: u64) -> Vec<(u64, String, Arc<Entry>)> {
         let entries: Vec<(String, Arc<Entry>)> = self
             .entries
             .read()
@@ -1901,24 +1904,37 @@ impl Service {
             stale.push((since, id, entry));
         }
         stale.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        stale
+    }
+
+    async fn delete_stale(
+        &self,
+        id: &str,
+        entry: &Entry,
+        since: u64,
+        reason: Option<DeleteReason>,
+    ) -> Option<ApiResult<()>> {
+        self.delete_if_stopped(id, entry, reason, |entry| {
+            let meta = entry.meta();
+            !meta.ephemeral
+                && !meta.running()
+                && meta.stopped_at_ms.unwrap_or(meta.created_at_ms) == since
+        })
+        .await
+    }
+
+    pub async fn prune_stopped(&self, older_than_ms: u64, dry_run: bool) -> ApiResult<Pruned> {
+        self.admit_lifecycle()?;
         let mut pruned = Pruned {
             dry_run,
             sandboxes: Vec::new(),
             freed_bytes: 0,
         };
-        for (since, id, entry) in stale {
+        for (since, id, entry) in self.stale_stopped(older_than_ms).await {
             let meta = entry.meta();
             let bytes = entry.stopped_disk_bytes.load(Ordering::SeqCst);
             if !dry_run {
-                let deleted = self
-                    .delete_if_stopped(&id, &entry, |entry| {
-                        let meta = entry.meta();
-                        !meta.ephemeral
-                            && !meta.running()
-                            && meta.stopped_at_ms.unwrap_or(meta.created_at_ms) == since
-                    })
-                    .await;
-                match deleted {
+                match self.delete_stale(&id, &entry, since, None).await {
                     Some(Ok(())) => log("pruned", &id, None),
                     Some(Err(error)) => {
                         log("prune_failed", &id, Some(error));
@@ -1936,6 +1952,74 @@ impl Service {
             });
         }
         Ok(pruned)
+    }
+
+    async fn create_sandbox(&self, config: SandboxConfig) -> ApiResult<Sandbox> {
+        let first = self.runtime.create(config.clone()).await;
+        let Some(older_than_ms) = self.config.prune_stopped_on_disk_pressure_ms else {
+            return Ok(first?);
+        };
+        if !matches!(first, Err(kumoba::Error::DiskFull { .. })) {
+            return Ok(first?);
+        }
+        let _pressure = self.disk_pressure.lock().await;
+        let mut stale = self.stale_stopped(older_than_ms).await.into_iter();
+        loop {
+            let (refused, short) = match self.runtime.create(config.clone()).await {
+                Err(
+                    refused @ kumoba::Error::DiskFull {
+                        needed_bytes,
+                        free_bytes,
+                        min_free_bytes,
+                    },
+                ) => (
+                    refused,
+                    needed_bytes
+                        .saturating_add(min_free_bytes)
+                        .saturating_sub(free_bytes),
+                ),
+                created => return Ok(created?),
+            };
+            loop {
+                let reclaimable: u64 = stale
+                    .as_slice()
+                    .iter()
+                    .map(|(_, _, entry)| entry.stopped_disk_bytes.load(Ordering::SeqCst))
+                    .sum();
+                let Some((since, id, entry)) = stale.next().filter(|_| reclaimable >= short) else {
+                    return Err(refused.into());
+                };
+                if self.prune_for_pressure(&id, &entry, since).await {
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn prune_for_pressure(&self, id: &str, entry: &Entry, since: u64) -> bool {
+        let free = || self.runtime.disk_space().map(|space| space.free_bytes).ok();
+        let before = free();
+        match self
+            .delete_stale(id, entry, since, Some(DeleteReason::DiskPressure))
+            .await
+        {
+            Some(Ok(())) => {
+                let freed_bytes = before
+                    .zip(free())
+                    .map(|(before, after)| after.saturating_sub(before));
+                crate::stderr::event(
+                    Level::Info,
+                    "disk_pressure_pruned",
+                    serde_json::json!({"sandboxId": id, "freedBytes": freed_bytes, "error": null}),
+                );
+                true
+            }
+            Some(Err(error)) => {
+                log("disk_pressure_prune_failed", id, Some(error));
+                false
+            }
+            None => false,
+        }
     }
 
     fn give_up(&self, entry: &Entry) {
@@ -3033,6 +3117,7 @@ mod tests {
                 labels: BTreeMap::new(),
                 drain: Drain::Off,
                 warm_spare_bytes: 0,
+                prune_stopped_on_disk_pressure_ms: None,
             },
             receiver,
             tokio::sync::mpsc::unbounded_channel().1,
@@ -3355,7 +3440,7 @@ mod tests {
     fn feed(events: &[Event]) -> Vec<(EventKind, &str, Option<StopReason>)> {
         events
             .iter()
-            .map(|event| (event.kind, event.sandbox_id.as_str(), event.reason))
+            .map(|event| (event.kind, event.sandbox_id.as_str(), event.stop_reason()))
             .collect()
     }
 
@@ -3535,7 +3620,7 @@ mod tests {
             let event = next_event(&service, seen).await;
             let recorded = now_ms();
             assert_eq!(
-                (event.kind, event.reason),
+                (event.kind, event.stop_reason()),
                 (EventKind::Stopped, Some(reason))
             );
             assert!(
@@ -3658,7 +3743,7 @@ mod tests {
         let mut stops: Vec<_> = events
             .iter()
             .filter(|event| event.kind == EventKind::Stopped)
-            .map(|event| (event.sandbox_id.as_str(), event.reason, event.at_ms))
+            .map(|event| (event.sandbox_id.as_str(), event.stop_reason(), event.at_ms))
             .collect();
         let mut expected = vec![
             (stopped.as_str(), Some(StopReason::Api), stopped_at),
@@ -3714,7 +3799,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(5), service.stop(&id)).await;
         let event = next_event(&service, seen).await;
         assert_eq!(
-            (event.kind, event.reason),
+            (event.kind, event.stop_reason()),
             (EventKind::Stopped, Some(StopReason::Api))
         );
 
@@ -3736,7 +3821,7 @@ mod tests {
         let seen = all_events(&service).await.len();
         daemon.end_last_boot(0);
         let event = next_event(&service, seen).await;
-        assert_eq!(event.reason, Some(StopReason::GuestExit));
+        assert_eq!(event.stop_reason(), Some(StopReason::GuestExit));
     }
 
     #[tokio::test]
@@ -3755,7 +3840,7 @@ mod tests {
         assert_eq!(service.summary(&entry).unwrap().state, "stopped");
         let stop = all_events(&service).await.pop().unwrap();
         assert_eq!(
-            (stop.kind, stop.reason),
+            (stop.kind, stop.stop_reason()),
             (EventKind::Stopped, Some(StopReason::GuestExit))
         );
         assert!(stop.at_ms <= ended, "{} after {ended}", stop.at_ms);
@@ -3766,7 +3851,7 @@ mod tests {
         service.stop_all().await;
         let stop = all_events(&service).await.pop().unwrap();
         assert_eq!(
-            (stop.sandbox_id.as_str(), stop.reason),
+            (stop.sandbox_id.as_str(), stop.stop_reason()),
             (before_shutdown.as_str(), Some(StopReason::GuestExit))
         );
         for result in [
@@ -3799,7 +3884,7 @@ mod tests {
         stopping.await.unwrap();
         let stop = all_events(&service).await.pop().unwrap();
         assert_eq!(
-            (stop.kind, stop.reason),
+            (stop.kind, stop.stop_reason()),
             (EventKind::Stopped, Some(StopReason::Shutdown))
         );
     }
@@ -3824,7 +3909,7 @@ mod tests {
             .await
             .into_iter()
             .filter(|event| event.kind == EventKind::Stopped)
-            .map(|event| (event.sandbox_id, event.reason))
+            .map(|event| (event.sandbox_id.clone(), event.stop_reason()))
             .collect();
         stops.sort_by(|left, right| left.0.cmp(&right.0));
         let mut expected = vec![
@@ -3902,7 +3987,7 @@ mod tests {
             .filter(|event| event.kind == EventKind::Stopped)
             .map(|event| {
                 assert!((before..=after).contains(&event.at_ms));
-                (event.sandbox_id, event.reason)
+                (event.sandbox_id.clone(), event.stop_reason())
             })
             .collect();
         stops.sort_by(|left, right| left.0.cmp(&right.0));
