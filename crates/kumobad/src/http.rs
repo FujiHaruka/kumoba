@@ -415,7 +415,13 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                     service.host_id()
                 )));
             }
-            let pruned = service.prune_stopped(older_than_ms, dry_run).await?;
+            let pruning = service.clone();
+            let pruned =
+                tokio::spawn(async move { pruning.prune_stopped(older_than_ms, dry_run).await })
+                    .await
+                    .map_err(|error| {
+                        ApiError::Status(500, format!("the prune failed: {error}"))
+                    })??;
             Ok(json_response(
                 200,
                 serde_json::to_value(pruned).expect("pruned serializes"),
@@ -3225,6 +3231,63 @@ mod tests {
         assert_eq!(sandbox_dirs(&daemon), [running]);
         let (_, _, again) = reply(&mut sender, prune("?olderThanMs=0")).await;
         assert!(ids(&again).is_empty(), "{again}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prune_finishes_after_its_client_hangs_up() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime.clone()).await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let (status, _, created) = reply(
+            &mut sender,
+            json_request("POST", "/v1/sandboxes", r#"{"image":"default"}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        let gate = service.delete_gate.write().await;
+        let (mut hanging, connection) = connect(service.clone()).await;
+        let pending = tokio::spawn(async move {
+            hanging
+                .send_request(json_request(
+                    "POST",
+                    "/v1/sandboxes/prune-stopped?olderThanMs=0",
+                    "",
+                ))
+                .await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !runtime.list().await.unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the disk was never deleted"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        pending.abort();
+        connection.abort();
+        let _ = pending.await;
+        let _ = connection.await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(gate);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (status, _, body) = reply(
+                &mut sender,
+                json_request("GET", &format!("/v1/sandboxes/{id}"), ""),
+            )
+            .await;
+            if status == 404 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the pruned sandbox is still listed: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(sandbox_dirs(&daemon).is_empty());
     }
 
     async fn until(what: &str, done: impl Fn() -> bool) {

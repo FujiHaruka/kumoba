@@ -6,6 +6,7 @@ import { KumobaError } from "./errors.js";
 import {
   CLEANUP_TIMEOUT_MS,
   deadline,
+  failedHost,
   isSecure,
   parseEndpoint,
   type TlsOptions,
@@ -248,14 +249,7 @@ export class Kumoba {
       ...(pruned.hosts === undefined ? {} : { hosts: pruned.hosts }),
       ...(pruned.failedHosts === undefined
         ? {}
-        : {
-            failedHosts: pruned.failedHosts.map(({ hostId, message, status, mayHavePruned }) => ({
-              hostId,
-              message,
-              ...(status === undefined ? {} : { status }),
-              ...(mayHavePruned === undefined ? {} : { mayHavePruned }),
-            })),
-          }),
+        : { failedHosts: pruned.failedHosts.map(failedHost) }),
     };
   }
 

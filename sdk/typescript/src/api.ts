@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import type { Readable } from "node:stream";
 import { z } from "zod";
 import { KumobaError } from "./errors.js";
-import { type Body, checkedDownload, Http, type TlsOptions } from "./http.js";
+import { type Body, checkedDownload, failedHostSchema, Http, type TlsOptions } from "./http.js";
 import type { Network, SandboxInfo, Secret } from "./types.js";
 
 const networkSchema = z.object({
@@ -70,16 +70,7 @@ const prunedSchema = z.object({
   ),
   freedBytes: z.number(),
   hosts: z.array(z.object({ hostId: z.string(), freedBytes: z.number() })).optional(),
-  failedHosts: z
-    .array(
-      z.object({
-        hostId: z.string(),
-        message: z.string(),
-        status: z.number().optional(),
-        mayHavePruned: z.boolean().optional(),
-      })
-    )
-    .optional(),
+  failedHosts: z.array(failedHostSchema).optional(),
 });
 const drainSchema = z.object({ draining: z.boolean(), strict: z.boolean().optional() });
 const shapeSchema = z.object({ cpu: z.number(), memoryMib: z.number() });

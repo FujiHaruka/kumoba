@@ -100,6 +100,7 @@ export type FakeKumobad = {
   createRefusal: { status: number; body: unknown } | undefined;
   pruneQueries: string[];
   pruneReply: unknown;
+  pruneStatus: number;
   olderDaemon: boolean;
   draining: { strict: boolean } | undefined;
   createBodies: Record<string, unknown>[];
@@ -206,6 +207,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     createRefusal: undefined,
     pruneQueries: [],
     pruneReply: { dryRun: false, sandboxes: [], freedBytes: 0 },
+    pruneStatus: 200,
     olderDaemon: false,
     draining: undefined,
     createBodies: [],
@@ -349,7 +351,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       }
       if (method === "POST" && url.pathname === "/v1/sandboxes/prune-stopped") {
         fake.pruneQueries.push(url.search);
-        send(response, 200, fake.pruneReply);
+        send(response, fake.pruneStatus, fake.pruneReply);
         return;
       }
       if (url.pathname === "/v1/drain" && (method === "POST" || method === "DELETE")) {
