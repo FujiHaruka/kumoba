@@ -30,6 +30,11 @@ export type SandboxInfo = {
   startedAt?: Date;
   /** When it last stopped, only while it is stopped. kumobad keeps it across restarts. */
   stoppedAt?: Date;
+  /**
+   * When its network policy last changed, the `at` of that change's `network_changed` event.
+   * Absent until the first change, and from kumobad 0.12 and earlier.
+   */
+  networkChangedAt?: Date;
   lastActivityAt: Date;
   /**
    * Operations open in the sandbox now: commands, shells, file transfers and preview or
@@ -360,6 +365,12 @@ export type AccessEntry = {
 export type StopReason = "api" | "auto_stop" | "guest_exit" | "crash" | "shutdown" | (string & {});
 
 /**
+ * Why kumobad deleted a sandbox by itself. Newer daemons may report values this SDK does
+ * not know yet; those come through as plain strings.
+ */
+export type DeleteReason = "disk_pressure" | (string & {});
+
+/**
  * What happened to a sandbox. Newer daemons may report values this SDK does not know
  * yet; those come through as plain strings.
  */
@@ -370,13 +381,15 @@ export type SandboxEventType =
   | "deleted"
   | "dropped"
   | "secrets_dropped"
+  | "network_changed"
   | (string & {});
 
 /** One change in a sandbox's life, as kumobad recorded it. */
 export type SandboxEvent = {
   /**
-   * `created`, `started` (finished booting), `stopped` or `deleted`, or `secrets_dropped`
-   * when an update with `dropUnreachableSecrets` removed secrets, named in `secrets`.
+   * `created`, `started` (finished booting), `stopped` or `deleted`, `network_changed` when
+   * its network policy changed, or `secrets_dropped` when an update with
+   * `dropUnreachableSecrets` removed secrets, named in `secrets`.
    * `dropped` is a marker, not a change: `dropped` says how many events for this sandbox
    * kumobad could not write.
    */
@@ -387,15 +400,28 @@ export type SandboxEvent = {
   /** When it happened. */
   at: Date;
   /**
-   * Only on `stopped`: `api` (a stop or delete call), `auto_stop`, `guest_exit` (the guest
+   * On `stopped`: `api` (a stop or delete call), `auto_stop`, `guest_exit` (the guest
    * shut down cleanly), `crash` (the VM ended any other way, including while kumobad was
-   * down) or `shutdown` (kumobad was stopping).
+   * down) or `shutdown` (kumobad was stopping). On `deleted`: `disk_pressure` when kumobad
+   * deleted an old stopped sandbox to make room for a create
+   * (`KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS`); absent for a delete call, a prune or
+   * `autoDeleteMinutes`.
    */
-  reason?: StopReason;
+  reason?: StopReason | DeleteReason;
   /** Events not kept, only on `dropped` markers. */
   dropped?: number;
   /** Names of the secrets removed, only on `secrets_dropped`. */
   secrets?: string[];
+  /** The network mode before the change, only on `network_changed`. */
+  previousMode?: NetworkMode | (string & {});
+  /** The network mode after the change, only on `network_changed`; it can equal `previousMode`. */
+  mode?: NetworkMode | (string & {});
+  /**
+   * Only on `network_changed`: true when the change closed established connections the new
+   * policy no longer allows, each with a `revoked` access log entry. Always false for a
+   * stopped sandbox.
+   */
+  revoked?: boolean;
 };
 
 export type EventsOptions = CallOptions & {

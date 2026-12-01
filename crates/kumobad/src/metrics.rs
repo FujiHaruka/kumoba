@@ -131,7 +131,7 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn record(&self, event: &Event) {
-        let counter = match (event.kind, event.reason) {
+        let counter = match (event.kind, event.stop_reason()) {
             (EventKind::Created, _) => &self.created,
             (EventKind::Started, _) => &self.started,
             (EventKind::Deleted, _) => &self.deleted,
@@ -141,7 +141,8 @@ impl Metrics {
                     .position(|known| *known == reason)
                     .expect("every stop reason is listed")]
             }
-            (EventKind::Stopped, None) | (EventKind::Dropped | EventKind::SecretsDropped, _) => {
+            (EventKind::Stopped, None)
+            | (EventKind::Dropped | EventKind::SecretsDropped | EventKind::NetworkChanged, _) => {
                 return;
             }
         };

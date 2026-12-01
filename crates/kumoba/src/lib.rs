@@ -31,9 +31,9 @@ pub use snapshot_image::{SnapshotImage, SnapshotImageInfo};
 
 pub use archive::ArchiveInfo;
 pub use config::{
-    AccessSink, Command, DiskMode, ExecOutput, ExecSummary, ExitSink, GuestPath, Network,
-    RuntimeConfig, SANDBOX_MEMORY_MIB, SANDBOX_VCPUS, SandboxConfig, SandboxId, State, StopOutcome,
-    Termination, VmExit,
+    AccessSink, Command, DiskMode, DiskProbe, ExecOutput, ExecSummary, ExitSink, GuestPath,
+    Network, RuntimeConfig, SANDBOX_MEMORY_MIB, SANDBOX_VCPUS, SandboxConfig, SandboxId, State,
+    StopOutcome, Termination, VmExit,
 };
 pub use runtime::{
     Capacity, Importing, MACHINE_FILES, MAX_RUNNING_LIMIT, Reservation, Runtime, Snapshot,

@@ -46,6 +46,7 @@ struct Options {
     max_running: max_running::MaxRunning,
     memory_budget: Option<max_running::MemoryBudget>,
     min_free_disk_bytes: u64,
+    prune_stopped_on_disk_pressure_ms: Option<u64>,
     labels: BTreeMap<String, String>,
     drain: service::Drain,
     disk_mode: Option<kumoba::DiskMode>,
@@ -310,6 +311,9 @@ fn options() -> Result<Options, String> {
             max_running::host_memory,
         )?,
         min_free_disk_bytes: max_running::min_free_disk_bytes(|name| std::env::var_os(name))?,
+        prune_stopped_on_disk_pressure_ms: max_running::prune_stopped_on_disk_pressure_ms(
+            |name| std::env::var_os(name),
+        )?,
         labels: host::host_labels(std::env::var_os("KUMOBAD_HOST_LABELS"))?,
         drain: drain_on_start(std::env::var("KUMOBAD_DRAIN_ON_START").ok().as_deref())?,
         disk_mode: disk_mode(std::env::var("KUMOBAD_DISK_MODE").ok().as_deref())?,
@@ -397,6 +401,9 @@ Environment, all optional:
                         size a create gets when it names none)
   KUMOBAD_MIN_FREE_DISK_MIB  free disk in MiB a create must leave in the state directory's
                         filesystem, or it answers 507 disk_full before copying (default 1024)
+  KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS  a create short of that free disk first deletes
+                        stopped sandboxes stopped at least this many milliseconds ago,
+                        oldest first, until it fits (default off; 0 takes any stopped one)
   KUMOBAD_ADMIT_BY_MEMORY  1 also admits sandboxes by the memory they ask for: a start
                         waits or answers 429 while the running ones' memory plus its own
                         would pass the host's memory less KUMOBAD_RESERVED_MEMORY_MIB
@@ -565,6 +572,7 @@ async fn run() -> Result<(), String> {
             labels: options.labels,
             drain: options.drain,
             warm_spare_bytes: warm::SPARE_BYTES,
+            prune_stopped_on_disk_pressure_ms: options.prune_stopped_on_disk_pressure_ms,
         },
         access_rx,
         exit_rx,

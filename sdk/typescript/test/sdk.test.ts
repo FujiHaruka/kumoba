@@ -1267,9 +1267,28 @@ describe("Kumoba.events", () => {
         atMs: 30,
         reason: "auto_stop",
       },
+      { type: "deleted", sandboxId: "sbx-0", labels: {}, atMs: 32, reason: "disk_pressure" },
       { type: "resized", sandboxId: "sbx-1", labels: {}, atMs: 35 },
       { type: "dropped", sandboxId: "sbx-2", labels: {}, atMs: 40, dropped: 3 },
       { type: "secrets_dropped", sandboxId: "sbx-1", labels: {}, atMs: 50, secrets: ["api"] },
+      {
+        type: "network_changed",
+        sandboxId: "sbx-1",
+        labels: {},
+        atMs: 60,
+        previousMode: "allowlist",
+        mode: "allowlist",
+        revoked: true,
+      },
+      {
+        type: "network_changed",
+        sandboxId: "sbx-1",
+        labels: {},
+        atMs: 70,
+        previousMode: "allowlist",
+        mode: "tunnel",
+        revoked: false,
+      },
     ];
     const first = await kumoba.events({ limit: 2 });
     expect(first.events.map((event) => [event.type, event.at])).toEqual([
@@ -1281,12 +1300,28 @@ describe("Kumoba.events", () => {
     const rest = await kumoba.events({ cursor: first.nextCursor ?? "", limit: 10 });
     expect(rest.events.map((event) => [event.type, event.reason, event.dropped])).toEqual([
       ["stopped", "auto_stop", undefined],
+      ["deleted", "disk_pressure", undefined],
       ["resized", undefined, undefined],
       ["dropped", undefined, 3],
       ["secrets_dropped", undefined, undefined],
+      ["network_changed", undefined, undefined],
+      ["network_changed", undefined, undefined],
     ]);
-    expect(rest.events[3]?.secrets).toEqual(["api"]);
+    expect(rest.events[4]?.secrets).toEqual(["api"]);
     expect(rest.events[0]).not.toHaveProperty("secrets");
+    expect(rest.events[5]).toEqual({
+      type: "network_changed",
+      sandboxId: "sbx-1",
+      labels: {},
+      at: new Date(60),
+      previousMode: "allowlist",
+      mode: "allowlist",
+      revoked: true,
+    });
+    expect([rest.events[6]?.mode, rest.events[6]?.revoked]).toEqual(["tunnel", false]);
+    for (const key of ["previousMode", "mode", "revoked"]) {
+      expect(rest.events[0]).not.toHaveProperty(key);
+    }
     expect(rest.truncated).toBe(false);
     const idle = await kumoba.events({ cursor: rest.nextCursor ?? "" });
     expect(idle).toEqual({
@@ -1309,10 +1344,12 @@ describe("Kumoba.events", () => {
     const sandbox = await kumoba.create();
     const stored = fake.sandboxes.get(sandbox.id);
     if (!stored) throw new Error("missing");
-    Object.assign(stored, { startedAtMs: 5, stoppedAtMs: 9 });
+    Object.assign(stored, { startedAtMs: 5, stoppedAtMs: 9, networkChangedAtMs: 7 });
     const info = (await kumoba.get(sandbox.id)).info;
     expect([info.startedAt, info.stoppedAt]).toEqual([new Date(5), new Date(9)]);
+    expect(info.networkChangedAt).toEqual(new Date(7));
     expect(sandbox.info).not.toHaveProperty("stoppedAt");
+    expect(sandbox.info).not.toHaveProperty("networkChangedAt");
   });
 });
 

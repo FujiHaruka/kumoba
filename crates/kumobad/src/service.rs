@@ -1,4 +1,4 @@
-use crate::events::{Event, EventKind, StopReason};
+use crate::events::{DeleteReason, Event, EventKind, StopReason};
 use crate::model::{
     Archived, CreateRequest, MAX_IMAGE_NAME, MAX_WAIT_MS, Meta, NetworkMode, SecretSpec, Summary,
     UpdateRequest, Updated, check_label_keys, labels_match,
@@ -353,6 +353,56 @@ impl Entry {
     }
 }
 
+struct Stale {
+    since: u64,
+    stopped: u64,
+    id: String,
+    entry: Arc<Entry>,
+}
+
+fn stopped_since(meta: &Meta) -> u64 {
+    meta.stopped_at_ms.unwrap_or(meta.created_at_ms)
+}
+
+fn settled_since(meta: &Meta) -> u64 {
+    stopped_since(meta).max(meta.imported_at_ms.unwrap_or(0))
+}
+
+const PRESSURE_BACKOFF: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Pressure {
+    sized: u64,
+    freed: u64,
+    refused: Option<(std::time::Instant, Option<u64>)>,
+}
+
+impl Pressure {
+    fn reclaimable(&self, sizes: u64) -> u128 {
+        if self.sized == 0 {
+            return u128::from(sizes);
+        }
+        u128::from(sizes) * u128::from(self.freed) / u128::from(self.sized)
+    }
+
+    fn freed(&mut self, size: u64, measured: Option<u64>) {
+        self.sized = self.sized.saturating_add(size);
+        self.freed = self
+            .freed
+            .saturating_add(measured.map_or(size, |bytes| bytes.min(size)));
+    }
+
+    fn refused_at(&mut self, free: Option<u64>) {
+        self.refused = Some((std::time::Instant::now(), free));
+    }
+
+    fn backing_off(&self, free: Option<u64>) -> bool {
+        self.refused.is_some_and(|(at, then)| {
+            at.elapsed() < PRESSURE_BACKOFF && free.zip(then).is_none_or(|(now, then)| now <= then)
+        })
+    }
+}
+
 pub struct ServiceConfig {
     pub state_dir: PathBuf,
     pub images: BTreeMap<String, PathBuf>,
@@ -361,6 +411,7 @@ pub struct ServiceConfig {
     pub labels: BTreeMap<String, String>,
     pub drain: Drain,
     pub warm_spare_bytes: u64,
+    pub prune_stopped_on_disk_pressure_ms: Option<u64>,
 }
 
 const LIVE_SOCKET: &str = "live.sock";
@@ -430,6 +481,7 @@ pub struct Service {
     digests: crate::host::ImageDigests,
     warmer: Arc<crate::warm::Warmer>,
     drain: tokio::sync::watch::Sender<Drain>,
+    disk_pressure: Mutex<Pressure>,
     pub metrics: crate::metrics::Metrics,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
@@ -522,6 +574,7 @@ impl Service {
             digests,
             warmer,
             drain,
+            disk_pressure: Mutex::new(Pressure::default()),
             metrics: crate::metrics::Metrics::default(),
             #[cfg(test)]
             copy_gate: RwLock::new(()),
@@ -670,18 +723,18 @@ impl Service {
         self.record(event);
     }
 
-    fn record_deleted(&self, entry: &Entry) {
+    fn record_deleted(&self, entry: &Entry, reason: Option<DeleteReason>) {
         if !entry.deleted.swap(true, Ordering::SeqCst) {
-            self.record_removed(&entry.meta());
+            self.record_removed(&entry.meta(), reason);
         }
     }
 
-    fn record_removed(&self, meta: &Meta) {
-        self.record(Event::new(
-            EventKind::Deleted,
+    fn record_removed(&self, meta: &Meta, reason: Option<DeleteReason>) {
+        self.record(Event::deleted(
             &meta.id,
             meta.labels.clone(),
             now_ms(),
+            reason,
         ));
     }
 
@@ -868,7 +921,7 @@ impl Service {
                     }
                     _ => {}
                 }
-                self.record_removed(&meta);
+                self.record_removed(&meta, None);
                 log("run_deleted_after_restart", &key, None);
                 continue;
             }
@@ -879,15 +932,29 @@ impl Service {
                 Ok(policy) if policy != sandbox.config().network => {
                     let from = network_mode(&sandbox.config().network);
                     match sandbox.set_network(policy) {
-                        Ok(()) => crate::stderr::event(
-                            Level::Warn,
-                            "network_reconciled",
-                            serde_json::json!({
-                                "sandboxId": key,
-                                "from": from,
-                                "to": meta.network.mode,
-                            }),
-                        ),
+                        Ok(revoked) => {
+                            crate::stderr::event(
+                                Level::Warn,
+                                "network_reconciled",
+                                serde_json::json!({
+                                    "sandboxId": key,
+                                    "from": from,
+                                    "to": meta.network.mode,
+                                }),
+                            );
+                            let at_ms = now_ms();
+                            meta.network_changed_at_ms = Some(at_ms);
+                            if let Err(error) = self.persist(&meta) {
+                                log("meta_persist_failed", &key, Some(error));
+                            }
+                            self.record(Event::network_changed(
+                                &key,
+                                meta.labels.clone(),
+                                at_ms,
+                                (from, meta.network.mode),
+                                revoked > 0,
+                            ));
+                        }
                         Err(error) => log_error("network_reconcile_failed", &key, error),
                     }
                 }
@@ -1099,9 +1166,7 @@ impl Service {
         let config = self.sandbox_config(&request)?;
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
-        let copying = std::time::Instant::now();
-        let sandbox = self.runtime.create(config).await?;
-        self.metrics.disk_copied(copying.elapsed());
+        let sandbox = self.create_sandbox(config).await?;
         let meta = Meta {
             id: sandbox.id().to_string(),
             image: request.image,
@@ -1116,6 +1181,8 @@ impl Service {
             stopped_at_ms: None,
             ephemeral,
             moved_from: None,
+            imported_at_ms: None,
+            network_changed_at_ms: None,
         };
         if let Err(error) = self.persist(&meta) {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -1151,8 +1218,9 @@ impl Service {
             unreachable!("archived metadata is an object");
         };
         let export = sandbox.export(host).await?;
+        let operation = entry.begin(false);
         drop(sandbox);
-        Ok((export, entry.begin(false), crate::model::stop_marker(&meta)))
+        Ok((export, operation, crate::model::stop_marker(&meta)))
     }
 
     pub async fn import<R: tokio::io::AsyncRead + Unpin>(
@@ -1216,6 +1284,8 @@ impl Service {
             stopped_at_ms,
             ephemeral: false,
             moved_from,
+            imported_at_ms: Some(now),
+            network_changed_at_ms: None,
         };
         if let Err(error) = self.persist(&meta) {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -1308,24 +1378,30 @@ impl Service {
         {
             self.refuse_unreachable(&entry, &policy)?;
         }
-        let dropped_secrets = {
+        let previous_mode = network_mode(&sandbox.config().network);
+        let changed = policy != sandbox.config().network;
+        let at_ms = now_ms();
+        let (dropped_secrets, revoked, next) = {
             let mut meta = entry.meta.lock().expect("meta lock");
             let mut next = meta.clone();
             apply_update(&mut next, &request);
+            if changed {
+                next.network_changed_at_ms = Some(at_ms);
+            }
             self.save_meta(id, &next, &meta)?;
             let switched = if request.drop_unreachable_secrets {
                 self.drop_unreachable(id, &entry, &mut sandbox, policy)
-                    .map(Some)
+                    .map(|(revoked, names)| (revoked, Some(names)))
             } else {
                 sandbox
                     .set_network(policy)
-                    .map(|()| None)
+                    .map(|revoked| (revoked, None))
                     .map_err(ApiError::from)
             };
             match switched {
-                Ok(dropped) => {
-                    *meta = next;
-                    dropped
+                Ok((revoked, dropped)) => {
+                    *meta = next.clone();
+                    (dropped, revoked, next)
                 }
                 Err(error) => {
                     if let ApiError::Sandbox(kumoba::Error::OutcomeUnknown(message)) = &error {
@@ -1335,15 +1411,24 @@ impl Service {
                 }
             }
         };
-        let settled = sandbox.network_settled();
-        drop(sandbox);
+        if changed {
+            self.record(Event::network_changed(
+                id,
+                next.labels.clone(),
+                at_ms,
+                (previous_mode, next.network.mode),
+                revoked > 0,
+            ));
+        }
         if let Some(names) = dropped_secrets.as_ref().filter(|names| !names.is_empty()) {
             self.record(Event {
                 secrets: names.clone(),
-                ..Event::new(EventKind::SecretsDropped, id, entry.meta().labels, now_ms())
+                ..Event::new(EventKind::SecretsDropped, id, next.labels, now_ms())
             });
             log("secrets_dropped", id, None);
         }
+        let settled = sandbox.network_settled();
+        drop(sandbox);
         let summary = self.summary(&entry)?;
         settled.await;
         Ok(Updated {
@@ -1375,7 +1460,7 @@ impl Service {
         entry: &Entry,
         sandbox: &mut Sandbox,
         policy: Network,
-    ) -> ApiResult<Vec<String>> {
+    ) -> ApiResult<(usize, Vec<String>)> {
         let current = entry.secrets.lock().expect("secrets lock").clone();
         let unreachable = self.store.unreachable(bound_ids(&current), &policy)?;
         let (gone, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = current
@@ -1385,14 +1470,14 @@ impl Service {
             .values()
             .flat_map(|(secret, env_vars)| env_vars.iter().map(move |name| (name.clone(), *secret)))
             .collect();
-        sandbox.set_network_and_secrets(policy, bindings)?;
+        let revoked = sandbox.set_network_and_secrets(policy, bindings)?;
         *entry.secrets.lock().expect("secrets lock") = kept;
         for (secret, _) in gone.values() {
             if let Err(error) = self.store.delete(*secret) {
                 log("secret_delete_failed", id, Some(error.into()));
             }
         }
-        Ok(gone.into_keys().collect())
+        Ok((revoked, gone.into_keys().collect()))
     }
 
     pub async fn start(&self, id: &str) -> ApiResult<Summary> {
@@ -1467,8 +1552,8 @@ impl Service {
         self.summary(&entry)
     }
 
-    async fn forget(&self, id: &str, entry: &Entry) {
-        self.record_deleted(entry);
+    async fn forget(&self, id: &str, entry: &Entry, reason: Option<DeleteReason>) {
+        self.record_deleted(entry, reason);
         let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
         for (secret, _) in secrets.into_values() {
             let _ = self.store.delete(secret);
@@ -1492,7 +1577,7 @@ impl Service {
             }
             sandbox.delete().await?;
         }
-        self.forget(id, &entry).await;
+        self.forget(id, &entry, None).await;
         Ok(())
     }
 
@@ -1505,7 +1590,7 @@ impl Service {
             }
             sandbox.delete().await?;
         }
-        self.record_deleted(&entry);
+        self.record_deleted(&entry, None);
         let secrets = std::mem::take(&mut *entry.secrets.lock().expect("secrets lock"));
         for (secret, _) in secrets.into_values() {
             self.store.delete(secret)?;
@@ -1812,7 +1897,7 @@ impl Service {
             }
             let stopped_at = entry.stopped_at_ms.load(Ordering::SeqCst);
             if let Some(result) = self
-                .delete_if_stopped(&id, &entry, |entry| {
+                .delete_if_stopped(&id, &entry, None, |entry| {
                     entry.stopped_at_ms.load(Ordering::SeqCst) == stopped_at
                 })
                 .await
@@ -1826,6 +1911,7 @@ impl Service {
         &self,
         id: &str,
         entry: &Entry,
+        reason: Option<DeleteReason>,
         unchanged: impl FnOnce(&Entry) -> bool,
     ) -> Option<ApiResult<()>> {
         let Ok(mut sandbox) = entry.sandbox.try_lock() else {
@@ -1842,7 +1928,7 @@ impl Service {
         #[cfg(test)]
         let _gate = self.delete_gate.read().await;
         if result.is_ok() {
-            self.forget(id, entry).await;
+            self.forget(id, entry, reason).await;
         }
         Some(result.map_err(ApiError::from))
     }
@@ -1877,8 +1963,7 @@ impl Service {
         })
     }
 
-    pub async fn prune_stopped(&self, older_than_ms: u64, dry_run: bool) -> ApiResult<Pruned> {
-        self.admit_lifecycle()?;
+    async fn stale_stopped(&self, older_than_ms: u64, since: fn(&Meta) -> u64) -> Vec<Stale> {
         let entries: Vec<(String, Arc<Entry>)> = self
             .entries
             .read()
@@ -1890,38 +1975,56 @@ impl Service {
         let mut stale = Vec::new();
         for (id, entry) in entries {
             let meta = entry.meta();
-            let since = meta.stopped_at_ms.unwrap_or(meta.created_at_ms);
+            let counted_from = since(&meta);
             if meta.ephemeral
                 || meta.running()
-                || now.saturating_sub(since) < older_than_ms
+                || now.saturating_sub(counted_from) < older_than_ms
                 || !matches!(self.try_observe(&entry), Ok(Some(State::Stopped)))
             {
                 continue;
             }
-            stale.push((since, id, entry));
+            stale.push(Stale {
+                since: counted_from,
+                stopped: stopped_since(&meta),
+                id,
+                entry,
+            });
         }
-        stale.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        stale.sort_by(|left, right| {
+            left.since
+                .cmp(&right.since)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        stale
+    }
+
+    async fn delete_stale(
+        &self,
+        stale: &Stale,
+        reason: Option<DeleteReason>,
+    ) -> Option<ApiResult<()>> {
+        self.delete_if_stopped(&stale.id, &stale.entry, reason, |entry| {
+            let meta = entry.meta();
+            !meta.ephemeral && !meta.running() && stopped_since(&meta) == stale.stopped
+        })
+        .await
+    }
+
+    pub async fn prune_stopped(&self, older_than_ms: u64, dry_run: bool) -> ApiResult<Pruned> {
+        self.admit_lifecycle()?;
         let mut pruned = Pruned {
             dry_run,
             sandboxes: Vec::new(),
             freed_bytes: 0,
         };
-        for (since, id, entry) in stale {
-            let meta = entry.meta();
-            let bytes = entry.stopped_disk_bytes.load(Ordering::SeqCst);
+        for stale in self.stale_stopped(older_than_ms, stopped_since).await {
+            let meta = stale.entry.meta();
+            let bytes = stale.entry.stopped_disk_bytes.load(Ordering::SeqCst);
             if !dry_run {
-                let deleted = self
-                    .delete_if_stopped(&id, &entry, |entry| {
-                        let meta = entry.meta();
-                        !meta.ephemeral
-                            && !meta.running()
-                            && meta.stopped_at_ms.unwrap_or(meta.created_at_ms) == since
-                    })
-                    .await;
-                match deleted {
-                    Some(Ok(())) => log("pruned", &id, None),
+                match self.delete_stale(&stale, None).await {
+                    Some(Ok(())) => log("pruned", &stale.id, None),
                     Some(Err(error)) => {
-                        log("prune_failed", &id, Some(error));
+                        log("prune_failed", &stale.id, Some(error));
                         continue;
                     }
                     None => continue,
@@ -1929,13 +2032,115 @@ impl Service {
             }
             pruned.freed_bytes += bytes;
             pruned.sandboxes.push(PrunedSandbox {
-                id,
+                id: stale.id,
                 created_at_ms: meta.created_at_ms,
                 stopped_at_ms: meta.stopped_at_ms,
                 bytes,
             });
         }
         Ok(pruned)
+    }
+
+    async fn copy_disk(&self, config: &SandboxConfig) -> kumoba::Result<Sandbox> {
+        let copying = std::time::Instant::now();
+        let created = self.runtime.create(config.clone()).await;
+        if created.is_ok() {
+            self.metrics.disk_copied(copying.elapsed());
+        }
+        created
+    }
+
+    async fn create_sandbox(&self, config: SandboxConfig) -> ApiResult<Sandbox> {
+        let first = self.copy_disk(&config).await;
+        let Some(older_than_ms) = self.config.prune_stopped_on_disk_pressure_ms else {
+            return Ok(first?);
+        };
+        if !matches!(first, Err(kumoba::Error::DiskFull { .. })) {
+            return Ok(first?);
+        }
+        let mut pressure = self.disk_pressure.lock().await;
+        let mut stale = self
+            .stale_stopped(older_than_ms, settled_since)
+            .await
+            .into_iter();
+        let mut pruned = false;
+        let mut poor = false;
+        loop {
+            let (refused, short) = match self.copy_disk(&config).await {
+                Err(
+                    refused @ kumoba::Error::DiskFull {
+                        needed_bytes,
+                        free_bytes,
+                        min_free_bytes,
+                    },
+                ) => (
+                    refused,
+                    needed_bytes
+                        .saturating_add(min_free_bytes)
+                        .saturating_sub(free_bytes),
+                ),
+                created => return Ok(created?),
+            };
+            let free = self.free_bytes();
+            if poor || (!pruned && pressure.backing_off(free)) {
+                if pruned {
+                    pressure.refused_at(free);
+                }
+                return Err(refused.into());
+            }
+            loop {
+                let sizes: u64 = stale
+                    .as_slice()
+                    .iter()
+                    .map(|stale| stale.entry.stopped_disk_bytes.load(Ordering::SeqCst))
+                    .sum();
+                let Some(candidate) = stale
+                    .next()
+                    .filter(|_| pressure.reclaimable(sizes) >= u128::from(short))
+                else {
+                    if pruned {
+                        pressure.refused_at(free);
+                    }
+                    return Err(refused.into());
+                };
+                let size = candidate.entry.stopped_disk_bytes.load(Ordering::SeqCst);
+                if let Some(measured) = self.prune_for_pressure(&candidate).await {
+                    pressure.freed(size, measured);
+                    pruned = true;
+                    poor = measured.is_some_and(|bytes| bytes < size / 2);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn free_bytes(&self) -> Option<u64> {
+        self.runtime.disk_space().map(|space| space.free_bytes).ok()
+    }
+
+    async fn prune_for_pressure(&self, stale: &Stale) -> Option<Option<u64>> {
+        let before = self.free_bytes();
+        match self
+            .delete_stale(stale, Some(DeleteReason::DiskPressure))
+            .await
+        {
+            Some(Ok(())) => {
+                let freed_bytes = before
+                    .zip(self.free_bytes())
+                    .map(|(before, after)| after.saturating_sub(before));
+                crate::stderr::event(
+                    Level::Info,
+                    "disk_pressure_pruned",
+                    serde_json::json!({"sandboxId": stale.id, "freedBytes": freed_bytes, "error": null}),
+                );
+                Some(freed_bytes)
+            }
+            Some(Err(error)) => {
+                log("disk_pressure_prune_failed", &stale.id, Some(error));
+                None
+            }
+            None => None,
+        }
     }
 
     fn give_up(&self, entry: &Entry) {
@@ -2295,7 +2500,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             kept.values().copied().collect::<Vec<_>>()
         );
-        let event = next_event(&service, seen).await;
+        let changed = next_event(&service, seen).await;
+        assert_eq!(
+            (changed.kind, changed.revoked),
+            (EventKind::NetworkChanged, Some(false))
+        );
+        assert_eq!(
+            updated.summary.meta.network_changed_at_ms,
+            Some(changed.at_ms)
+        );
+        let event = next_event(&service, seen + 1).await;
         assert_eq!(event.kind, EventKind::SecretsDropped);
         assert_eq!(event.sandbox_id, id);
         assert_eq!(event.secrets, ["api"]);
@@ -2310,7 +2524,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unchanged.dropped_secrets, Some(Vec::new()));
-        assert_eq!(all_events(&service).await.len(), seen + 1);
+        assert_eq!(all_events(&service).await.len(), seen + 2);
 
         let blocked =
             serde_json::from_str(r#"{"network":{"mode":"blocked"},"dropUnreachableSecrets":true}"#)
@@ -2872,7 +3086,80 @@ mod tests {
                 Network::Disabled,
                 "{case}"
             );
+            assert_eq!(entry.meta().network_changed_at_ms, None, "{case}");
         }
+        assert!(
+            all_events(&service)
+                .await
+                .iter()
+                .all(|event| event.kind != EventKind::NetworkChanged)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_sandbox_records_its_network_change_with_nothing_revoked() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let id = created(&service, BLOCKED).await;
+        let entry = service.entry(&id).await.unwrap();
+        assert!(
+            summary_json(&service, &entry)
+                .get("networkChangedAtMs")
+                .is_none()
+        );
+        let seen = all_events(&service).await.len();
+        let open = || serde_json::from_str(r#"{"network":{"mode":"open"}}"#).unwrap();
+        let summary = service.update(&id, open()).await.unwrap().summary;
+        service.update(&id, open()).await.unwrap();
+        let events = all_events(&service).await;
+        assert_eq!(events.len(), seen + 1);
+        let event = &events[seen];
+        assert_eq!(
+            (
+                event.kind,
+                event.sandbox_id.as_str(),
+                event.previous_mode,
+                event.mode,
+                event.revoked
+            ),
+            (
+                EventKind::NetworkChanged,
+                id.as_str(),
+                Some(NetworkMode::Blocked),
+                Some(NetworkMode::Open),
+                Some(false)
+            )
+        );
+        assert_eq!(event.labels["team"], "a");
+        assert_eq!(summary.meta.network_changed_at_ms, Some(event.at_ms));
+        let saved: Meta = serde_json::from_slice(
+            &std::fs::read(daemon.meta_dir().join(format!("{id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.network_changed_at_ms, Some(event.at_ms));
+
+        let hosts = |hosts: &str| {
+            serde_json::from_str(&format!(
+                r#"{{"network":{{"mode":"allowlist","hosts":{hosts}}}}}"#
+            ))
+            .unwrap()
+        };
+        let narrowed = service
+            .update(&id, hosts(r#"["b.example","a.example"]"#))
+            .await
+            .unwrap()
+            .summary;
+        for same in [
+            r#"["a.example","b.example"]"#,
+            r#"["a.example","b.example","a.example","b.example"]"#,
+        ] {
+            let summary = service.update(&id, hosts(same)).await.unwrap().summary;
+            assert_eq!(
+                summary.meta.network_changed_at_ms, narrowed.meta.network_changed_at_ms,
+                "{same}"
+            );
+        }
+        assert_eq!(all_events(&service).await.len(), seen + 2);
     }
 
     #[tokio::test]
@@ -2932,12 +3219,31 @@ mod tests {
             ),
         )
         .unwrap();
+        let before = now_ms();
         let service = daemon.service(runtime).await;
         let entry = service.entry(&id.to_string()).await.unwrap();
         assert_eq!(
             entry.sandbox.lock().await.config().network,
             allowlist(&["other.example"]).unwrap()
         );
+        let events = all_events(&service).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(
+            (event.kind, event.previous_mode, event.mode, event.revoked),
+            (
+                EventKind::NetworkChanged,
+                Some(NetworkMode::Allowlist),
+                Some(NetworkMode::Allowlist),
+                Some(false)
+            )
+        );
+        assert!(event.at_ms >= before);
+        assert_eq!(entry.meta().network_changed_at_ms, Some(event.at_ms));
+        let saved: Meta =
+            serde_json::from_slice(&std::fs::read(meta_dir.join(format!("{id}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(saved.network_changed_at_ms, Some(event.at_ms));
     }
 
     #[tokio::test]
@@ -2970,6 +3276,8 @@ mod tests {
             stopped_at_ms: None,
             ephemeral: false,
             moved_from: None,
+            imported_at_ms: None,
+            network_changed_at_ms: None,
         }
     }
 
@@ -3033,6 +3341,7 @@ mod tests {
                 labels: BTreeMap::new(),
                 drain: Drain::Off,
                 warm_spare_bytes: 0,
+                prune_stopped_on_disk_pressure_ms: None,
             },
             receiver,
             tokio::sync::mpsc::unbounded_channel().1,
@@ -3355,7 +3664,7 @@ mod tests {
     fn feed(events: &[Event]) -> Vec<(EventKind, &str, Option<StopReason>)> {
         events
             .iter()
-            .map(|event| (event.kind, event.sandbox_id.as_str(), event.reason))
+            .map(|event| (event.kind, event.sandbox_id.as_str(), event.stop_reason()))
             .collect()
     }
 
@@ -3510,6 +3819,240 @@ mod tests {
         assert!((after_stop..=after_delete).contains(&events[3].at_ms));
     }
 
+    async fn holding_proxy() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if client.read_exact(&mut byte).await.is_err() {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let established = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+                    if client.write_all(established).await.is_err() {
+                        return;
+                    }
+                    let mut sink = [0u8; 256];
+                    while matches!(client.read(&mut sink).await, Ok(read) if read > 0) {}
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    async fn held_tunnel(egress: &std::path::Path, target: &str) -> tokio::net::UnixStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut client = tokio::net::UnixStream::connect(egress).await.unwrap();
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let established = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+        let mut answer = vec![0u8; established.len()];
+        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer, established);
+        client
+    }
+
+    type Records = Arc<std::sync::Mutex<Vec<kumoba::AccessRecord>>>;
+
+    fn revoked_records(records: &Records, host: &str) -> usize {
+        records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| {
+                record.host == host && record.decision == kumoba::AccessDecision::Revoked
+            })
+            .count()
+    }
+
+    fn summary_json(service: &Service, entry: &Arc<Entry>) -> serde_json::Value {
+        serde_json::to_value(service.summary(entry).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn narrowing_a_started_sandbox_records_one_network_change_at_the_summary_time() {
+        use tokio::io::AsyncReadExt;
+        let proxy = holding_proxy().await;
+        let records = Records::default();
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_secs(60), |config| {
+                config.egress =
+                    Arc::new(kumoba::EgressConfig::parse("", Some(&proxy), "").unwrap());
+                let records = records.clone();
+                config.access_sink = Some(kumoba::AccessSink::new(move |_, record| {
+                    records.lock().unwrap().push(record);
+                }));
+            })
+            .await;
+        let service = daemon.service(runtime.clone()).await;
+        let id = created(
+            &service,
+            r#"{"image":"default","labels":{"team":"a"},"network":{"mode":"allowlist","hosts":["93.184.216.34","93.184.216.35"]}}"#,
+        )
+        .await;
+        service.start(&id).await.unwrap();
+        let egress = daemon.last_boot().join("egress.sock");
+        let mut dropped = held_tunnel(&egress, "93.184.216.34:443").await;
+        let mut kept = held_tunnel(&egress, "93.184.216.35:443").await;
+        let seen = all_events(&service).await.len();
+        let narrower = || {
+            serde_json::from_str(r#"{"network":{"mode":"allowlist","hosts":["93.184.216.35"]}}"#)
+                .unwrap()
+        };
+
+        let before = now_ms();
+        let updated = service.update(&id, narrower()).await.unwrap();
+        let after = now_ms();
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), dropped.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let events = all_events(&service).await;
+        assert_eq!(events.len(), seen + 1, "{events:?}");
+        let event = serde_json::to_value(&events[seen]).unwrap();
+        let at = event["atMs"].as_u64().unwrap();
+        assert!((before..=after).contains(&at), "{before} {at} {after}");
+        assert_eq!(
+            event,
+            serde_json::json!({
+                "type": "network_changed",
+                "sandboxId": id,
+                "labels": {"team": "a"},
+                "atMs": at,
+                "previousMode": "allowlist",
+                "mode": "allowlist",
+                "revoked": true,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&updated).unwrap()["networkChangedAtMs"],
+            at
+        );
+        let entry = service.entry(&id).await.unwrap();
+        assert_eq!(summary_json(&service, &entry)["networkChangedAtMs"], at);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while revoked_records(&records, "93.184.216.34") == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "no revoked record");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(revoked_records(&records, "93.184.216.35"), 0);
+
+        service.update(&id, narrower()).await.unwrap();
+        let labels = serde_json::from_str(r#"{"labels":{"team":"b"}}"#).unwrap();
+        service.update(&id, labels).await.unwrap();
+        assert_eq!(all_events(&service).await.len(), seen + 1);
+        assert_eq!(summary_json(&service, &entry)["networkChangedAtMs"], at);
+
+        let blocked = serde_json::from_str(r#"{"network":{"mode":"blocked"}}"#).unwrap();
+        let blocked_at = service.update(&id, blocked).await.unwrap().summary.meta;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), kept.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let event = next_event(&service, seen + 1).await;
+        assert_eq!(
+            (event.kind, event.previous_mode, event.mode, event.revoked),
+            (
+                EventKind::NetworkChanged,
+                Some(NetworkMode::Allowlist),
+                Some(NetworkMode::Blocked),
+                Some(true)
+            )
+        );
+        assert_eq!(event.labels["team"], "b");
+        assert_eq!(blocked_at.network_changed_at_ms, Some(event.at_ms));
+        drop(entry);
+
+        let service = reopen(&daemon, &runtime, service).await;
+        let entry = service.entry(&id).await.unwrap();
+        let summary = summary_json(&service, &entry);
+        assert_eq!(summary["state"], "stopped");
+        assert_eq!(summary["networkChangedAtMs"], event.at_ms);
+        let changes = all_events(&service)
+            .await
+            .into_iter()
+            .filter(|event| event.kind == EventKind::NetworkChanged)
+            .count();
+        assert_eq!(changes, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_updates_and_a_delete_record_events_in_the_order_they_took_effect() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let update = |id: &str, by: &str, network: &str| {
+            let service = service.clone();
+            let id = id.to_string();
+            let request: UpdateRequest = serde_json::from_str(&format!(
+                r#"{{"labels":{{"by":"{by}"}},"network":{network}}}"#
+            ))
+            .unwrap();
+            tokio::spawn(async move { service.update(&id, request).await })
+        };
+        let open = r#"{"mode":"open"}"#;
+        let allowlist = r#"{"mode":"allowlist","hosts":["x.example"]}"#;
+        for _ in 0..30 {
+            let id = created(&service, BLOCKED).await;
+            let (first, second) = tokio::join!(update(&id, "a", open), update(&id, "b", allowlist));
+            first.unwrap().unwrap();
+            second.unwrap().unwrap();
+            let entry = service.entry(&id).await.unwrap();
+            let changes: Vec<Event> = all_events(&service)
+                .await
+                .into_iter()
+                .filter(|event| event.sandbox_id == id && event.kind == EventKind::NetworkChanged)
+                .collect();
+            assert_eq!(changes.len(), 2, "{changes:?}");
+            assert_eq!(changes[0].previous_mode, Some(NetworkMode::Blocked));
+            assert_eq!(changes[1].previous_mode, changes[0].mode);
+            assert_eq!(changes[1].mode, Some(entry.meta().network.mode));
+            assert_eq!(entry.meta().network_changed_at_ms, Some(changes[1].at_ms));
+            for change in &changes {
+                let by = if change.mode == Some(NetworkMode::Open) {
+                    "a"
+                } else {
+                    "b"
+                };
+                assert_eq!(change.labels["by"], by, "{changes:?}");
+            }
+
+            let patched = update(&id, "c", open);
+            let deleted = {
+                let service = service.clone();
+                let id = id.clone();
+                tokio::spawn(async move { service.delete(&id).await })
+            };
+            let _ = patched.await.unwrap();
+            deleted.await.unwrap().unwrap();
+            let kinds: Vec<EventKind> = all_events(&service)
+                .await
+                .into_iter()
+                .filter(|event| event.sandbox_id == id)
+                .map(|event| event.kind)
+                .collect();
+            assert_eq!(kinds.last(), Some(&EventKind::Deleted), "{kinds:?}");
+        }
+    }
+
     async fn next_event(service: &Service, seen: usize) -> Event {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -3535,7 +4078,7 @@ mod tests {
             let event = next_event(&service, seen).await;
             let recorded = now_ms();
             assert_eq!(
-                (event.kind, event.reason),
+                (event.kind, event.stop_reason()),
                 (EventKind::Stopped, Some(reason))
             );
             assert!(
@@ -3658,7 +4201,7 @@ mod tests {
         let mut stops: Vec<_> = events
             .iter()
             .filter(|event| event.kind == EventKind::Stopped)
-            .map(|event| (event.sandbox_id.as_str(), event.reason, event.at_ms))
+            .map(|event| (event.sandbox_id.as_str(), event.stop_reason(), event.at_ms))
             .collect();
         let mut expected = vec![
             (stopped.as_str(), Some(StopReason::Api), stopped_at),
@@ -3714,7 +4257,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(5), service.stop(&id)).await;
         let event = next_event(&service, seen).await;
         assert_eq!(
-            (event.kind, event.reason),
+            (event.kind, event.stop_reason()),
             (EventKind::Stopped, Some(StopReason::Api))
         );
 
@@ -3736,7 +4279,7 @@ mod tests {
         let seen = all_events(&service).await.len();
         daemon.end_last_boot(0);
         let event = next_event(&service, seen).await;
-        assert_eq!(event.reason, Some(StopReason::GuestExit));
+        assert_eq!(event.stop_reason(), Some(StopReason::GuestExit));
     }
 
     #[tokio::test]
@@ -3755,7 +4298,7 @@ mod tests {
         assert_eq!(service.summary(&entry).unwrap().state, "stopped");
         let stop = all_events(&service).await.pop().unwrap();
         assert_eq!(
-            (stop.kind, stop.reason),
+            (stop.kind, stop.stop_reason()),
             (EventKind::Stopped, Some(StopReason::GuestExit))
         );
         assert!(stop.at_ms <= ended, "{} after {ended}", stop.at_ms);
@@ -3766,7 +4309,7 @@ mod tests {
         service.stop_all().await;
         let stop = all_events(&service).await.pop().unwrap();
         assert_eq!(
-            (stop.sandbox_id.as_str(), stop.reason),
+            (stop.sandbox_id.as_str(), stop.stop_reason()),
             (before_shutdown.as_str(), Some(StopReason::GuestExit))
         );
         for result in [
@@ -3799,7 +4342,7 @@ mod tests {
         stopping.await.unwrap();
         let stop = all_events(&service).await.pop().unwrap();
         assert_eq!(
-            (stop.kind, stop.reason),
+            (stop.kind, stop.stop_reason()),
             (EventKind::Stopped, Some(StopReason::Shutdown))
         );
     }
@@ -3824,7 +4367,7 @@ mod tests {
             .await
             .into_iter()
             .filter(|event| event.kind == EventKind::Stopped)
-            .map(|event| (event.sandbox_id, event.reason))
+            .map(|event| (event.sandbox_id.clone(), event.stop_reason()))
             .collect();
         stops.sort_by(|left, right| left.0.cmp(&right.0));
         let mut expected = vec![
@@ -3902,7 +4445,7 @@ mod tests {
             .filter(|event| event.kind == EventKind::Stopped)
             .map(|event| {
                 assert!((before..=after).contains(&event.at_ms));
-                (event.sandbox_id, event.reason)
+                (event.sandbox_id.clone(), event.stop_reason())
             })
             .collect();
         stops.sort_by(|left, right| left.0.cmp(&right.0));

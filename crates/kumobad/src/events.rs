@@ -1,4 +1,5 @@
 use crate::hourly::{Cursor, Durability, HourlyLog};
+use crate::model::NetworkMode;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -21,6 +22,7 @@ pub enum EventKind {
     Deleted,
     Dropped,
     SecretsDropped,
+    NetworkChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +33,19 @@ pub enum StopReason {
     GuestExit,
     Crash,
     Shutdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteReason {
+    DiskPressure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Reason {
+    Stop(StopReason),
+    Delete(DeleteReason),
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -46,11 +61,17 @@ pub struct Event {
     pub labels: BTreeMap<String, String>,
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<StopReason>,
+    pub reason: Option<Reason>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_mode: Option<NetworkMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<NetworkMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<bool>,
 }
 
 impl Event {
@@ -68,6 +89,9 @@ impl Event {
             reason: None,
             dropped: 0,
             secrets: Vec::new(),
+            previous_mode: None,
+            mode: None,
+            revoked: None,
         }
     }
 
@@ -78,8 +102,42 @@ impl Event {
         reason: StopReason,
     ) -> Self {
         Self {
-            reason: Some(reason),
+            reason: Some(Reason::Stop(reason)),
             ..Self::new(EventKind::Stopped, sandbox_id, labels, at_ms)
+        }
+    }
+
+    pub fn deleted(
+        sandbox_id: &str,
+        labels: BTreeMap<String, String>,
+        at_ms: u64,
+        reason: Option<DeleteReason>,
+    ) -> Self {
+        Self {
+            reason: reason.map(Reason::Delete),
+            ..Self::new(EventKind::Deleted, sandbox_id, labels, at_ms)
+        }
+    }
+
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        match self.reason {
+            Some(Reason::Stop(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub fn network_changed(
+        sandbox_id: &str,
+        labels: BTreeMap<String, String>,
+        at_ms: u64,
+        modes: (NetworkMode, NetworkMode),
+        revoked: bool,
+    ) -> Self {
+        Self {
+            previous_mode: Some(modes.0),
+            mode: Some(modes.1),
+            revoked: Some(revoked),
+            ..Self::new(EventKind::NetworkChanged, sandbox_id, labels, at_ms)
         }
     }
 }
@@ -358,7 +416,7 @@ mod tests {
         let reopened = EventLog::open(dir.path().join("events")).unwrap();
         let next = reopened.page(idle.next_cursor.clone(), 2).unwrap();
         assert_eq!(kinds(&next), [(EventKind::Stopped, "c")]);
-        assert_eq!(next.events[0].reason, Some(StopReason::AutoStop));
+        assert_eq!(next.events[0].stop_reason(), Some(StopReason::AutoStop));
         assert_eq!(log.page(None, 0).unwrap().events.len(), 1);
     }
 
@@ -538,6 +596,29 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_event_says_when_kumobad_deleted_it_to_free_disk() {
+        let event = Event::deleted("sbx", BTreeMap::new(), 7, Some(DeleteReason::DiskPressure));
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "type": "deleted",
+                "sandboxId": "sbx",
+                "labels": {},
+                "atMs": 7,
+                "reason": "disk_pressure",
+            })
+        );
+        assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), event);
+        assert_eq!(event.stop_reason(), None);
+        let plain = serde_json::to_value(Event::deleted("sbx", BTreeMap::new(), 7, None)).unwrap();
+        assert!(plain.get("reason").is_none(), "{plain}");
+        let stopped = Event::stopped("sbx", BTreeMap::new(), 7, StopReason::Crash);
+        let read: Event = serde_json::from_value(serde_json::to_value(&stopped).unwrap()).unwrap();
+        assert_eq!(read.stop_reason(), Some(StopReason::Crash));
+    }
+
+    #[test]
     fn the_wire_shape_names_the_type_and_reason_in_snake_case() {
         let event = Event::stopped(
             "sbx",
@@ -554,6 +635,54 @@ mod tests {
                 "atMs": 42,
                 "reason": "guest_exit",
             })
+        );
+        let changed = Event::network_changed(
+            "sbx",
+            BTreeMap::new(),
+            43,
+            (NetworkMode::Open, NetworkMode::Blocked),
+            false,
+        );
+        assert_eq!(
+            serde_json::to_value(&changed).unwrap(),
+            serde_json::json!({
+                "type": "network_changed",
+                "sandboxId": "sbx",
+                "labels": {},
+                "atMs": 43,
+                "previousMode": "open",
+                "mode": "blocked",
+                "revoked": false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_line_of_a_type_this_version_does_not_know_is_skipped_and_read_past() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path().join("events")).unwrap();
+        created(&log, "before", HOUR_MS);
+        log.log
+            .append_in_order(
+                HOUR_MS + 1,
+                &serde_json::json!({"type": "from_a_newer_kumobad", "sandboxId": "x", "labels": {}, "atMs": 2, "mode": "sideways"}),
+            )
+            .unwrap();
+        log.record(
+            Event::new(EventKind::Started, "after", BTreeMap::new(), 3),
+            HOUR_MS + 2,
+        );
+        let first = log.page(None, 1).unwrap();
+        assert_eq!(kinds(&first), [(EventKind::Created, "before")]);
+        let rest = log.page(first.next_cursor, 10).unwrap();
+        assert_eq!(kinds(&rest), [(EventKind::Started, "after")]);
+        assert!(!rest.truncated && !rest.gap);
+        let runs = log
+            .last_runs(&HashSet::from(["x".to_string(), "after".to_string()]))
+            .unwrap();
+        assert_eq!(
+            runs,
+            HashMap::from([("after".to_string(), (EventKind::Started, 3))])
         );
     }
 }

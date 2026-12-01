@@ -889,11 +889,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
     }
 }
 
+const PENDING: u8 = 0;
+const ESTABLISHED: u8 = 1;
+const REVOKED: u8 = 2;
+const RECORDED: u8 = 3;
+
 pub(crate) struct AccessScope {
     sink: Option<AccessSink>,
     counters: Arc<Counters>,
     started: SystemTime,
     revoked: Arc<std::sync::atomic::AtomicBool>,
+    stage: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl AccessScope {
@@ -903,7 +909,13 @@ impl AccessScope {
             counters: Arc::new(Counters::default()),
             started: SystemTime::now(),
             revoked: Arc::default(),
+            stage: Arc::default(),
         }
+    }
+    pub(crate) fn established(&self) {
+        let _ =
+            self.stage
+                .compare_exchange(PENDING, ESTABLISHED, Ordering::SeqCst, Ordering::SeqCst);
     }
     pub(crate) fn counters(&self) -> Arc<Counters> {
         self.counters.clone()
@@ -914,7 +926,10 @@ impl AccessScope {
     pub(crate) fn record(&self, host: &str, port: u16, decision: AccessDecision) {
         let Some(sink) = &self.sink else { return };
         let decision = match decision {
-            AccessDecision::Allowed if self.revoked.load(Ordering::SeqCst) => {
+            AccessDecision::Allowed
+                if self.stage.swap(RECORDED, Ordering::SeqCst) == REVOKED
+                    || self.revoked.load(Ordering::SeqCst) =>
+            {
                 AccessDecision::Revoked
             }
             decision => decision,
@@ -959,6 +974,7 @@ type Keep = Box<dyn Fn(Option<&HttpConnectPolicy>) -> bool + Send + Sync>;
 struct Open {
     keep: Keep,
     doom: watch::Sender<Option<u64>>,
+    stage: Arc<std::sync::atomic::AtomicU8>,
 }
 
 #[derive(Default)]
@@ -975,10 +991,11 @@ struct Tunnels {
 }
 
 impl Tunnels {
-    fn open(self: &Arc<Self>, keep: Keep) -> Tunnel {
+    fn open(self: &Arc<Self>, keep: Keep, scope: &AccessScope) -> Tunnel {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (doom, doomed) = watch::channel(None);
-        self.registry().open.insert(id, Open { keep, doom });
+        let stage = scope.stage.clone();
+        self.registry().open.insert(id, Open { keep, doom, stage });
         Tunnel {
             tunnels: self.clone(),
             id,
@@ -1027,17 +1044,26 @@ pub(crate) struct PolicySwitch {
 }
 
 impl PolicySwitch {
-    pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) {
+    pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) -> usize {
         let policy = policy.map(Arc::new);
         let mut registry = self.tunnels.registry();
         registry.switches += 1;
         let switch = registry.switches;
+        let mut revoked = 0;
         for open in registry.open.values() {
             if open.doom.borrow().is_none() && !(open.keep)(policy.as_deref()) {
                 open.doom.send_replace(Some(switch));
+                if open
+                    .stage
+                    .compare_exchange(ESTABLISHED, REVOKED, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    revoked += 1;
+                }
             }
         }
         self.policies.send_replace(policy);
+        revoked
     }
 
     pub(crate) fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
@@ -1348,7 +1374,7 @@ async fn connection(
             Ok(target) => (target, pending),
             Err(error) if error.kind() == io::ErrorKind::Unsupported && web(policy.as_deref()) => {
                 let revocation = scope.revocation();
-                let mut opened = tunnels.open(Box::new(web));
+                let mut opened = tunnels.open(Box::new(web), &scope);
                 if !web(policies.borrow().as_deref()) {
                     revocation.store(true, Ordering::SeqCst);
                     return Ok(());
@@ -1429,9 +1455,10 @@ async fn connection(
         }
     };
     let open = target.clone();
-    let mut opened = tunnels.open(Box::new(move |policy| {
-        policy.is_some_and(|policy| policy.allows_target(&open))
-    }));
+    let mut opened = tunnels.open(
+        Box::new(move |policy| policy.is_some_and(|policy| policy.allows_target(&open))),
+        &scope,
+    );
     let policy = if policies.has_changed().unwrap_or(false) {
         policies.borrow_and_update().clone()
     } else {
@@ -1449,6 +1476,7 @@ async fn connection(
         return Ok(());
     }
     response(&mut client, b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    scope.established();
     scope
         .counters()
         .from_guest
@@ -3928,29 +3956,35 @@ mod tests {
         let mut second = open_tunnel(&path, "93.184.216.91:443").await.unwrap();
         assert!(echoes(&mut first).await && echoes(&mut second).await);
 
-        switch.set(Some(
-            HttpConnectPolicy::allowlist(["93.184.216.91"]).unwrap(),
-        ));
+        assert_eq!(
+            switch.set(Some(
+                HttpConnectPolicy::allowlist(["93.184.216.91"]).unwrap(),
+            )),
+            1
+        );
         assert!(closed(&mut first).await);
         assert!(echoes(&mut second).await);
         assert_eq!(status(&path, "93.184.216.90:443").await, 403);
         let mut third = open_tunnel(&path, "93.184.216.91:443").await.unwrap();
         assert!(echoes(&mut third).await);
 
-        switch.set(Some(HttpConnectPolicy::public_web()));
+        assert_eq!(switch.set(Some(HttpConnectPolicy::public_web())), 2);
         assert!(closed(&mut second).await && closed(&mut third).await);
         assert_eq!(status(&path, "93.184.216.91:443").await, 403);
         let mut named = open_tunnel(&path, "web.swap.example:443").await.unwrap();
         assert!(echoes(&mut named).await);
 
-        switch.set(None);
+        assert_eq!(switch.set(None), 1);
         assert!(closed(&mut named).await);
         assert_eq!(status(&path, "web.swap.example:443").await, 403);
         assert_eq!(status(&path, "93.184.216.90:443").await, 403);
 
-        switch.set(Some(
-            HttpConnectPolicy::allowlist(["93.184.216.90"]).unwrap(),
-        ));
+        assert_eq!(
+            switch.set(Some(
+                HttpConnectPolicy::allowlist(["93.184.216.90"]).unwrap(),
+            )),
+            0
+        );
         let mut back = open_tunnel(&path, "93.184.216.90:443").await.unwrap();
         assert!(echoes(&mut back).await);
         drop(back);
@@ -4155,7 +4189,7 @@ mod tests {
             timeout(Duration::from_secs(5), switch.settled())
                 .await
                 .unwrap();
-            switch.set(Some(kept.clone()));
+            assert_eq!(switch.set(Some(kept.clone())), refused.len());
             timeout(Duration::from_secs(5), switch.settled())
                 .await
                 .unwrap();
@@ -4164,7 +4198,7 @@ mod tests {
             for client in &mut allowed {
                 assert!(echoes(client).await);
             }
-            switch.set(None);
+            assert_eq!(switch.set(None), allowed.len());
             timeout(Duration::from_secs(5), switch.settled())
                 .await
                 .unwrap();
@@ -4179,9 +4213,12 @@ mod tests {
         let target = |host: &str| Target::Name(EgressEndpoint::new(host, 443).unwrap());
         let open = |host: &str| {
             let target = target(host);
-            switch.tunnels.open(Box::new(move |policy| {
-                policy.is_some_and(|policy| policy.allows_target(&target))
-            }))
+            let scope = AccessScope::new(None);
+            scope.established();
+            switch.tunnels.open(
+                Box::new(move |policy| policy.is_some_and(|policy| policy.allows_target(&target))),
+                &scope,
+            )
         };
         let first = open("first.example");
         let second = open("second.example");
@@ -4190,15 +4227,21 @@ mod tests {
             let mut context = Context::from_waker(std::task::Waker::noop());
             settled.as_mut().poll(&mut context).is_pending()
         };
-        switch.set(Some(
-            HttpConnectPolicy::allowlist(["second.example", "third.example"]).unwrap(),
-        ));
+        assert_eq!(
+            switch.set(Some(
+                HttpConnectPolicy::allowlist(["second.example", "third.example"]).unwrap(),
+            )),
+            1
+        );
         let mut by_first: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
-        switch.set(Some(
-            HttpConnectPolicy::allowlist(["third.example"]).unwrap(),
-        ));
+        assert_eq!(
+            switch.set(Some(
+                HttpConnectPolicy::allowlist(["third.example"]).unwrap(),
+            )),
+            1
+        );
         let mut by_second: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
-        switch.set(None);
+        assert_eq!(switch.set(None), 1);
         let mut by_third: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
         assert!(pending(&mut by_first));
         drop(first);
@@ -4209,10 +4252,42 @@ mod tests {
         assert!(pending(&mut by_third));
         drop(third);
         timeout(Duration::from_secs(1), by_third).await.unwrap();
-        switch.set(None);
+        assert_eq!(switch.set(None), 0);
         timeout(Duration::from_secs(1), switch.settled())
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn a_switch_counts_only_connections_it_closes_that_the_access_log_records_as_revoked() {
+        let switch = PolicySwitch::detached();
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scope = || {
+            let records = records.clone();
+            AccessScope::new(Some(Arc::new(move |record: AccessRecord| {
+                records.lock().unwrap().push((record.host, record.decision));
+            })))
+        };
+        let open = |scope: &AccessScope| switch.tunnels.open(Box::new(|_| false), scope);
+        let pending = scope();
+        let established = scope();
+        established.established();
+        let finished = scope();
+        finished.established();
+        let _tunnels = [open(&pending), open(&established), open(&finished)];
+        finished.record("finished", 443, AccessDecision::Allowed);
+        assert_eq!(switch.set(None), 1);
+        assert_eq!(switch.set(None), 0);
+        pending.record("pending", 443, AccessDecision::Denied);
+        established.record("established", 443, AccessDecision::Allowed);
+        assert_eq!(
+            *records.lock().unwrap(),
+            [
+                ("finished".to_string(), AccessDecision::Allowed),
+                ("pending".to_string(), AccessDecision::Denied),
+                ("established".to_string(), AccessDecision::Revoked),
+            ]
+        );
     }
 
     #[tokio::test]

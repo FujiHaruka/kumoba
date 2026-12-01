@@ -397,8 +397,11 @@ impl Runtime {
         let clones = std::sync::Mutex::new(crate::disk_copy::clones_in(
             &config.state_dir.join("sandboxes"),
         ));
-        let disk =
-            crate::disk_space::DiskGuard::new(config.state_dir.clone(), config.min_free_disk_bytes);
+        let disk = crate::disk_space::DiskGuard::measured_by(
+            config.state_dir.clone(),
+            config.min_free_disk_bytes,
+            config.disk_probe.clone(),
+        );
         let bases = config.state_dir.join("bases");
         if let Err(Error::InvalidInput(message)) = private_dir(&bases) {
             return Err(Error::InvalidInput(message));
