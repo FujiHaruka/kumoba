@@ -4,6 +4,15 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- A fleet prunes stopped sandboxes. `POST /v1/sandboxes/prune-stopped` through `kumobad fleet` runs each host's own prune, so running, booting and busy sandboxes stay, `olderThanMs` and `dryRun` work as on one host, and the reply lists what went with fleet ids. `host=HOST_ID` (`kumoba prune-stopped --host`, `kumoba.pruneStopped({ host })`) prunes one host; without it every host prunes, `hosts` gives each host's freed bytes and `failedHosts` names the hosts that did not prune and why, with `mayHavePruned` when a host got the request but its answer was lost. The fleet answers 200 when any host pruned and 503 `host_unavailable` when none did.
+- A fleet's 507 `disk_full` on a create names the hosts short of disk in `diskFullHosts`, so a client can prune them through the fleet and create again. In the TypeScript SDK the `KumobaError` carries them as `diskFullHosts`.
+
+### Changed
+
+- A single kumobad refuses a prune whose `host` is not its own id with 400 `invalid_request`, so a prune meant for one host never runs on another.
+
 ## [0.12.0] - 2026-11-30
 
 ### Added

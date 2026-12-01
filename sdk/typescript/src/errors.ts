@@ -36,16 +36,26 @@ export class KumobaError extends Error {
   readonly status: number;
   readonly code: KumobaErrorCode;
   readonly retryable: boolean;
+  readonly diskFullHosts?: string[];
 
   constructor(
     message: string,
-    options: { status?: number; code?: KumobaErrorCode; retryable?: boolean; cause?: unknown } = {}
+    options: {
+      status?: number;
+      code?: KumobaErrorCode;
+      retryable?: boolean;
+      cause?: unknown;
+      diskFullHosts?: string[];
+    } = {}
   ) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = "KumobaError";
     this.status = options.status ?? 0;
     this.code = options.code ?? "daemon_error";
     this.retryable = options.retryable ?? false;
+    if (options.diskFullHosts !== undefined) {
+      this.diskFullHosts = options.diskFullHosts;
+    }
   }
 
   /** True when the daemon reported that the sandbox does not exist. */

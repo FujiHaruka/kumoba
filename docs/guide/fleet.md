@@ -89,7 +89,7 @@ A create with `"start": true` and `POST /v1/run` go to a host that:
 - serves the image;
 - carries every label in the request's `placement`, such as `"placement": {"zone": "a"}`.
 
-Among those it takes the one with the most free running slots. When that host answers 429 because it filled up meanwhile, or 507 `disk_full` because its disk is short, the fleet tries the next one at once; when every host it tried was short of disk it answers 507 `disk_full` at once, even with `waitMs` (503 `host_unavailable` when some hosts did not answer). When all are full it answers 429 `capacity` with `Retry-After: 5`, or, with `waitMs`, keeps trying every 250 ms until then (with a single matching host it hands `waitMs` to that host, which serves waiting requests in order). A create without `start` goes to the host with the most free slots. For a macOS image the fleet skips hosts whose macOS slots are all taken and ranks the rest by their free macOS slots, from the image's `kind` in `/v1/info`. A host on the previous kumoba version reports no `kind`; the fleet ranks it by its running slots and lets its own 429 move the request on. Hosts with `KUMOBAD_ADMIT_BY_MEMORY=1` report a memory budget, and for a Linux image the fleet uses it: it skips hosts whose whole budget is smaller than the sandbox's `memoryMib` (4096 when the create names none), and ranks the rest by the smaller of their free slots and how many such sandboxes their free memory holds, so a host whose memory is taken is not tried first. A host whose budget is full answers 429 and one too small for the sandbox answers 422 `exceeds_host_memory`; either way the fleet moves on. When no host's budget can ever hold the sandbox, the fleet answers 422 `exceeds_host_memory` at once, even with `waitMs`.
+Among those it takes the one with the most free running slots. When that host answers 429 because it filled up meanwhile, or 507 `disk_full` because its disk is short, the fleet tries the next one at once; when every host it tried was short of disk it answers 507 `disk_full` at once, even with `waitMs`, and names those hosts in `diskFullHosts` (503 `host_unavailable` when some hosts did not answer). See [Free disk on a host](#free-disk-on-a-host). When all are full it answers 429 `capacity` with `Retry-After: 5`, or, with `waitMs`, keeps trying every 250 ms until then (with a single matching host it hands `waitMs` to that host, which serves waiting requests in order). A create without `start` goes to the host with the most free slots. For a macOS image the fleet skips hosts whose macOS slots are all taken and ranks the rest by their free macOS slots, from the image's `kind` in `/v1/info`. A host on the previous kumoba version reports no `kind`; the fleet ranks it by its running slots and lets its own 429 move the request on. Hosts with `KUMOBAD_ADMIT_BY_MEMORY=1` report a memory budget, and for a Linux image the fleet uses it: it skips hosts whose whole budget is smaller than the sandbox's `memoryMib` (4096 when the create names none), and ranks the rest by the smaller of their free slots and how many such sandboxes their free memory holds, so a host whose memory is taken is not tried first. A host whose budget is full answers 429 and one too small for the sandbox answers 422 `exceeds_host_memory`; either way the fleet moves on. When no host's budget can ever hold the sandbox, the fleet answers 422 `exceeds_host_memory` at once, even with `waitMs`.
 
 ## Health, drain and versions
 
@@ -131,6 +131,18 @@ Through the fleet API, `GET /v1/sandboxes/{id}/export` reaches the sandbox's hos
 
 A host whose `/v1/info` reports a different `hostId` than the one it was added with is `refused`, and calls on its ids answer `host_unavailable`, because the machine at that address is no longer the one the fleet knew. Remove and add it again.
 
+## Free disk on a host
+
+A create that every matching host refuses for disk answers 507 `disk_full` with `diskFullHosts`, the ids of those hosts. Prune their old stopped sandboxes through the fleet, then create again. With `KUMOBA_URL` pointing at the fleet:
+
+```sh
+kumoba prune-stopped --older-than-ms 86400000 --host HOST_ID --dry-run   # list what would go
+kumoba prune-stopped --older-than-ms 86400000 --host HOST_ID             # delete it
+kumoba prune-stopped --older-than-ms 86400000                            # every host
+```
+
+The fleet runs each host's own prune, so a host keeps the safety it has alone: it leaves running, booting and busy sandboxes and creates that have not answered yet, deletes only sandboxes stopped for at least `--older-than-ms`, and with `--dry-run` deletes nothing. The reply lists what went, with fleet ids, the bytes freed per host under `hosts`, and under `failedHosts` every host that did not prune and why. A host with `"mayHavePruned": true` got the request but its answer was lost, or took longer than 30 s when pruning every host, so some of its sandboxes may be gone; its `deleted` events in `GET /v1/events` show which, and pruning it alone with `--host` waits for its whole answer. The fleet answers 200 when any host pruned and 503 `host_unavailable` when none did. Running it again is safe. `kumoba.pruneStopped({ olderThanMs, host })` is the TypeScript form.
+
 ## Metrics
 
 `GET /metrics` on the fleet, with the fleet's token, serves every active or draining host's own metrics with a `host` label, plus each host's state, drain and running slots. One Prometheus job on the fleet is enough to graph capacity, boot times and refusals across hosts:
@@ -153,4 +165,5 @@ The fleet answers kumobad's API with these differences; the [HTTP API](/http-api
 - Sandbox ids are `<hostId>.<sandboxId>`.
 - Preview paths are `/v1/preview/<hostId>/<token>/...`, and `expose` and `desktop` links point at the fleet's preview listener, which forwards them to the host, WebSockets included.
 - `GET /v1/capacity` sums the hosts and lists them under `hosts`; `GET /v1/sandboxes`, `GET /v1/events` and `GET /v1/access-log` merge all hosts and name those that did not answer in `unavailableHosts`. The event feed and the access log come host by host, each in its host's recorded order, with one cursor that holds every host's position.
+- `POST /v1/sandboxes/prune-stopped` takes `host` to prune one host; without it every host prunes, and the reply names the hosts that did not in `failedHosts`.
 - `GET /v1/info`, `POST /v1/drain` and `DELETE /v1/drain` answer 400: read hosts with `GET /v1/fleet/hosts` and drain them with `kumobad fleet drain`.

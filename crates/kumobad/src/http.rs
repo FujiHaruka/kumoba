@@ -109,6 +109,24 @@ fn required_param(params: &[(String, String)], name: &str) -> ApiResult<String> 
         .ok_or_else(|| ApiError::bad_request(format!("missing {name}")))
 }
 
+pub(crate) fn prune_params(params: &[(String, String)]) -> ApiResult<(u64, bool)> {
+    let older_than_ms = required_param(params, "olderThanMs")?
+        .parse::<u64>()
+        .map_err(|_| {
+            ApiError::bad_request("invalid olderThanMs: expected a whole number of milliseconds")
+        })?;
+    let dry_run = match optional_param(params, "dryRun").as_deref() {
+        None | Some("false" | "0") => false,
+        Some("true" | "1") => true,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "invalid dryRun {other:?}: expected true or false"
+            )));
+        }
+    };
+    Ok((older_than_ms, dry_run))
+}
+
 pub(crate) fn known_params(
     params: &[(String, String)],
     allowed: &[crate::catalog::Param],
@@ -388,22 +406,15 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
         }
         Operation::PruneStopped => {
             let params = query(&request);
-            let older_than_ms = required_param(&params, "olderThanMs")?
-                .parse::<u64>()
-                .map_err(|_| {
-                    ApiError::bad_request(
-                        "invalid olderThanMs: expected a whole number of milliseconds",
-                    )
-                })?;
-            let dry_run = match optional_param(&params, "dryRun").as_deref() {
-                None | Some("false" | "0") => false,
-                Some("true" | "1") => true,
-                Some(other) => {
-                    return Err(ApiError::bad_request(format!(
-                        "invalid dryRun {other:?}: expected true or false"
-                    )));
-                }
-            };
+            let (older_than_ms, dry_run) = prune_params(&params)?;
+            if let Some(host) = optional_param(&params, "host")
+                && host != service.host_id()
+            {
+                return Err(ApiError::bad_request(format!(
+                    "this is host {}, not {host}",
+                    service.host_id()
+                )));
+            }
             let pruned = service.prune_stopped(older_than_ms, dry_run).await?;
             Ok(json_response(
                 200,
@@ -3187,6 +3198,17 @@ mod tests {
         assert_eq!(ids(&dry), stopped);
         assert!(dry["freedBytes"].as_u64().unwrap() > 0, "{dry}");
         assert_eq!(runtime.list().await.unwrap().len(), 3);
+        let (status, _, body) = reply(&mut sender, prune("?olderThanMs=0&host=elsewhere")).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (400, Some("invalid_request")),
+            "a host id that is not this host's: {body}"
+        );
+        assert_eq!(runtime.list().await.unwrap().len(), 3);
+        let own = format!("?olderThanMs=0&dryRun=true&host={}", service.host_id());
+        let (status, _, mine) = reply(&mut sender, prune(&own)).await;
+        assert_eq!(status, 200, "{mine}");
+        assert_eq!(ids(&mine), stopped);
         let (status, _, pruned) = reply(&mut sender, prune("?olderThanMs=0")).await;
         assert_eq!(status, 200, "{pruned}");
         assert_eq!(pruned["dryRun"], false);

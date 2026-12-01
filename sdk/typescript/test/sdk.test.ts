@@ -325,7 +325,20 @@ describe("running capacity", () => {
     };
     const refused = await kumoba.create().catch((error: unknown) => error);
     expect(refused).toMatchObject({ status: 507, code: "disk_full", retryable: false });
+    expect((refused as KumobaError).diskFullHosts).toBeUndefined();
     expect(fake.sandboxes.size).toBe(0);
+  });
+
+  it("names the fleet hosts short of disk so the caller can prune one", async () => {
+    fake.createRefusal = {
+      status: 507,
+      body: { error: "disk_full", message: "short of disk: h1", diskFullHosts: ["h1"] },
+    };
+    const refused = await kumoba.create().catch((error: unknown) => error);
+    expect(refused).toMatchObject({ code: "disk_full", diskFullHosts: ["h1"] });
+    const [host] = (refused as KumobaError).diskFullHosts ?? [];
+    await kumoba.pruneStopped({ olderThanMs: 0, ...(host === undefined ? {} : { host }) });
+    expect(fake.pruneQueries).toEqual(["?olderThanMs=0&host=h1"]);
   });
 
   it("prunes stopped sandboxes, asking for a dry run only when told to", async () => {
@@ -348,6 +361,33 @@ describe("running capacity", () => {
     });
     await kumoba.pruneStopped({ olderThanMs: 0 });
     expect(fake.pruneQueries).toEqual(["?olderThanMs=86400000&dryRun=true", "?olderThanMs=0"]);
+  });
+
+  it("prunes one host of a fleet and reports the hosts that did not prune", async () => {
+    fake.pruneReply = {
+      dryRun: false,
+      sandboxes: [{ id: "h1.a", createdAtMs: 1_000, stoppedAtMs: 2_000, bytes: 4096 }],
+      freedBytes: 4096,
+      hosts: [{ hostId: "h1", freedBytes: 4096 }],
+      failedHosts: [
+        { hostId: "h2", message: "host h2 is unavailable", mayHavePruned: true },
+        { hostId: "h3", message: "route not found", status: 404 },
+      ],
+    };
+    const pruned = await kumoba.pruneStopped({ olderThanMs: 0, host: "h1" });
+    expect(fake.pruneQueries).toEqual(["?olderThanMs=0&host=h1"]);
+    expect(pruned).toEqual({
+      dryRun: false,
+      freedBytes: 4096,
+      sandboxes: [
+        { id: "h1.a", createdAt: new Date(1_000), stoppedAt: new Date(2_000), bytes: 4096 },
+      ],
+      hosts: [{ hostId: "h1", freedBytes: 4096 }],
+      failedHosts: [
+        { hostId: "h2", message: "host h2 is unavailable", mayHavePruned: true },
+        { hostId: "h3", message: "route not found", status: 404 },
+      ],
+    });
   });
 
   it("reads the limit when the daemon reports a derivation it does not know", async () => {

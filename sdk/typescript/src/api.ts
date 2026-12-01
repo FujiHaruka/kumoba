@@ -69,6 +69,17 @@ const prunedSchema = z.object({
     })
   ),
   freedBytes: z.number(),
+  hosts: z.array(z.object({ hostId: z.string(), freedBytes: z.number() })).optional(),
+  failedHosts: z
+    .array(
+      z.object({
+        hostId: z.string(),
+        message: z.string(),
+        status: z.number().optional(),
+        mayHavePruned: z.boolean().optional(),
+      })
+    )
+    .optional(),
 });
 const drainSchema = z.object({ draining: z.boolean(), strict: z.boolean().optional() });
 const shapeSchema = z.object({ cpu: z.number(), memoryMib: z.number() });
@@ -286,11 +297,15 @@ export class Api {
   async pruneStopped(
     olderThanMs: number,
     dryRun: boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    host?: string
   ): Promise<PrunedSummary> {
     const query = new URLSearchParams({ olderThanMs: String(olderThanMs) });
     if (dryRun) {
       query.set("dryRun", "true");
+    }
+    if (host !== undefined) {
+      query.set("host", host);
     }
     return this.http.json(prunedSchema, {
       method: "POST",

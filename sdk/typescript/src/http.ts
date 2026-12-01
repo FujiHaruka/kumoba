@@ -72,7 +72,11 @@ export async function withDeadline<T>(
 
 const MAX_JSON_BYTES = 16 * 1024 * 1024;
 
-const errorSchema = z.object({ error: z.string().optional(), message: z.string().optional() });
+const errorSchema = z.object({
+  error: z.string().optional(),
+  message: z.string().optional(),
+  diskFullHosts: z.array(z.string()).optional(),
+});
 
 export function parseEndpoint(url: string): Endpoint {
   if (url.startsWith("unix://")) return { socketPath: url.slice("unix://".length) };
@@ -327,7 +331,13 @@ function responseError(status: number, body: Buffer): KumobaError {
     : text || `kumobad responded ${String(status)}`;
   const code = parsed.success ? (parsed.data.error ?? "daemon_error") : "daemon_error";
   const retryable = (status === 429 || status >= 500) && code !== "disk_full";
-  return new KumobaError(message, { status, code, retryable });
+  const diskFullHosts = parsed.success ? parsed.data.diskFullHosts : undefined;
+  return new KumobaError(message, {
+    status,
+    code,
+    retryable,
+    ...(diskFullHosts === undefined ? {} : { diskFullHosts }),
+  });
 }
 
 function wrapTransportError(
