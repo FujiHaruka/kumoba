@@ -48,7 +48,7 @@ kumobadがループバック以外のアドレスで待ち受けるのはTLSの�
 
 ## `the sandbox started with its network blocked; stop it to turn the network on`と表示される
 
-ネットワークを`blocked`にして起動したサンドボックスにはエグレスプロキシがないため、起動中にネットワークを有効にできません。`kumoba stop <id>`、`kumoba update`、`kumoba start <id>`の順に実行してください。それ以外のネットワークの変更は、起動中のサンドボックスにもすぐに適用されます。0.10以前のkumobadは、起動中のサンドボックスへのネットワークの変更をすべて`stop the sandbox before changing its network`で拒否します。
+kumobad 0.11と0.12では、ネットワークを`blocked`にして起動したサンドボックスのネットワークを起動中に有効にできません。[アップグレード](/guide/upgrade)するか、`kumoba stop <id>`、`kumoba update`、`kumoba start <id>`の順に実行してください。それより新しいkumobadは、起動中のサンドボックスのネットワークをどのモードからでもすぐに変更します。0.10以前のkumobadは、起動中のサンドボックスへのネットワークの変更をすべて`stop the sandbox before changing its network`で拒否します。
 
 ## `this sandbox's image has no shell support`と表示される
 

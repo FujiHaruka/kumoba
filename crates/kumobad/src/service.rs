@@ -48,9 +48,7 @@ impl ApiError {
             ApiError::Sandbox(kumoba::Error::Capacity) => 429,
             ApiError::Sandbox(kumoba::Error::ExceedsHostMemory { .. }) => 422,
             ApiError::Sandbox(kumoba::Error::DiskFull { .. }) => 507,
-            ApiError::Sandbox(
-                kumoba::Error::Busy | kumoba::Error::InUse | kumoba::Error::NetworkOff,
-            ) => 409,
+            ApiError::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => 409,
             ApiError::Sandbox(kumoba::Error::Guest(_)) => 422,
             _ => 500,
         }
@@ -2350,6 +2348,91 @@ mod tests {
 
     async fn all_events(service: &Service) -> Vec<Event> {
         service.events_page(None, 1000).await.unwrap().events
+    }
+
+    async fn proxy_status(egress: &std::path::Path, target: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut client = tokio::net::UnixStream::connect(egress).await.unwrap();
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut status = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        String::from_utf8(status.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_started_blocked_takes_an_allowlist_while_started() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let service = daemon.service(daemon.runtime().await).await;
+        let id = created(
+            &service,
+            r#"{"image":"default","network":{"mode":"blocked"}}"#,
+        )
+        .await;
+        assert_eq!(service.start(&id).await.unwrap().state, "started");
+        let boot = daemon.last_boot();
+        let egress = boot.join("egress.sock");
+        assert_eq!(
+            proxy_status(&egress, "allowed.invalid:443").await,
+            "HTTP/1.1 403"
+        );
+        let allowlist =
+            serde_json::from_str(r#"{"network":{"mode":"allowlist","hosts":["allowed.invalid"]}}"#)
+                .unwrap();
+        let summary = service.update(&id, allowlist).await.unwrap();
+        assert_eq!(summary.state, "started");
+        assert_eq!(summary.meta.network.mode, NetworkMode::Allowlist);
+        assert_ne!(
+            proxy_status(&egress, "allowed.invalid:443").await,
+            "HTTP/1.1 403"
+        );
+        assert_eq!(
+            proxy_status(&egress, "other.invalid:443").await,
+            "HTTP/1.1 403"
+        );
+        let blocked = serde_json::from_str(r#"{"network":{"mode":"blocked"}}"#).unwrap();
+        service.update(&id, blocked).await.unwrap();
+        assert_eq!(
+            proxy_status(&egress, "allowed.invalid:443").await,
+            "HTTP/1.1 403"
+        );
+        assert_eq!(daemon.last_boot(), boot);
+    }
+
+    #[tokio::test]
+    async fn a_failed_ca_install_still_starts_blocked_but_keeps_its_network_off() {
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_secs(60), |config| {
+                config.secret_store = Some(SecretStore::new());
+            })
+            .await;
+        let service = daemon.service(runtime).await;
+        let id = created(
+            &service,
+            r#"{"image":"default","network":{"mode":"blocked"}}"#,
+        )
+        .await;
+        assert_eq!(service.start(&id).await.unwrap().state, "started");
+        let open = serde_json::from_str(r#"{"network":{"mode":"open"}}"#).unwrap();
+        let error = service.update(&id, open).await.unwrap_err();
+        assert_eq!((error.status(), error.code()), (422, "guest_error"));
+        let entry = service.entry(&id).await.unwrap();
+        let summary = service.summary(&entry).unwrap();
+        assert_eq!(summary.state, "started");
+        assert_eq!(summary.meta.network.mode, NetworkMode::Blocked);
+        let egress = daemon.last_boot().join("egress.sock");
+        assert_eq!(
+            proxy_status(&egress, "example.com:443").await,
+            "HTTP/1.1 403"
+        );
+        let networked = created(&service, r#"{"image":"default","network":{"mode":"open"}}"#).await;
+        assert!(service.start(&networked).await.is_err());
     }
 
     async fn created(service: &Service, body: &str) -> String {

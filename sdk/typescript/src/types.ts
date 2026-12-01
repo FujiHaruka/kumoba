@@ -198,9 +198,8 @@ export type UpdateOptions = CallOptions & {
   labels?: Record<string, string>;
   autoStopMinutes?: number;
   /**
-   * New network policy. On a started sandbox it applies at once: new connections follow it and
-   * open connections it no longer allows are closed. A sandbox started with `"blocked"` must be
-   * stopped before its network can be turned on.
+   * New network policy. On a started sandbox it applies at once, whatever mode it started with:
+   * new connections follow it and open connections it no longer allows are closed.
    */
   network?: NetworkOption;
 };

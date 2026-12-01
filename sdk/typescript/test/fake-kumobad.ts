@@ -25,7 +25,6 @@ export type FakeSandbox = {
   activeOperations?: number;
   openPreviews?: number;
   state: "started" | "stopped" | "destroyed";
-  bootedNetworkMode?: string;
   files: Map<string, Buffer>;
   secrets: { name: string; envVars: string[] }[];
 };
@@ -451,7 +450,6 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           createdAtMs: Date.now() + counter,
           lastActivityAtMs: Date.now(),
           state: raw.start === true ? "started" : "stopped",
-          bootedNetworkMode: (input.network ?? { mode: "open" }).mode,
           files: new Map(),
           secrets: [],
         };
@@ -521,21 +519,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         const patch = JSON.parse((await body(request)).toString()) as Partial<FakeSandbox>;
         if (patch.labels) sandbox.labels = patch.labels;
         if (patch.autoStopMinutes !== undefined) sandbox.autoStopMinutes = patch.autoStopMinutes;
-        if (patch.network) {
-          if (
-            sandbox.state === "started" &&
-            sandbox.bootedNetworkMode === "blocked" &&
-            patch.network.mode !== "blocked"
-          ) {
-            send(response, 409, {
-              error: "conflict",
-              message:
-                "the sandbox started with its network blocked; stop it to turn the network on",
-            });
-            return;
-          }
-          sandbox.network = patch.network;
-        }
+        if (patch.network) sandbox.network = patch.network;
         send(response, 200, summary(sandbox));
       } else if (method === "DELETE" && action === undefined) {
         fake.sandboxes.delete(sandbox.id);
@@ -574,9 +558,6 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           send(response, 200, summary(sandbox));
         }
       } else if (method === "POST" && (action === "start" || action === "stop")) {
-        if (action === "start" && sandbox.state !== "started") {
-          sandbox.bootedNetworkMode = sandbox.network.mode;
-        }
         sandbox.state = action === "start" ? "started" : "stopped";
         send(response, 200, summary(sandbox));
       } else if (method === "PUT" && action === "secrets") {
