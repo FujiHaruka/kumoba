@@ -435,6 +435,8 @@ pub struct Service {
     pub metrics: crate::metrics::Metrics,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
+    #[cfg(test)]
+    pub delete_gate: RwLock<()>,
 }
 
 fn state_name(state: State) -> &'static str {
@@ -510,6 +512,8 @@ impl Service {
             metrics: crate::metrics::Metrics::default(),
             #[cfg(test)]
             copy_gate: RwLock::new(()),
+            #[cfg(test)]
+            delete_gate: RwLock::new(()),
         });
         service.reconcile().await?;
         service.beat();
@@ -1579,6 +1583,8 @@ impl Service {
         }
         let result = sandbox.delete().await;
         drop(sandbox);
+        #[cfg(test)]
+        let _gate = self.delete_gate.read().await;
         if result.is_ok() {
             self.forget(id, entry).await;
         }

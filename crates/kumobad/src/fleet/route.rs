@@ -79,9 +79,7 @@ async fn route(fleet: &Arc<Fleet>, request: Request<Incoming>) -> ApiResult<Resp
         Operation::Drain | Operation::Undrain => Err(fleet_only(
             "drain one host with `kumobad fleet drain <host>`",
         )),
-        Operation::PruneStopped => Err(fleet_only(
-            "prune stopped sandboxes on each host's own API; the fleet deletes nothing across hosts",
-        )),
+        Operation::PruneStopped => super::merge::prune(fleet, &request).await,
         Operation::Images => Ok(super::merge::images(fleet)),
         Operation::Capacity => Ok(super::merge::capacity(fleet).await),
         Operation::List => super::merge::list(fleet, &request).await,

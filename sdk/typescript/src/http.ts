@@ -10,7 +10,7 @@ import { type Duplex, Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { z } from "zod";
 import { KumobaError } from "./errors.js";
-import type { CallOptions } from "./types.js";
+import type { CallOptions, PruneFailedHost } from "./types.js";
 
 export type Endpoint = { socketPath: string } | { host: string; port: number; secure?: boolean };
 
@@ -72,7 +72,34 @@ export async function withDeadline<T>(
 
 const MAX_JSON_BYTES = 16 * 1024 * 1024;
 
-const errorSchema = z.object({ error: z.string().optional(), message: z.string().optional() });
+export const failedHostSchema = z.object({
+  hostId: z.string(),
+  message: z.string(),
+  status: z.number().optional(),
+  mayHavePruned: z.boolean().optional(),
+});
+
+export function failedHost({
+  hostId,
+  message,
+  status,
+  mayHavePruned,
+}: z.infer<typeof failedHostSchema>): PruneFailedHost {
+  return {
+    hostId,
+    message,
+    ...(status === undefined ? {} : { status }),
+    ...(mayHavePruned === undefined ? {} : { mayHavePruned }),
+  };
+}
+
+const errorSchema = z.object({
+  error: z.string().optional(),
+  message: z.string().optional(),
+  diskFullHosts: z.array(z.string()).optional(),
+  mayHavePruned: z.boolean().optional(),
+  failedHosts: z.array(failedHostSchema).optional(),
+});
 
 export function parseEndpoint(url: string): Endpoint {
   if (url.startsWith("unix://")) return { socketPath: url.slice("unix://".length) };
@@ -327,7 +354,15 @@ function responseError(status: number, body: Buffer): KumobaError {
     : text || `kumobad responded ${String(status)}`;
   const code = parsed.success ? (parsed.data.error ?? "daemon_error") : "daemon_error";
   const retryable = (status === 429 || status >= 500) && code !== "disk_full";
-  return new KumobaError(message, { status, code, retryable });
+  const { diskFullHosts, mayHavePruned, failedHosts } = parsed.success ? parsed.data : {};
+  return new KumobaError(message, {
+    status,
+    code,
+    retryable,
+    ...(diskFullHosts === undefined ? {} : { diskFullHosts }),
+    ...(mayHavePruned === undefined ? {} : { mayHavePruned }),
+    ...(failedHosts === undefined ? {} : { failedHosts: failedHosts.map(failedHost) }),
+  });
 }
 
 function wrapTransportError(
