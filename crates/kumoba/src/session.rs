@@ -82,7 +82,8 @@ struct Running {
     upload_available: bool,
     os: String,
     desktop: Option<crate::DesktopInfo>,
-    egress: Option<crate::egress::PolicySwitch>,
+    egress: crate::egress::PolicySwitch,
+    untrusted: Option<String>,
 }
 impl Running {
     fn request_kill(&mut self) {
@@ -271,34 +272,28 @@ impl Sandbox {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let socket = socket_dir.path().join("agent.sock");
-        let (egress_socket, mut broker) = match &self.manifest.config.network {
-            Network::Disabled => (None, None),
-            Network::HttpConnect(policy) => {
-                let path = socket_dir.path().join("egress.sock");
-                let inspection = match (&self.inner.authority, &self.inner.config.secret_store) {
-                    (Some(authority), Some(store)) => Some(crate::secret_https::Inspection::new(
-                        authority.clone(),
-                        crate::secrets::SecretSession::new(store.clone(), self.bindings.clone()),
-                    )),
-                    _ => None,
-                };
-                let sink = self
-                    .inner
-                    .config
-                    .access_sink
-                    .as_ref()
-                    .map(|sink| sink.for_sandbox(self.id()));
-                let broker = crate::egress::Broker::bind(
-                    &path,
-                    policy.clone(),
-                    inspection,
-                    sink,
-                    self.inner.config.egress.clone(),
-                )
-                .await?;
-                (Some(path), Some(broker))
-            }
+        let egress_socket = socket_dir.path().join("egress.sock");
+        let inspection = match (&self.inner.authority, &self.inner.config.secret_store) {
+            (Some(authority), Some(store)) => Some(crate::secret_https::Inspection::new(
+                authority.clone(),
+                crate::secrets::SecretSession::new(store.clone(), self.bindings.clone()),
+            )),
+            _ => None,
         };
+        let sink = self
+            .inner
+            .config
+            .access_sink
+            .as_ref()
+            .map(|sink| sink.for_sandbox(self.id()));
+        let mut broker = crate::egress::Broker::bind(
+            &egress_socket,
+            self.manifest.config.network.policy(),
+            inspection,
+            sink,
+            self.inner.config.egress.clone(),
+        )
+        .await?;
         let (disk, disk_format) = self.manifest.disk.worker(&self.directory);
         if let kumoba_protocol::DiskFormat::Qcow2 { backing } = &disk_format
             && !self.manifest.clean
@@ -306,14 +301,14 @@ impl Sandbox {
             let (layer, base) = (disk.clone(), backing.clone());
             tokio::task::spawn_blocking(move || crate::layer::repair(&layer, &base)).await??;
         }
-        let egress = broker.as_ref().map(crate::egress::Broker::policy);
+        let egress = broker.policy();
         let worker = WorkerConfig {
             version: VERSION,
             library: self.inner.config.library.clone(),
             firmware: self.inner.config.firmware.clone(),
             disk,
             socket: socket.clone(),
-            egress_socket,
+            egress_socket: Some(egress_socket),
             console: "/dev/null".into(),
             vcpus: self.manifest.config.vcpus,
             memory_mib: self.manifest.config.memory_mib,
@@ -366,12 +361,7 @@ impl Sandbox {
         tokio::spawn(async move {
             let status = tokio::select! {
                 status = child.wait() => status,
-                _ = async {
-                    match &mut broker {
-                        Some(broker) => broker.wait().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
+                _ = broker.wait() => {
                     let _ = child.start_kill();
                     child.wait().await
                 },
@@ -381,9 +371,7 @@ impl Sandbox {
                 }
             };
             let at = std::time::SystemTime::now();
-            if let Some(broker) = &mut broker {
-                let _ = broker.shutdown().await;
-            }
+            let _ = broker.shutdown().await;
             drop(slot);
             drop(socket_dir);
             let _ = exit_tx.send(Some(crate::VmExit {
@@ -409,6 +397,7 @@ impl Sandbox {
             os: "linux".into(),
             desktop: None,
             egress,
+            untrusted: None,
         }));
         let Phase::Running(vm) = &mut self.phase else {
             unreachable!()
@@ -478,13 +467,21 @@ impl Sandbox {
             self.force_stop().await?;
             return Err(error);
         }
-        if let Some(authority) = &self.inner.authority
-            && matches!(self.manifest.config.network, Network::HttpConnect(_))
-        {
+        if let Some(authority) = &self.inner.authority {
             let certificate = authority.certificate_pem();
-            if let Err(error) = self.install_trust(&certificate).await {
-                self.force_stop().await?;
-                return Err(error);
+            match self.install_trust(&certificate).await {
+                Ok(()) => {}
+                Err(Error::Guest(error))
+                    if matches!(self.manifest.config.network, Network::Disabled) =>
+                {
+                    if let Phase::Running(vm) = &mut self.phase {
+                        vm.untrusted = Some(error);
+                    }
+                }
+                Err(error) => {
+                    self.force_stop().await?;
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -515,10 +512,13 @@ impl Sandbox {
         self.available()?;
         let live = match (self.state()?, &self.phase) {
             (State::Stopped, _) => None,
-            (State::Running, Phase::Running(vm)) => match (&vm.egress, &network) {
-                (Some(egress), _) => Some(egress.clone()),
-                (None, Network::Disabled) => None,
-                (None, Network::HttpConnect(_)) => return Err(Error::NetworkOff),
+            (State::Running, Phase::Running(vm)) => match (&vm.untrusted, &network) {
+                (Some(error), Network::HttpConnect(_)) => {
+                    return Err(Error::Guest(format!(
+                        "the network can't be turned on: the guest refused the proxy's CA certificate at start: {error}"
+                    )));
+                }
+                _ => Some(vm.egress.clone()),
             },
             _ => return Err(Error::Busy),
         };
@@ -534,10 +534,7 @@ impl Sandbox {
                 self.inner.validate_secrets(&next)?;
             }
         }
-        let policy = match &next.network {
-            Network::HttpConnect(policy) => Some(policy.clone()),
-            Network::Disabled => None,
-        };
+        let policy = next.network.policy();
         let previous = std::mem::replace(&mut self.manifest.config, next);
         if let Err(error) = save_manifest(&self.directory, &self.manifest) {
             self.manifest.config = previous;
@@ -737,19 +734,17 @@ impl Sandbox {
         command.validate()?;
         self.available()?;
         self.state()?;
-        if matches!(self.manifest.config.network, Network::HttpConnect(_)) {
-            for name in ["HTTPS_PROXY", "https_proxy", "http_proxy"] {
-                command
-                    .env
-                    .entry(name.into())
-                    .or_insert_with(|| "http://127.0.0.1:3128".into());
-            }
-            for name in ["NO_PROXY", "no_proxy"] {
-                command
-                    .env
-                    .entry(name.into())
-                    .or_insert_with(|| "localhost,127.0.0.1".into());
-            }
+        for name in ["HTTPS_PROXY", "https_proxy", "http_proxy"] {
+            command
+                .env
+                .entry(name.into())
+                .or_insert_with(|| "http://127.0.0.1:3128".into());
+        }
+        for name in ["NO_PROXY", "no_proxy"] {
+            command
+                .env
+                .entry(name.into())
+                .or_insert_with(|| "localhost,127.0.0.1".into());
         }
         if matches!(&self.phase, Phase::Running(vm) if vm.desktop.is_some()) {
             command
@@ -771,7 +766,7 @@ impl Sandbox {
                 }
                 command.env.insert(name, placeholder);
             }
-            if matches!(self.manifest.config.network, Network::HttpConnect(_)) {
+            if matches!(&self.phase, Phase::Running(vm) if vm.untrusted.is_none()) {
                 for name in ["SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"] {
                     command
                         .env
@@ -1112,7 +1107,8 @@ mod tests {
                 upload_available: false,
                 os: "linux".into(),
                 desktop: None,
-                egress: None,
+                egress: crate::egress::PolicySwitch::detached(),
+                untrusted: None,
             },
             killed,
             exit: exit_tx,
@@ -1166,7 +1162,7 @@ mod tests {
             .unwrap();
         let (host, _guest) = UnixStream::pair().unwrap();
         let mut fake = running(host);
-        fake.vm.egress = Some(broker.policy());
+        fake.vm.egress = broker.policy();
         sandbox.phase = Phase::Running(Box::new(fake.vm));
         assert_eq!(
             connect_status(&path, "second.example:443").await,
@@ -1205,15 +1201,22 @@ mod tests {
             "HTTP/1.1 403"
         );
 
+        sandbox.set_network(Network::Disabled).unwrap();
         let (host, _guest) = UnixStream::pair().unwrap();
-        let mut blocked = running(host);
-        blocked.vm.egress = None;
-        sandbox.phase = Phase::Running(Box::new(blocked.vm));
-        assert!(matches!(
-            sandbox.set_network(Network::HttpConnect(second.clone())),
-            Err(Error::NetworkOff)
-        ));
-        assert_eq!(saved_network(&sandbox), Network::HttpConnect(second));
+        let mut untrusted = running(host);
+        untrusted.vm.egress = broker.policy();
+        untrusted.vm.untrusted = Some("no CA bundle".into());
+        sandbox.phase = Phase::Running(Box::new(untrusted.vm));
+        let Err(Error::Guest(message)) = sandbox.set_network(Network::HttpConnect(second.clone()))
+        else {
+            panic!("a guest without the proxy's CA must keep its network off");
+        };
+        assert!(message.contains("no CA bundle"), "{message}");
+        assert_eq!(saved_network(&sandbox), Network::Disabled);
+        assert_eq!(
+            connect_status(&path, "second.example:443").await,
+            "HTTP/1.1 403"
+        );
         sandbox.set_network(Network::Disabled).unwrap();
         assert_eq!(saved_network(&sandbox), Network::Disabled);
         sandbox.phase = Phase::Stopped;
@@ -1260,7 +1263,7 @@ mod tests {
                 .unwrap();
         let (host, _guest) = UnixStream::pair().unwrap();
         let mut fake = running(host);
-        fake.vm.egress = Some(broker.policy());
+        fake.vm.egress = broker.policy();
         sandbox.phase = Phase::Running(Box::new(fake.vm));
 
         let elsewhere = HttpConnectPolicy::allowlist(["second.example"]).unwrap();
@@ -1283,6 +1286,38 @@ mod tests {
         };
         assert!(message.contains("remove its secrets"), "{message}");
         broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn commands_reach_the_proxy_in_every_mode_and_trust_its_ca_only_once_installed() {
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"image").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut runtime_config =
+            crate::RuntimeConfig::new(&exe, &exe, &exe, state.path().join("state"));
+        runtime_config.secret_store = Some(crate::SecretStore::new());
+        let runtime = crate::Runtime::open(runtime_config).await.unwrap();
+        let mut sandbox = runtime
+            .create(crate::SandboxConfig::new(&image))
+            .await
+            .unwrap();
+        for untrusted in [None, Some("no CA bundle".to_string())] {
+            let (host, _guest) = UnixStream::pair().unwrap();
+            let mut fake = running(host);
+            fake.vm.untrusted = untrusted.clone();
+            sandbox.phase = Phase::Running(Box::new(fake.vm));
+            let command = sandbox.prepare_command(Command::new("/bin/true")).unwrap();
+            assert_eq!(saved_network(&sandbox), Network::Disabled);
+            for name in ["HTTPS_PROXY", "https_proxy", "http_proxy"] {
+                assert_eq!(command.env[name], "http://127.0.0.1:3128");
+            }
+            assert_eq!(
+                command.env.get("SSL_CERT_FILE").map(String::as_str),
+                untrusted.is_none().then_some("/tmp/kumoba-ca-bundle.pem"),
+            );
+        }
+        sandbox.phase = Phase::Stopped;
     }
 
     async fn answer(guest: &mut UnixStream, event: ExecEvent) {

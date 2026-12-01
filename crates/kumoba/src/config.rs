@@ -116,6 +116,15 @@ pub enum Network {
     HttpConnect(crate::egress::HttpConnectPolicy),
 }
 
+impl Network {
+    pub(crate) fn policy(&self) -> Option<crate::egress::HttpConnectPolicy> {
+        match self {
+            Network::Disabled => None,
+            Network::HttpConnect(policy) => Some(policy.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxConfig {
     pub image: PathBuf,

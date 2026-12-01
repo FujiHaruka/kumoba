@@ -60,7 +60,7 @@ If the page opens and shows the macOS login window, that is the sandbox's screen
 
 ## `the sandbox started with its network blocked; stop it to turn the network on`
 
-A sandbox started with network `blocked` has no egress proxy, so its network can't be turned on while it runs. Run `kumoba stop <id>`, then `kumoba update`, then `kumoba start <id>`. Any other network change applies to a started sandbox at once. A kumobad from 0.10 or earlier answers every network change on a started sandbox with `stop the sandbox before changing its network`.
+kumobad 0.11 and 0.12 can't turn on the network of a sandbox started with network `blocked` while it runs. [Upgrade](/guide/upgrade), or run `kumoba stop <id>`, then `kumoba update`, then `kumoba start <id>`. Newer kumobad changes any network of a started sandbox at once. A kumobad from 0.10 or earlier answers every network change on a started sandbox with `stop the sandbox before changing its network`.
 
 ## `this sandbox's image has no shell support`
 

@@ -157,7 +157,7 @@ impl Daemon {
     }
 
     pub async fn until_last_boot_ended(&self) -> u64 {
-        let dir = self.boots().pop().expect("a sandbox booted");
+        let dir = self.last_boot();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while dir.exists() {
             assert!(
@@ -176,8 +176,11 @@ impl Daemon {
     }
 
     pub fn end_last_boot(&self, code: u8) {
-        let dir = self.boots().pop().expect("a sandbox booted");
-        end(&dir, code);
+        end(&self.last_boot(), code);
+    }
+
+    pub fn last_boot(&self) -> PathBuf {
+        self.boots().pop().expect("a sandbox booted")
     }
 
     pub async fn runtime(&self) -> Runtime {

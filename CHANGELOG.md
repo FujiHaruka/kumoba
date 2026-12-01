@@ -4,6 +4,12 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+Upgrade notes: a sandbox started with network `blocked` now has the egress proxy too, which refuses every connection. Programs in it that use the proxy, such as Chromium, interactive shells of the default image and now every command kumoba runs (which get `HTTPS_PROXY` and `http_proxy` in every mode), get `403 Forbidden` from `127.0.0.1:3128` instead of a refused connection, and the access log records those attempts as `denied`. Such a sandbox also gets the secrets CA installed at start, like the other modes. In the Rust crate, `Error::NetworkOff` is gone, since a started sandbox can always change its network.
+
+### Changed
+
+- `PATCH /v1/sandboxes/{id}` (`kumoba update`, `sandbox.update()`) turns on the network of a sandbox that was started with `blocked`, without a stop and start, so one policy can be applied to many sandboxes whatever mode each started in. Every started sandbox now has the egress proxy, and `blocked` refuses every connection there before any DNS lookup, as a switch to `blocked` already did; a guest still has no network device. Commands started while the sandbox was `blocked` already carry the proxy settings, so they reach the network once it is turned on. If the guest refused the CA certificate at start, as an image without `/etc/ssl/certs/ca-certificates.crt` does, a `blocked` sandbox still starts and turning its network on answers 422 `guest_error`. The 409 `conflict` for this case is gone.
+
 ## [0.12.0] - 2026-11-30
 
 ### Added
