@@ -204,6 +204,13 @@ describe("kumoba CLI", () => {
     expect(fake.draining).toBeUndefined();
   });
 
+  it("prunes one host of a fleet with --host", async () => {
+    expect(
+      await main(["prune-stopped", "--older-than-ms", "0", "--dry-run", "--host", "h1"], io())
+    ).toBe(0);
+    expect(fake.pruneQueries).toEqual(["?olderThanMs=0&dryRun=true&host=h1"]);
+  });
+
   it("prints the host's info", async () => {
     expect(await main(["info"], io())).toBe(0);
     expect(JSON.parse(text())).toMatchObject({ hostId: "3f9a0c2e7b1d4e65", labels: { zone: "a" } });

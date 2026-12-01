@@ -303,14 +303,14 @@ pub async fn create(
         let mut outcome = Refusal::AllDraining.error();
         let mut full = candidates.is_empty();
         let mut too_small = 0;
-        let mut disk_full = false;
+        let mut disk_full = Vec::new();
         let mut unavailable = false;
         for host in &candidates {
             match try_host(host, fleet.unhealthy_after, path, &body, run, start).await? {
                 Tried::Placed(response) => return Ok(response),
                 Tried::Full => full = true,
                 Tried::TooSmall => too_small += 1,
-                Tried::DiskFull => disk_full = true,
+                Tried::DiskFull => disk_full.push(host.record.host_id.clone()),
                 Tried::Draining => {}
                 Tried::Unavailable(error) => {
                     unavailable = true;
@@ -321,13 +321,18 @@ pub async fn create(
         if too_small > 0 && too_small == candidates.len() {
             return Err(exceeds_host_memory(memory_mib));
         }
-        if disk_full && !full && !unavailable {
-            return Err(ApiError::Coded {
-                status: 507,
-                code: "disk_full",
-                message: "every host in this fleet that could take the sandbox is short of disk"
-                    .into(),
-            });
+        if !disk_full.is_empty() && !full && !unavailable {
+            return Ok(crate::http::json_response(
+                507,
+                serde_json::json!({
+                    "error": "disk_full",
+                    "message": format!(
+                        "every host in this fleet that could take the sandbox is short of disk: {}; prune their stopped sandboxes or free space on them",
+                        disk_full.join(", ")
+                    ),
+                    "diskFullHosts": disk_full,
+                }),
+            ));
         }
         if full {
             outcome = ApiError::Status(

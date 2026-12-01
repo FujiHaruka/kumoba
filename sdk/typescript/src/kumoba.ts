@@ -6,6 +6,7 @@ import { KumobaError } from "./errors.js";
 import {
   CLEANUP_TIMEOUT_MS,
   deadline,
+  failedHost,
   isSecure,
   parseEndpoint,
   type TlsOptions,
@@ -234,7 +235,7 @@ export class Kumoba {
 
   async pruneStopped(options: PruneOptions): Promise<PruneResult> {
     const pruned = await withDeadline(options, (signal) =>
-      this.api.pruneStopped(options.olderThanMs, options.dryRun ?? false, signal)
+      this.api.pruneStopped(options.olderThanMs, options.dryRun ?? false, signal, options.host)
     );
     return {
       dryRun: pruned.dryRun,
@@ -245,6 +246,10 @@ export class Kumoba {
         ...(stoppedAtMs == null ? {} : { stoppedAt: new Date(stoppedAtMs) }),
         bytes,
       })),
+      ...(pruned.hosts === undefined ? {} : { hosts: pruned.hosts }),
+      ...(pruned.failedHosts === undefined
+        ? {}
+        : { failedHosts: pruned.failedHosts.map(failedHost) }),
     };
   }
 

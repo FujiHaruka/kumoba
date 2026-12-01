@@ -250,6 +250,11 @@ pub static SPECS: &[Spec] = &[
                 Kind::Boolean,
                 "List what would be deleted and the bytes it holds, deleting nothing",
             ),
+            param(
+                "host",
+                Kind::String,
+                "Under kumobad fleet, prune only this host; without it the fleet prunes every host. A single kumobad refuses any host but its own",
+            ),
         ],
         input: Input::None,
         output: Output::Json,

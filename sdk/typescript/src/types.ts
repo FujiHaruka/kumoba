@@ -146,7 +146,7 @@ export type HostInfo = {
   disk?: DiskUsage | undefined;
 };
 
-export type PruneOptions = CallOptions & { olderThanMs: number; dryRun?: boolean };
+export type PruneOptions = CallOptions & { olderThanMs: number; dryRun?: boolean; host?: string };
 
 export type PrunedSandbox = {
   id: string;
@@ -155,10 +155,21 @@ export type PrunedSandbox = {
   bytes: number;
 };
 
+export type PrunedHost = { hostId: string; freedBytes: number };
+
+export type PruneFailedHost = {
+  hostId: string;
+  message: string;
+  status?: number;
+  mayHavePruned?: boolean;
+};
+
 export type PruneResult = {
   dryRun: boolean;
   sandboxes: PrunedSandbox[];
   freedBytes: number;
+  hosts?: PrunedHost[];
+  failedHosts?: PruneFailedHost[];
 };
 
 export type StopOptions = CallOptions & {

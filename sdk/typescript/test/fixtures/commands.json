@@ -396,6 +396,7 @@
     {
       "in": {
         "dryRun": "query",
+        "host": "query",
         "olderThanMs": "query"
       },
       "input": "none",
@@ -404,6 +405,10 @@
           "dryRun": {
             "description": "List what would be deleted and the bytes it holds, deleting nothing",
             "type": "boolean"
+          },
+          "host": {
+            "description": "Under kumobad fleet, prune only this host; without it the fleet prunes every host. A single kumobad refuses any host but its own",
+            "type": "string"
           },
           "olderThanMs": {
             "description": "Only sandboxes stopped (or, if never started, created) at least this many milliseconds ago; 0 takes every stopped sandbox",

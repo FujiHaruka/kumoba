@@ -46,8 +46,10 @@ async fn each<T: Send + 'static>(
         calls.spawn(async move { (index, future.await) });
     }
     let mut results: Vec<Option<T>> = (0..hosts.len()).map(|_| None).collect();
-    while let Some(Ok((index, result))) = calls.join_next().await {
-        results[index] = Some(result);
+    while let Some(joined) = calls.join_next().await {
+        if let Ok((index, result)) = joined {
+            results[index] = Some(result);
+        }
     }
     hosts
         .into_iter()
@@ -483,6 +485,208 @@ pub async fn delete_secrets(
             "failedHosts": failed,
         }),
     ))
+}
+
+enum PruneFailure {
+    Answered(u16, Value),
+    Lost(ApiError, bool),
+}
+
+impl PruneFailure {
+    fn entry(&self, host_id: &str, dry_run: bool) -> Value {
+        match self {
+            Self::Answered(status, body) => json!({
+                "hostId": host_id,
+                "status": status,
+                "message": body["message"]
+                    .as_str()
+                    .map_or_else(|| format!("it answered {status}"), str::to_string),
+            }),
+            Self::Lost(error, reached) => {
+                let mut entry = json!({"hostId": host_id, "message": error.to_string()});
+                if *reached && !dry_run {
+                    entry["message"] = format!("{error}; {MAY_HAVE_PRUNED}").into();
+                    entry["mayHavePruned"] = true.into();
+                }
+                entry
+            }
+        }
+    }
+}
+
+const MAY_HAVE_PRUNED: &str = "some of its stopped sandboxes may already be deleted; see its deleted events in GET /v1/events";
+
+async fn prune_on(
+    host: &Host,
+    unhealthy_after: u32,
+    timeout: Option<std::time::Duration>,
+    path: &str,
+    dry_run: bool,
+) -> Result<Value, PruneFailure> {
+    use http_body_util::BodyExt;
+    let host_id = &host.record.host_id;
+    let lost = |why: String| PruneFailure::Lost(super::upstream::unavailable(host_id, &why), true);
+    let upstream = host
+        .upstream(unhealthy_after)
+        .map_err(|error| PruneFailure::Lost(error, false))?;
+    let request = Request::post(path)
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .map_err(|error| PruneFailure::Lost(ApiError::Status(500, error.to_string()), false))?;
+    let call = async {
+        let response = upstream
+            .send_tracked(request)
+            .await
+            .map_err(|failure| PruneFailure::Lost(failure.error, failure.reached))?;
+        let status = response.status().as_u16();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|error| lost(format!("its answer broke off: {error}")))?
+            .to_bytes();
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| lost(format!("it sent an unreadable reply (HTTP {status})")))?;
+        Ok((status, value))
+    };
+    let guarded = host.guard(unhealthy_after, async { Ok(call.await) });
+    let answered = match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, guarded).await.map_err(|_| {
+            lost(format!(
+                "the prune did not answer within {} s; prune this host alone to wait for it",
+                timeout.as_secs_f32()
+            ))
+        })?,
+        None => guarded.await,
+    };
+    let (status, value) = answered.map_err(|error| PruneFailure::Lost(error, true))??;
+    if status != 200 {
+        return Err(PruneFailure::Answered(status, value));
+    }
+    if !value["sandboxes"].is_array() || !value["freedBytes"].is_u64() {
+        return Err(lost("it sent an unreadable prune reply".into()));
+    }
+    if value["dryRun"].as_bool() != Some(dry_run) {
+        return Err(lost(format!(
+            "it answered with dryRun {} when {dry_run} was asked",
+            value["dryRun"]
+        )));
+    }
+    Ok(value)
+}
+
+fn pruned_report(dry_run: bool, pruned: Vec<(String, Value)>, failed: Vec<Value>) -> Value {
+    let mut sandboxes = Vec::new();
+    let mut freed_bytes = 0u64;
+    let mut hosts = Vec::new();
+    for (host_id, answer) in pruned {
+        let freed = answer["freedBytes"].as_u64().unwrap_or(0);
+        freed_bytes = freed_bytes.saturating_add(freed);
+        for mut sandbox in answer["sandboxes"].as_array().cloned().unwrap_or_default() {
+            route::tag(&host_id, &mut sandbox, "id");
+            sandboxes.push(sandbox);
+        }
+        hosts.push(json!({"hostId": host_id, "freedBytes": freed}));
+    }
+    let since = |sandbox: &Value| {
+        sandbox["stoppedAtMs"]
+            .as_u64()
+            .or_else(|| sandbox["createdAtMs"].as_u64())
+    };
+    sandboxes.sort_by(|left, right| {
+        since(left)
+            .cmp(&since(right))
+            .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+    });
+    let mut report = json!({
+        "dryRun": dry_run,
+        "sandboxes": sandboxes,
+        "freedBytes": freed_bytes,
+        "hosts": hosts,
+    });
+    if !failed.is_empty() {
+        report["failedHosts"] = failed.into();
+    }
+    report
+}
+
+pub async fn prune(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Response<Body>> {
+    let params = query(request);
+    let (older_than_ms, dry_run) = crate::http::prune_params(&params)?;
+    let path = format!(
+        "/v1/sandboxes/prune-stopped?olderThanMs={older_than_ms}{}",
+        if dry_run { "&dryRun=true" } else { "" }
+    );
+    if let Some(host_id) = optional_param(&params, "host") {
+        let host = fleet
+            .registry
+            .host(&host_id)
+            .ok_or_else(|| ApiError::bad_request(format!("no host {host_id} in this fleet")))?;
+        return Ok(
+            match prune_on(&host, fleet.unhealthy_after, None, &path, dry_run).await {
+                Ok(answer) => json_response(
+                    200,
+                    pruned_report(dry_run, vec![(host_id, answer)], Vec::new()),
+                ),
+                Err(PruneFailure::Answered(status, body)) => json_response(status, body),
+                Err(PruneFailure::Lost(error, reached)) => {
+                    let mut body = json!({"error": error.code(), "message": error.to_string()});
+                    if reached && !dry_run {
+                        body["message"] = format!("{error}; {MAY_HAVE_PRUNED}").into();
+                        body["mayHavePruned"] = true.into();
+                    }
+                    json_response(error.status(), body)
+                }
+            },
+        );
+    }
+    let hosts = fleet.registry.hosts().to_vec();
+    let asked: Vec<String> = hosts
+        .iter()
+        .map(|host| host.record.host_id.clone())
+        .collect();
+    let answers = each(fleet, hosts, move |host, reach| {
+        let path = path.clone();
+        Box::pin(
+            async move { prune_on(&host, reach.after, Some(reach.timeout), &path, dry_run).await },
+        )
+    })
+    .await;
+    let mut pruned = Vec::new();
+    let mut failed = Vec::new();
+    let mut answered = std::collections::BTreeSet::new();
+    for (host, answer) in answers {
+        let host_id = host.record.host_id.clone();
+        answered.insert(host_id.clone());
+        match answer {
+            Ok(value) => pruned.push((host_id, value)),
+            Err(failure) => failed.push(failure.entry(&host_id, dry_run)),
+        }
+    }
+    for host_id in asked.iter().filter(|id| !answered.contains(*id)) {
+        let lost = PruneFailure::Lost(
+            super::upstream::unavailable(host_id, "the fleet lost its call to this host"),
+            true,
+        );
+        failed.push(lost.entry(host_id, dry_run));
+    }
+    if !pruned.is_empty() {
+        return Ok(json_response(200, pruned_report(dry_run, pruned, failed)));
+    }
+    let maybe = failed.iter().any(|entry| entry["mayHavePruned"] == true);
+    let message = if failed.is_empty() {
+        "this fleet has no hosts to prune".to_string()
+    } else if maybe {
+        "no host in this fleet confirmed a prune, but some may have pruned: see the deleted events in GET /v1/events of each host in failedHosts with mayHavePruned".to_string()
+    } else {
+        format!(
+            "no host in this fleet pruned; see failedHosts for each of the {}",
+            failed.len()
+        )
+    };
+    let mut body = pruned_report(dry_run, pruned, failed);
+    body["error"] = "host_unavailable".into();
+    body["message"] = message.into();
+    Ok(json_response(503, body))
 }
 
 const SCRAPE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);

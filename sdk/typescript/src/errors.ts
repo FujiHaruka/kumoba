@@ -1,3 +1,5 @@
+import type { PruneFailedHost } from "./types.js";
+
 export type KumobaErrorCode =
   | "config_invalid"
   | "unauthorized"
@@ -36,16 +38,36 @@ export class KumobaError extends Error {
   readonly status: number;
   readonly code: KumobaErrorCode;
   readonly retryable: boolean;
+  readonly diskFullHosts?: string[];
+  readonly mayHavePruned?: boolean;
+  readonly failedHosts?: PruneFailedHost[];
 
   constructor(
     message: string,
-    options: { status?: number; code?: KumobaErrorCode; retryable?: boolean; cause?: unknown } = {}
+    options: {
+      status?: number;
+      code?: KumobaErrorCode;
+      retryable?: boolean;
+      cause?: unknown;
+      diskFullHosts?: string[];
+      mayHavePruned?: boolean;
+      failedHosts?: PruneFailedHost[];
+    } = {}
   ) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = "KumobaError";
     this.status = options.status ?? 0;
     this.code = options.code ?? "daemon_error";
     this.retryable = options.retryable ?? false;
+    if (options.diskFullHosts !== undefined) {
+      this.diskFullHosts = options.diskFullHosts;
+    }
+    if (options.mayHavePruned !== undefined) {
+      this.mayHavePruned = options.mayHavePruned;
+    }
+    if (options.failedHosts !== undefined) {
+      this.failedHosts = options.failedHosts;
+    }
   }
 
   /** True when the daemon reported that the sandbox does not exist. */

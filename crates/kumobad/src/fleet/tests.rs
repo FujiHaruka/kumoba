@@ -793,18 +793,6 @@ async fn reads_merge_across_hosts() {
         (status, body["error"].as_str()),
         (400, Some("invalid_request"))
     );
-    let (status, _, body) = fleet
-        .call(
-            "POST",
-            "/v1/sandboxes/prune-stopped?olderThanMs=0",
-            Value::Null,
-        )
-        .await;
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (400, Some("invalid_request")),
-        "{body}"
-    );
     let (_, _, list) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
     assert_eq!(list["sandboxes"].as_array().unwrap().len(), 3);
 }
@@ -2107,12 +2095,23 @@ enum Misbehave {
     Hang,
     ReadAndDrop,
     HeadersOnly,
+    Late,
+    Contrary,
+}
+
+fn prune_reply(dry_run: bool, freed_bytes: u64) -> String {
+    let body = json!({"dryRun": dry_run, "sandboxes": [], "freedBytes": freed_bytes}).to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 struct RawHost {
     socket: PathBuf,
     healthy: Arc<std::sync::atomic::AtomicBool>,
     posts: Arc<std::sync::atomic::AtomicUsize>,
+    targets: Arc<std::sync::Mutex<Vec<String>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -2125,10 +2124,13 @@ impl RawHost {
         let listener = UnixListener::bind(&socket).unwrap();
         let healthy = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (state, counted, id) = (healthy.clone(), posts.clone(), id.to_string());
+        let recorded = targets.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let (state, counted, id) = (state.clone(), counted.clone(), id.clone());
+                let recorded = recorded.clone();
                 tokio::spawn(async move {
                     let mut buffer = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -2165,8 +2167,10 @@ impl RawHost {
                     }
                     let mut words = head.split_whitespace();
                     let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                    let target = path.to_string();
                     let path = path.split('?').next().unwrap_or("");
                     if path == on {
+                        recorded.lock().unwrap().push(target.clone());
                         if method == "POST" {
                             counted.fetch_add(1, Ordering::SeqCst);
                         }
@@ -2181,6 +2185,17 @@ impl RawHost {
                                     .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{")
                                     .await;
                                 tokio::time::sleep(Duration::from_secs(600)).await;
+                                return;
+                            }
+                            Misbehave::Late => {
+                                tokio::time::sleep(Duration::from_millis(1500)).await;
+                                let asked = target.contains("dryRun=true");
+                                let _ = stream.write_all(prune_reply(asked, 7).as_bytes()).await;
+                                return;
+                            }
+                            Misbehave::Contrary => {
+                                let asked = target.contains("dryRun=true");
+                                let _ = stream.write_all(prune_reply(!asked, 0).as_bytes()).await;
                                 return;
                             }
                         }
@@ -2213,6 +2228,7 @@ impl RawHost {
             socket,
             healthy,
             posts,
+            targets,
             _dir: dir,
         }
     }
@@ -3448,4 +3464,346 @@ async fn a_code_from_stdin_or_a_file_pairs_and_repairs_as_the_argument_does() {
         "repair kept the old client key"
     );
     assert!(issued(&record).describe().contains("CN=renamed "));
+}
+
+const PRUNE: &str = "/v1/sandboxes/prune-stopped";
+
+fn pruned_ids(body: &Value) -> Vec<String> {
+    body["sandboxes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body}"))
+        .iter()
+        .map(|sandbox| sandbox["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn failed(body: &Value, host_id: &str) -> Value {
+    body["failedHosts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body}"))
+        .iter()
+        .find(|entry| entry["hostId"] == host_id)
+        .cloned()
+        .unwrap_or_else(|| panic!("{host_id} is not in failedHosts: {body}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fleet_prunes_through_each_hosts_own_prune() {
+    let first = TestHost::new(1, &[("zone", "a")]).await;
+    let second = TestHost::new(1, &[("zone", "b")]).await;
+    let mut fleet = TestFleet::new(&[first.new_host(None), second.new_host(None)]).await;
+    let mut ids: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for zone in ["a", "a", "b"] {
+        let (status, _, created) = fleet
+            .call(
+                "POST",
+                "/v1/sandboxes",
+                json!({"image": "default", "placement": {"zone": zone}}),
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        ids.entry(zone)
+            .or_default()
+            .push(created["id"].as_str().unwrap().to_string());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let on_first = format!("{PRUNE}?olderThanMs=0&dryRun=true&host={}", first.id);
+    let (status, _, dry) = fleet.call("POST", &on_first, Value::Null).await;
+    assert_eq!(status, 200, "{dry}");
+    assert_eq!(dry["dryRun"], true);
+    assert_eq!(pruned_ids(&dry), ids["a"]);
+    assert_eq!(
+        dry["hosts"],
+        json!([{"hostId": first.id, "freedBytes": dry["freedBytes"]}])
+    );
+    assert_eq!((first.sandboxes(), second.sandboxes()), (2, 1));
+    let recent = format!("{PRUNE}?olderThanMs=3600000&host={}", first.id);
+    let (status, _, kept) = fleet.call("POST", &recent, Value::Null).await;
+    assert_eq!(status, 200, "{kept}");
+    assert!(pruned_ids(&kept).is_empty(), "{kept}");
+    let (status, _, pruned) = fleet
+        .call(
+            "POST",
+            &format!("{PRUNE}?olderThanMs=0&host={}", first.id),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{pruned}");
+    assert_eq!(pruned["dryRun"], false);
+    assert_eq!(pruned_ids(&pruned), ids["a"]);
+    assert_eq!(pruned["freedBytes"], dry["freedBytes"]);
+    assert_eq!((first.sandboxes(), second.sandboxes()), (0, 1));
+    let (status, _, every) = fleet
+        .call("POST", &format!("{PRUNE}?olderThanMs=0"), Value::Null)
+        .await;
+    assert_eq!(status, 200, "{every}");
+    assert_eq!(pruned_ids(&every), ids["b"]);
+    let mut reported: Vec<String> = every["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|host| host["hostId"].as_str().unwrap().to_string())
+        .collect();
+    reported.sort();
+    let mut expected = vec![first.id.clone(), second.id.clone()];
+    expected.sort();
+    assert_eq!(reported, expected);
+    assert!(every.get("failedHosts").is_none(), "{every}");
+    assert_eq!(second.sandboxes(), 0);
+    for (query, why) in [
+        (String::new(), "olderThanMs is required"),
+        ("?olderThanMs=soon".into(), "olderThanMs is a number"),
+        ("?olderThanMs=0&dryRun=maybe".into(), "dryRun is a boolean"),
+        (
+            "?olderThanMs=0&host=nowhere".into(),
+            "the host is in the fleet",
+        ),
+    ] {
+        let (status, _, body) = fleet
+            .call("POST", &format!("{PRUNE}{query}"), Value::Null)
+            .await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (400, Some("invalid_request")),
+            "{why}: {body}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_full_create_names_the_hosts_to_prune() {
+    let short = TestHost::tuned(&[], |config| {
+        config.max_running = 8;
+        config.min_free_disk_bytes = u64::MAX >> 1;
+    })
+    .await;
+    let mut fleet = TestFleet::new(&[short.new_host(None)]).await;
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "start": true, "network": {"mode": "blocked"}}),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (507, Some("disk_full")),
+        "{body}"
+    );
+    assert_eq!(body["diskFullHosts"], json!([short.id]));
+    let host = body["diskFullHosts"][0].as_str().unwrap();
+    let (status, _, pruned) = fleet
+        .call(
+            "POST",
+            &format!("{PRUNE}?olderThanMs=0&host={host}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{pruned}");
+    assert_eq!(pruned["hosts"][0]["hostId"], short.id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pruning_every_host_reports_the_hosts_that_did_not() {
+    let hung = RawHost::new("hung", Misbehave::Hang, PRUNE).await;
+    let dropped = RawHost::new("dropped", Misbehave::ReadAndDrop, PRUNE).await;
+    let late = RawHost::new("late", Misbehave::Late, PRUNE).await;
+    let contrary = RawHost::new("contrary", Misbehave::Contrary, PRUNE).await;
+    let (older_socket, _older_dir) = fake_host(
+        Some(json!({
+            "hostId": "older", "version": super::health::VERSION,
+            "images": [{"name": "default"}], "labels": {}, "draining": false
+        })),
+        503,
+    )
+    .await;
+    let older = NewHost {
+        host_id: "older".into(),
+        url: format!("unix://{}", older_socket.display()),
+        preview_url: None,
+        labels: BTreeMap::new(),
+        credentials: Credentials {
+            token: "t".into(),
+            ..Credentials::default()
+        },
+    };
+    let kept = TestHost::new(1, &[("zone", "k")]).await;
+    let gone = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[
+        hung.new_host("hung"),
+        dropped.new_host("dropped"),
+        late.new_host("late"),
+        contrary.new_host("contrary"),
+        older,
+        kept.new_host(None),
+        gone.new_host(None),
+    ])
+    .await;
+    gone.stop();
+    let (status, _, kept_id) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "placement": {"zone": "k"}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{kept_id}");
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        fleet.call("POST", &format!("{PRUNE}?olderThanMs=0"), Value::Null),
+    )
+    .await
+    .expect("a hung host holds the prune past the read timeout");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(pruned_ids(&body), [kept_id["id"].as_str().unwrap()]);
+    assert_eq!(body["hosts"][0]["hostId"], kept.id);
+    assert_eq!(body["hosts"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(failed(&body, "hung")["mayHavePruned"], true);
+    assert_eq!(failed(&body, "dropped")["mayHavePruned"], true);
+    assert_eq!(failed(&body, "late")["mayHavePruned"], true);
+    assert_eq!(
+        failed(&body, "contrary")["mayHavePruned"],
+        true,
+        "a host that answered a dry run to a real prune is not trusted"
+    );
+    assert!(
+        failed(&body, "dropped")["message"]
+            .as_str()
+            .unwrap()
+            .contains("GET /v1/events"),
+        "{body}"
+    );
+    assert!(failed(&body, "older").get("mayHavePruned").is_none());
+    assert_eq!(failed(&body, "older")["status"], 404);
+    assert!(failed(&body, &gone.id).get("mayHavePruned").is_none());
+    assert_eq!(kept.sandboxes(), 0);
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        fleet.call(
+            "POST",
+            &format!("{PRUNE}?olderThanMs=0&dryRun=true"),
+            Value::Null,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "{body}");
+    for host_id in ["hung", "dropped", "late", "contrary"] {
+        assert!(
+            failed(&body, host_id).get("mayHavePruned").is_none(),
+            "a dry run deletes nothing: {body}"
+        );
+    }
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            &format!("{PRUNE}?olderThanMs=0&host=late"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        status, 200,
+        "one host's prune waits past the read timeout: {body}"
+    );
+    assert_eq!(body["freedBytes"], 7);
+    let targets = late.targets.lock().unwrap().clone();
+    assert_eq!(
+        targets.last().map(String::as_str),
+        Some("/v1/sandboxes/prune-stopped?olderThanMs=0")
+    );
+    assert!(
+        targets.iter().all(|target| !target.contains("host=")),
+        "the fleet forwarded its host parameter: {targets:?}"
+    );
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            &format!("{PRUNE}?olderThanMs=0&host=dropped"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (
+            status,
+            body["error"].as_str(),
+            body["mayHavePruned"].as_bool()
+        ),
+        (503, Some("host_unavailable"), Some(true)),
+        "{body}"
+    );
+    assert!(
+        body["message"].as_str().unwrap().contains("GET /v1/events"),
+        "{body}"
+    );
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            &format!("{PRUNE}?olderThanMs=0&dryRun=true&host=contrary"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable")),
+        "{body}"
+    );
+    assert!(body.get("mayHavePruned").is_none(), "{body}");
+    fleet.poll().await;
+    fleet.poll().await;
+    assert_eq!(
+        fleet
+            .fleet
+            .registry
+            .host(&gone.id)
+            .unwrap()
+            .state(fleet.fleet.unhealthy_after),
+        super::health::State::Unhealthy
+    );
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            &format!("{PRUNE}?olderThanMs=0&host={}", gone.id),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable")),
+        "{body}"
+    );
+    assert!(body.get("mayHavePruned").is_none(), "{body}");
+    let (status, _, body) = fleet
+        .call(
+            "POST",
+            &format!("{PRUNE}?olderThanMs=0&host=older"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (404, Some("not_found")),
+        "an older host's own answer is relayed: {body}"
+    );
+    let mut lost = TestFleet::new(&[dropped.new_host("dropped")]).await;
+    let (status, _, body) = lost
+        .call("POST", &format!("{PRUNE}?olderThanMs=0"), Value::Null)
+        .await;
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("may have pruned"),
+        "{body}"
+    );
+    let mut lone = TestFleet::new(&[gone.new_host(None)]).await;
+    let (status, _, body) = lone
+        .call("POST", &format!("{PRUNE}?olderThanMs=0"), Value::Null)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable")),
+        "no host pruned: {body}"
+    );
+    assert!(failed(&body, &gone.id)["message"].is_string());
 }
