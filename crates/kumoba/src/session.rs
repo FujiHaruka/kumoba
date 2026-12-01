@@ -682,9 +682,17 @@ impl Sandbox {
             self.manifest.config = previous;
             return Err(error);
         }
-        if let Err(error) = self.bindings.replace(bindings.clone()) {
-            self.force_stop().await?;
-            self.bindings = crate::secrets::LiveBindings::new(bindings);
+        if let Err(error) = self.bindings.replace(bindings) {
+            self.manifest.config = previous;
+            let restored = save_manifest(&self.directory, &self.manifest);
+            let stopped = self.force_stop().await;
+            self.bindings = crate::secrets::LiveBindings::new(self.manifest.config.secrets.clone());
+            if let Err(restore) = restored {
+                return Err(Error::OutcomeUnknown(format!(
+                    "{error}; restoring the sandbox manifest failed too: {restore}"
+                )));
+            }
+            stopped?;
             return Err(error);
         }
         Ok(())
@@ -1268,6 +1276,66 @@ mod tests {
         assert_eq!(saved_network(&sandbox), Network::Disabled);
         sandbox.phase = Phase::Stopped;
         broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_binding_swap_that_fails_leaves_the_saved_secrets_as_they_were() {
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"image").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let policy = HttpConnectPolicy::allowlist(["api.example.com"]).unwrap();
+        let store = crate::SecretStore::new();
+        let scope = |name: &str| {
+            store
+                .create(
+                    name,
+                    crate::SecretValue::new(format!("{name}-value-1234")).unwrap(),
+                    policy.clone(),
+                )
+                .unwrap()
+                .id
+        };
+        let (first, second) = (scope("first"), scope("second"));
+        let mut runtime_config =
+            crate::RuntimeConfig::new(&exe, &exe, &exe, state.path().join("state"));
+        runtime_config.secret_store = Some(store.clone());
+        let runtime = crate::Runtime::open(runtime_config).await.unwrap();
+        let mut config = crate::SandboxConfig::new(&image);
+        config.network = Network::HttpConnect(policy.clone());
+        config.secrets = [("TOKEN".to_string(), first)].into();
+        let mut sandbox = runtime.create(config).await.unwrap();
+        sandbox.bindings.poison();
+        assert!(
+            sandbox
+                .update_secret_bindings([("TOKEN".to_string(), second)].into())
+                .await
+                .is_err()
+        );
+        let manifest: Manifest =
+            serde_json::from_reader(File::open(sandbox.directory.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest.config.secrets,
+            [("TOKEN".to_string(), first)].into()
+        );
+        assert_eq!(
+            sandbox.config().secrets,
+            [("TOKEN".to_string(), first)].into()
+        );
+        let session = crate::secrets::SecretSession::new(store.clone(), sandbox.bindings.clone());
+        assert_eq!(
+            session
+                .environment()
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            ["TOKEN"]
+        );
+        sandbox
+            .update_secret_bindings([("TOKEN".to_string(), second)].into())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

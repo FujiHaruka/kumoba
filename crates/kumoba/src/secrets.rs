@@ -423,6 +423,16 @@ impl LiveBindings {
         Self(Arc::new(RwLock::new(bindings)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn poison(&self) {
+        let bindings = self.0.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = bindings.write();
+            panic!("poison the bindings");
+        })
+        .join();
+    }
+
     pub(crate) fn replace(&self, bindings: BTreeMap<String, SecretId>) -> Result<()> {
         validate_names(&bindings)?;
         *self.0.write().map_err(|_| poisoned())? = bindings;
