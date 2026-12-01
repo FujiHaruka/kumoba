@@ -8,13 +8,15 @@ sudo apt-get install -y -qq --no-install-recommends e2fsprogs patch curl build-e
 rustup toolchain install 1.99.0 --profile minimal >/dev/null
 bash scripts/build-libkrun-closefix.sh patched
 case "$image_arch" in
-  x86_64) fw_asset=libkrunfw-x86_64.tgz; fw_digest=016c32ddb2a28aa300382cab33352d63a41a901eb36ee8d1ca24b389791c8b91; fw_dir=x86_64-linux-gnu ;;
-  arm64) fw_asset=libkrunfw-aarch64.tgz; fw_digest=dea7905a167eee17d482200ea2fe15871aceb293b0674ac825ed7ae69759399f; fw_dir=aarch64-linux-gnu ;;
+  x86_64) fw_asset=libkrunfw-x86_64.tgz; fw_digest=25a5554137dcc11dd71246627264f67539154ee783aa8450acfa79139e802e64; fw_dir=x86_64-linux-gnu ;;
+  arm64) fw_asset=libkrunfw-aarch64.tgz; fw_digest=c031d9b582b766b921701e2427c0feb318e63c38207796ef196b613f311de98e; fw_dir=aarch64-linux-gnu ;;
 esac
+fw_version=5.6.4
+fw_archive=".local/downloads/libkrunfw-$fw_version-${fw_asset#libkrunfw-}"
 mkdir -p .local/downloads .local/libkrunfw
-[[ -f ".local/downloads/$fw_asset" ]] || curl --fail --location --retry 2 "https://github.com/containers/libkrunfw/releases/download/v5.6.2/$fw_asset" -o ".local/downloads/$fw_asset"
-printf '%s  %s\n' "$fw_digest" ".local/downloads/$fw_asset" | verify_sha256
-tar -xzf ".local/downloads/$fw_asset" -C .local/libkrunfw
+[[ -f "$fw_archive" ]] || curl --fail --location --retry 2 "https://github.com/containers/libkrunfw/releases/download/v$fw_version/$fw_asset" -o "$fw_archive"
+printf '%s  %s\n' "$fw_digest" "$fw_archive" | verify_sha256
+tar -xzf "$fw_archive" -C .local/libkrunfw
 printf 'export KUMOBAD_LIBKRUN=%s\nexport KUMOBAD_LIBKRUNFW=%s\n' \
   "$PWD/.local/libkrun-closefix/patched/libkrun.so.1" \
   "$PWD/.local/libkrunfw/lib/$fw_dir/libkrunfw.so.5" > .local/linux-host.env
