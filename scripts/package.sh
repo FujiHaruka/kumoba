@@ -31,7 +31,7 @@ if [[ "$host_os" == linux ]]; then
   install -m 0644 "$KUMOBAD_LIBKRUN" "$stage/lib/libkrun.so.1"
   install -m 0644 "$KUMOBAD_LIBKRUNFW" "$stage/lib/libkrunfw.so.5"
   tar -xzf .local/libkrun-closefix/source.tar.gz --wildcards --strip-components=1 -O '*/LICENSE' > "$stage/licenses/libkrun-LICENSE"
-  cp patches/libkrun-1.19.6/*.patch "$stage/licenses/"
+  cp patches/libkrun-1.19.8/*.patch "$stage/licenses/"
 fi
 if [[ -n "$image" ]]; then
   mkdir -p "$stage/images"

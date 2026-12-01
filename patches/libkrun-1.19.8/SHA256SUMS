@@ -1,0 +1,2 @@
+4d1fe7c45a8652f45e3d80af4a82d9a1505fe5c3dd18141249dad1c32feb2ee2  patches/libkrun-1.19.8/0001-close-regressions.patch
+922edbc477ed26d13aeab39aa7048e3f77bdb7e87aa11ee945d2bd178794b90e  patches/libkrun-1.19.8/0002-drain-before-reset.patch

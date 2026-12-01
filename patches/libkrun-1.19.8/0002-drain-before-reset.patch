@@ -1,0 +1,32 @@
+--- a/src/devices/src/virtio/vsock/unix.rs
++++ b/src/devices/src/virtio/vsock/unix.rs
+@@ -255,7 +255,28 @@
+         let mut wait_credit = false;
+         let mut queue = self.queue.lock().unwrap();
+ 
+-        while let Some(head) = queue.pop(&self.mem) {
++        loop {
++            let mut byte = [0u8; 1];
++            match recv(
++                self.fd.as_raw_fd(),
++                &mut byte,
++                MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
++            ) {
++                Ok(0) => {
++                    self.status = ProxyStatus::Closed;
++                    break;
++                }
++                Ok(_) => {}
++                Err(Errno::EAGAIN) => break,
++                Err(Errno::EINTR) => continue,
++                Err(_) => {
++                    self.status = ProxyStatus::Closed;
++                    break;
++                }
++            }
++            let Some(head) = queue.pop(&self.mem) else {
++                break;
++            };
+             let len = match VsockPacket::from_rx_virtq_head(&head) {
+                 Ok(mut pkt) => match self.recv_to_pkt(&mut pkt) {
+                     RecvPkt::WaitForCredit => {

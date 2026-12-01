@@ -73,7 +73,7 @@ fn find_library(variable: &str, candidates: Vec<PathBuf>) -> Result<PathBuf> {
             "{variable} must name an existing trusted library file"
         )));
     }
-    candidates.into_iter().find(|p|p.is_file()).ok_or_else(||Error::InvalidInput(format!("required host library not found; install libkrun 1.19.6/libkrunfw 5.6.2 or set {variable}")))
+    candidates.into_iter().find(|p|p.is_file()).ok_or_else(||Error::InvalidInput(format!("required host library not found; install libkrun 1.19.8/libkrunfw 5.6.4 or set {variable}")))
 }
 fn beside_executable(mut candidates: Vec<PathBuf>, names: &[&str]) -> Vec<PathBuf> {
     let bundled = std::env::current_exe().ok().and_then(|exe| {
