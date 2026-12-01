@@ -30,6 +30,11 @@ export type SandboxInfo = {
   startedAt?: Date;
   /** When it last stopped, only while it is stopped. kumobad keeps it across restarts. */
   stoppedAt?: Date;
+  /**
+   * When its network policy last changed, the `at` of that change's `network_changed` event.
+   * Absent until the first change, and from kumobad 0.12 and earlier.
+   */
+  networkChangedAt?: Date;
   lastActivityAt: Date;
   /**
    * Operations open in the sandbox now: commands, shells, file transfers and preview or
@@ -370,13 +375,15 @@ export type SandboxEventType =
   | "deleted"
   | "dropped"
   | "secrets_dropped"
+  | "network_changed"
   | (string & {});
 
 /** One change in a sandbox's life, as kumobad recorded it. */
 export type SandboxEvent = {
   /**
-   * `created`, `started` (finished booting), `stopped` or `deleted`, or `secrets_dropped`
-   * when an update with `dropUnreachableSecrets` removed secrets, named in `secrets`.
+   * `created`, `started` (finished booting), `stopped` or `deleted`, `network_changed` when
+   * its network policy changed, or `secrets_dropped` when an update with
+   * `dropUnreachableSecrets` removed secrets, named in `secrets`.
    * `dropped` is a marker, not a change: `dropped` says how many events for this sandbox
    * kumobad could not write.
    */
@@ -396,6 +403,16 @@ export type SandboxEvent = {
   dropped?: number;
   /** Names of the secrets removed, only on `secrets_dropped`. */
   secrets?: string[];
+  /** The network mode before the change, only on `network_changed`. */
+  previousMode?: NetworkMode | (string & {});
+  /** The network mode after the change, only on `network_changed`; it can equal `previousMode`. */
+  mode?: NetworkMode | (string & {});
+  /**
+   * Only on `network_changed`: true when the change closed established connections the new
+   * policy no longer allows, each with a `revoked` access log entry. Always false for a
+   * stopped sandbox.
+   */
+  revoked?: boolean;
 };
 
 export type EventsOptions = CallOptions & {

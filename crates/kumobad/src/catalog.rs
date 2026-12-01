@@ -482,7 +482,7 @@ pub static SPECS: &[Spec] = &[
     Spec {
         operation: Operation::Events,
         name: "events",
-        summary: "Show sandboxes being created, started, stopped and deleted, oldest first; pass nextCursor to read on from where the last page ended",
+        summary: "Show sandboxes being created, started, stopped and deleted, and changes to their network and secrets, oldest first; pass nextCursor to read on from where the last page ended",
         method: Method::GET,
         path: "/v1/events",
         query: &[

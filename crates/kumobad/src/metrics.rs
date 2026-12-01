@@ -141,7 +141,8 @@ impl Metrics {
                     .position(|known| *known == reason)
                     .expect("every stop reason is listed")]
             }
-            (EventKind::Stopped, None) | (EventKind::Dropped | EventKind::SecretsDropped, _) => {
+            (EventKind::Stopped, None)
+            | (EventKind::Dropped | EventKind::SecretsDropped | EventKind::NetworkChanged, _) => {
                 return;
             }
         };
