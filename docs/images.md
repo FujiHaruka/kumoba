@@ -44,7 +44,7 @@ If you already maintain a container image for your sandboxes, turn it into a kum
 scripts/build-image.sh --from ghcr.io/acme/sandbox:1.4 acme   # → .local/images/acme.raw
 ```
 
-The script adds `kumoba-guest`, `kumoba-view` and the `kumoba-desktop` helper to `/usr/local/bin` on top of that image, for the host's architecture, and writes the result like any other image. The reference can be any image Docker can pull, or one in the local image store. The rules above still apply: the image needs `/bin/sh`, and the desktop packages for `sandbox.desktop`. Only the filesystem is used: `kumoba-guest` is the VM's init, so the image's `ENTRYPOINT`, `CMD`, `USER` and `ENV` don't apply.
+The script adds `kumoba-guest`, `kumoba-view` and the `kumoba-desktop` helper to `/usr/local/bin` on top of that image, for the host's architecture, and writes the result like any other image. The reference can be any image Docker can pull, or, with Docker's default builder, one in the local image store. The rules above still apply: the image needs `/bin/sh`, and the desktop packages for `sandbox.desktop`. Only the filesystem is used: `kumoba-guest` is the VM's init, so the image's `ENTRYPOINT`, `CMD`, `USER` and `ENV` don't apply.
 
 ## Sizing
 
