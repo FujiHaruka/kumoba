@@ -527,10 +527,15 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             if body.wait_ms > 0 {
                 return Err(ApiError::bad_request("waitMs needs start"));
             }
-            let summary = detached(service, |service| async move {
-                service.create(body, false).await
-            })
-            .await?;
+            let (reply, response) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Err(Ok(summary)) = reply.send(service.create(body, false).await) {
+                    discard(&service, &summary.meta.id, false).await;
+                }
+            });
+            let summary = response
+                .await
+                .map_err(|error| ApiError::Io(std::io::Error::other(error)))??;
             Ok(json_response(200, serde_json::to_value(summary).unwrap()))
         }
         Operation::List => {
@@ -3138,14 +3143,14 @@ mod tests {
             .unwrap()
             .events
             .into_iter()
-            .filter(|event| event.kind == crate::events::EventKind::Deleted)
-            .map(|event| {
-                assert_eq!(
-                    serde_json::to_value(&event).unwrap()["reason"],
-                    "disk_pressure"
-                );
-                event.sandbox_id
+            .filter(|event| {
+                event.kind == crate::events::EventKind::Deleted
+                    && event.reason
+                        == Some(crate::events::Reason::Delete(
+                            crate::events::DeleteReason::DiskPressure,
+                        ))
             })
+            .map(|event| event.sandbox_id)
             .collect()
     }
 
@@ -3246,12 +3251,158 @@ mod tests {
             crate::testing::DISK_FLOOR - 1,
             std::sync::atomic::Ordering::SeqCst,
         );
-        let (status, body) = create_blocked(&mut sender).await;
-        assert_eq!((status, body["error"].as_str()), (507, Some("disk_full")));
+        for _ in 0..4 {
+            let (status, body) = create_blocked(&mut sender).await;
+            assert_eq!((status, body["error"].as_str()), (507, Some("disk_full")));
+        }
         assert_eq!(disk_pressure_deletes(&service).await, [stopped[0].clone()]);
         let mut kept = vec![stopped[1].clone(), stopped[2].clone()];
         kept.sort();
         assert_eq!(sandbox_dirs(&daemon), kept);
+    }
+
+    async fn fixed_free_disk(
+        daemon: &crate::testing::Daemon,
+    ) -> (
+        Arc<crate::service::Service>,
+        Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX >> 1));
+        let measured = free.clone();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_secs(60), |config| {
+                config.min_free_disk_bytes = crate::testing::DISK_FLOOR;
+                config.disk_probe = kumoba::DiskProbe::new(move |_| {
+                    Ok(kumoba::DiskSpace {
+                        free_bytes: measured.load(std::sync::atomic::Ordering::SeqCst),
+                        total_bytes: u64::MAX >> 1,
+                    })
+                });
+            })
+            .await;
+        (
+            daemon.service_pruning_on_disk_pressure(runtime, 0).await,
+            free,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn space_freed_elsewhere_during_a_delete_does_not_keep_the_pruning_going() {
+        let daemon = crate::testing::Daemon::new();
+        let (service, free) = fixed_free_disk(&daemon).await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let mut stopped = Vec::new();
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let (status, created) = create_blocked(&mut sender).await;
+            assert_eq!(status, 200, "{created}");
+            stopped.push(created["id"].as_str().unwrap().to_string());
+        }
+        let (_, _, capacity) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
+        let size = capacity["disk"]["stoppedSandboxBytes"].as_u64().unwrap() / 4;
+        let ordering = std::sync::atomic::Ordering::SeqCst;
+        free.store(crate::testing::DISK_FLOOR - 3 * size, ordering);
+        let gate = service.delete_gate.write().await;
+        let creating = {
+            let service = service.clone();
+            tokio::spawn(async move {
+                service
+                    .create(
+                        serde_json::from_str(r#"{"image":"default","network":{"mode":"blocked"}}"#)
+                            .unwrap(),
+                        false,
+                    )
+                    .await
+            })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while sandbox_dirs(&daemon).contains(&stopped[0]) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "nothing was deleted"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        free.fetch_add(2 * size, ordering);
+        drop(gate);
+        assert!(matches!(
+            creating.await.unwrap(),
+            Err(crate::service::ApiError::Sandbox(
+                kumoba::Error::DiskFull { .. }
+            ))
+        ));
+        assert_eq!(
+            disk_pressure_deletes(&service).await,
+            [stopped[0].clone(), stopped[1].clone()]
+        );
+        let (status, body) = create_blocked(&mut sender).await;
+        assert_eq!((status, body["error"].as_str()), (507, Some("disk_full")));
+        assert_eq!(disk_pressure_deletes(&service).await.len(), 2);
+        let mut kept = vec![stopped[2].clone(), stopped[3].clone()];
+        kept.sort();
+        assert_eq!(sandbox_dirs(&daemon), kept);
+    }
+
+    #[tokio::test]
+    async fn a_create_under_disk_pressure_skips_busy_and_locked_sandboxes() {
+        let daemon = crate::testing::Daemon::new();
+        let (service, budget) = pressured(&daemon, Some(0)).await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let mut stopped = Vec::new();
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let (status, created) = create_blocked(&mut sender).await;
+            assert_eq!(status, 200, "{created}");
+            stopped.push(created["id"].as_str().unwrap().to_string());
+        }
+        let exporting = service.export(&stopped[0]).await.unwrap();
+        let locked = service.entry(&stopped[1]).await.unwrap();
+        let held = locked.sandbox.lock().await;
+        fill_disk(&daemon, &budget);
+        let (status, created) = create_blocked(&mut sender).await;
+        assert_eq!(status, 200, "{created}");
+        assert_eq!(disk_pressure_deletes(&service).await, [stopped[2].clone()]);
+        drop((held, exporting));
+        let mut kept = vec![
+            stopped[0].clone(),
+            stopped[1].clone(),
+            created["id"].as_str().unwrap().to_string(),
+        ];
+        kept.sort();
+        assert_eq!(sandbox_dirs(&daemon), kept);
+    }
+
+    #[tokio::test]
+    async fn a_moved_sandbox_counts_its_age_under_disk_pressure_from_its_arrival() {
+        let daemon = crate::testing::Daemon::new();
+        let (runtime, budget) = daemon.runtime_with_disk_budget().await;
+        let service = daemon
+            .service_pruning_on_disk_pressure(runtime, 3_600_000)
+            .await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let (status, created) = create_blocked(&mut sender).await;
+        assert_eq!(status, 200, "{created}");
+        let old = created["id"].as_str().unwrap().to_string();
+        let stopped = crate::service::now_ms() - 2 * 3_600_000;
+        {
+            let entry = service.entry(&old).await.unwrap();
+            let mut meta = entry.meta.lock().unwrap();
+            meta.created_at_ms = stopped - 60_000;
+            meta.started_at_ms = Some(stopped - 30_000);
+            meta.stopped_at_ms = Some(stopped);
+        }
+        let (archive, _) = export_bytes(&service, &old).await;
+        let moved = service.import(&archive[..], None).await.unwrap();
+        assert_eq!(moved.meta.stopped_at_ms, Some(stopped));
+        assert!(moved.meta.imported_at_ms.is_some());
+        fill_disk(&daemon, &budget);
+        let (status, created) = create_blocked(&mut sender).await;
+        assert_eq!(status, 200, "{created}");
+        assert_eq!(disk_pressure_deletes(&service).await, [old]);
+        fill_disk(&daemon, &budget);
+        let (status, body) = create_blocked(&mut sender).await;
+        assert_eq!((status, body["error"].as_str()), (507, Some("disk_full")));
+        assert!(sandbox_dirs(&daemon).contains(&moved.meta.id));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3303,7 +3454,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_create_under_disk_pressure_finishes_after_its_client_hangs_up() {
+    async fn a_create_under_disk_pressure_that_lost_its_client_keeps_its_deletes_and_discards_the_sandbox()
+     {
         let daemon = crate::testing::Daemon::new();
         let (service, budget) = pressured(&daemon, Some(0)).await;
         let (mut sender, _connection) = connect(service.clone()).await;
@@ -3336,25 +3488,37 @@ mod tests {
         let _ = connection.await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         drop(gate);
+        let kinds = |events: Vec<crate::events::Event>| -> Vec<(crate::events::EventKind, bool)> {
+            events
+                .into_iter()
+                .map(|event| (event.kind, event.sandbox_id == old))
+                .collect()
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
+            let events = service.events_page(None, 1000).await.unwrap().events;
             let (_, _, listed) = reply(&mut sender, json_request("GET", "/v1/sandboxes", "")).await;
-            let ids: Vec<&str> = listed["sandboxes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|sandbox| sandbox["id"].as_str().unwrap())
-                .collect();
-            if ids.len() == 1 && ids[0] != old {
+            if events.len() == 4 && listed["sandboxes"] == serde_json::json!([]) {
+                use crate::events::EventKind::{Created, Deleted};
+                assert_eq!(
+                    kinds(events),
+                    [
+                        (Created, true),
+                        (Deleted, true),
+                        (Created, false),
+                        (Deleted, false)
+                    ]
+                );
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the create did not finish: {listed}"
+                "the create was not discarded"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(disk_pressure_deletes(&service).await, [old]);
+        assert!(sandbox_dirs(&daemon).is_empty());
     }
 
     #[tokio::test]

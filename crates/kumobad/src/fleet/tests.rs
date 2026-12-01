@@ -3670,6 +3670,29 @@ async fn a_full_host_that_prunes_on_disk_pressure_takes_the_create() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_create_goes_to_a_host_with_disk_room_before_one_that_would_prune() {
+    let (full, budget) = TestHost::pruning_on_disk_pressure().await;
+    let roomy = TestHost::new(1, &[]).await;
+    full.service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    full.daemon.fill_disk(&budget);
+    let mut fleet = TestFleet::new(&[full.new_host(None), roomy.new_host(None)]).await;
+    fleet.poll().await;
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    assert!(created["id"].as_str().unwrap().starts_with(&roomy.id));
+    assert_eq!(full.sandboxes(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pruning_every_host_reports_the_hosts_that_did_not() {
     let hung = RawHost::new("hung", Misbehave::Hang, PRUNE).await;
     let dropped = RawHost::new("dropped", Misbehave::ReadAndDrop, PRUNE).await;

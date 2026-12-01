@@ -353,6 +353,56 @@ impl Entry {
     }
 }
 
+struct Stale {
+    since: u64,
+    stopped: u64,
+    id: String,
+    entry: Arc<Entry>,
+}
+
+fn stopped_since(meta: &Meta) -> u64 {
+    meta.stopped_at_ms.unwrap_or(meta.created_at_ms)
+}
+
+fn settled_since(meta: &Meta) -> u64 {
+    stopped_since(meta).max(meta.imported_at_ms.unwrap_or(0))
+}
+
+const PRESSURE_BACKOFF: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Pressure {
+    sized: u64,
+    freed: u64,
+    refused: Option<(std::time::Instant, Option<u64>)>,
+}
+
+impl Pressure {
+    fn reclaimable(&self, sizes: u64) -> u128 {
+        if self.sized == 0 {
+            return u128::from(sizes);
+        }
+        u128::from(sizes) * u128::from(self.freed) / u128::from(self.sized)
+    }
+
+    fn freed(&mut self, size: u64, measured: Option<u64>) {
+        self.sized = self.sized.saturating_add(size);
+        self.freed = self
+            .freed
+            .saturating_add(measured.map_or(size, |bytes| bytes.min(size)));
+    }
+
+    fn refused_at(&mut self, free: Option<u64>) {
+        self.refused = Some((std::time::Instant::now(), free));
+    }
+
+    fn backing_off(&self, free: Option<u64>) -> bool {
+        self.refused.is_some_and(|(at, then)| {
+            at.elapsed() < PRESSURE_BACKOFF && free.zip(then).is_none_or(|(now, then)| now <= then)
+        })
+    }
+}
+
 pub struct ServiceConfig {
     pub state_dir: PathBuf,
     pub images: BTreeMap<String, PathBuf>,
@@ -431,7 +481,7 @@ pub struct Service {
     digests: crate::host::ImageDigests,
     warmer: Arc<crate::warm::Warmer>,
     drain: tokio::sync::watch::Sender<Drain>,
-    disk_pressure: Mutex<()>,
+    disk_pressure: Mutex<Pressure>,
     pub metrics: crate::metrics::Metrics,
     #[cfg(test)]
     pub copy_gate: RwLock<()>,
@@ -524,7 +574,7 @@ impl Service {
             digests,
             warmer,
             drain,
-            disk_pressure: Mutex::new(()),
+            disk_pressure: Mutex::new(Pressure::default()),
             metrics: crate::metrics::Metrics::default(),
             #[cfg(test)]
             copy_gate: RwLock::new(()),
@@ -1117,6 +1167,7 @@ impl Service {
             stopped_at_ms: None,
             ephemeral,
             moved_from: None,
+            imported_at_ms: None,
         };
         if let Err(error) = self.persist(&meta) {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -1152,8 +1203,9 @@ impl Service {
             unreachable!("archived metadata is an object");
         };
         let export = sandbox.export(host).await?;
+        let operation = entry.begin(false);
         drop(sandbox);
-        Ok((export, entry.begin(false), crate::model::stop_marker(&meta)))
+        Ok((export, operation, crate::model::stop_marker(&meta)))
     }
 
     pub async fn import<R: tokio::io::AsyncRead + Unpin>(
@@ -1217,6 +1269,7 @@ impl Service {
             stopped_at_ms,
             ephemeral: false,
             moved_from,
+            imported_at_ms: Some(now),
         };
         if let Err(error) = self.persist(&meta) {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -1879,7 +1932,7 @@ impl Service {
         })
     }
 
-    async fn stale_stopped(&self, older_than_ms: u64) -> Vec<(u64, String, Arc<Entry>)> {
+    async fn stale_stopped(&self, older_than_ms: u64, since: fn(&Meta) -> u64) -> Vec<Stale> {
         let entries: Vec<(String, Arc<Entry>)> = self
             .entries
             .read()
@@ -1891,32 +1944,37 @@ impl Service {
         let mut stale = Vec::new();
         for (id, entry) in entries {
             let meta = entry.meta();
-            let since = meta.stopped_at_ms.unwrap_or(meta.created_at_ms);
+            let counted_from = since(&meta);
             if meta.ephemeral
                 || meta.running()
-                || now.saturating_sub(since) < older_than_ms
+                || now.saturating_sub(counted_from) < older_than_ms
                 || !matches!(self.try_observe(&entry), Ok(Some(State::Stopped)))
             {
                 continue;
             }
-            stale.push((since, id, entry));
+            stale.push(Stale {
+                since: counted_from,
+                stopped: stopped_since(&meta),
+                id,
+                entry,
+            });
         }
-        stale.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        stale.sort_by(|left, right| {
+            left.since
+                .cmp(&right.since)
+                .then_with(|| left.id.cmp(&right.id))
+        });
         stale
     }
 
     async fn delete_stale(
         &self,
-        id: &str,
-        entry: &Entry,
-        since: u64,
+        stale: &Stale,
         reason: Option<DeleteReason>,
     ) -> Option<ApiResult<()>> {
-        self.delete_if_stopped(id, entry, reason, |entry| {
+        self.delete_if_stopped(&stale.id, &stale.entry, reason, |entry| {
             let meta = entry.meta();
-            !meta.ephemeral
-                && !meta.running()
-                && meta.stopped_at_ms.unwrap_or(meta.created_at_ms) == since
+            !meta.ephemeral && !meta.running() && stopped_since(&meta) == stale.stopped
         })
         .await
     }
@@ -1928,14 +1986,14 @@ impl Service {
             sandboxes: Vec::new(),
             freed_bytes: 0,
         };
-        for (since, id, entry) in self.stale_stopped(older_than_ms).await {
-            let meta = entry.meta();
-            let bytes = entry.stopped_disk_bytes.load(Ordering::SeqCst);
+        for stale in self.stale_stopped(older_than_ms, stopped_since).await {
+            let meta = stale.entry.meta();
+            let bytes = stale.entry.stopped_disk_bytes.load(Ordering::SeqCst);
             if !dry_run {
-                match self.delete_stale(&id, &entry, since, None).await {
-                    Some(Ok(())) => log("pruned", &id, None),
+                match self.delete_stale(&stale, None).await {
+                    Some(Ok(())) => log("pruned", &stale.id, None),
                     Some(Err(error)) => {
-                        log("prune_failed", &id, Some(error));
+                        log("prune_failed", &stale.id, Some(error));
                         continue;
                     }
                     None => continue,
@@ -1943,7 +2001,7 @@ impl Service {
             }
             pruned.freed_bytes += bytes;
             pruned.sandboxes.push(PrunedSandbox {
-                id,
+                id: stale.id,
                 created_at_ms: meta.created_at_ms,
                 stopped_at_ms: meta.stopped_at_ms,
                 bytes,
@@ -1969,9 +2027,13 @@ impl Service {
         if !matches!(first, Err(kumoba::Error::DiskFull { .. })) {
             return Ok(first?);
         }
-        let _pressure = self.disk_pressure.lock().await;
-        let mut stale = self.stale_stopped(older_than_ms).await.into_iter();
-        let (mut sized, mut freed) = (0u64, 0u64);
+        let mut pressure = self.disk_pressure.lock().await;
+        let mut stale = self
+            .stale_stopped(older_than_ms, settled_since)
+            .await
+            .into_iter();
+        let mut pruned = false;
+        let mut poor = false;
         loop {
             let (refused, short) = match self.copy_disk(&config).await {
                 Err(
@@ -1988,52 +2050,62 @@ impl Service {
                 ),
                 created => return Ok(created?),
             };
+            let free = self.free_bytes();
+            if poor || (!pruned && pressure.backing_off(free)) {
+                if pruned {
+                    pressure.refused_at(free);
+                }
+                return Err(refused.into());
+            }
             loop {
                 let sizes: u64 = stale
                     .as_slice()
                     .iter()
-                    .map(|(_, _, entry)| entry.stopped_disk_bytes.load(Ordering::SeqCst))
+                    .map(|stale| stale.entry.stopped_disk_bytes.load(Ordering::SeqCst))
                     .sum();
-                let reclaimable = if sized == 0 {
-                    u128::from(sizes)
-                } else {
-                    u128::from(sizes) * u128::from(freed) / u128::from(sized)
-                };
-                let Some((since, id, entry)) =
-                    stale.next().filter(|_| reclaimable >= u128::from(short))
+                let Some(candidate) = stale
+                    .next()
+                    .filter(|_| pressure.reclaimable(sizes) >= u128::from(short))
                 else {
+                    if pruned {
+                        pressure.refused_at(free);
+                    }
                     return Err(refused.into());
                 };
-                let size = entry.stopped_disk_bytes.load(Ordering::SeqCst);
-                if let Some(bytes) = self.prune_for_pressure(&id, &entry, since).await {
-                    sized = sized.saturating_add(size);
-                    freed = freed.saturating_add(bytes.unwrap_or(size));
+                let size = candidate.entry.stopped_disk_bytes.load(Ordering::SeqCst);
+                if let Some(measured) = self.prune_for_pressure(&candidate).await {
+                    pressure.freed(size, measured);
+                    pruned = true;
+                    poor = measured.is_some_and(|bytes| bytes < size / 2);
                     break;
                 }
             }
         }
     }
 
-    async fn prune_for_pressure(&self, id: &str, entry: &Entry, since: u64) -> Option<Option<u64>> {
-        let free = || self.runtime.disk_space().map(|space| space.free_bytes).ok();
-        let before = free();
+    fn free_bytes(&self) -> Option<u64> {
+        self.runtime.disk_space().map(|space| space.free_bytes).ok()
+    }
+
+    async fn prune_for_pressure(&self, stale: &Stale) -> Option<Option<u64>> {
+        let before = self.free_bytes();
         match self
-            .delete_stale(id, entry, since, Some(DeleteReason::DiskPressure))
+            .delete_stale(stale, Some(DeleteReason::DiskPressure))
             .await
         {
             Some(Ok(())) => {
                 let freed_bytes = before
-                    .zip(free())
+                    .zip(self.free_bytes())
                     .map(|(before, after)| after.saturating_sub(before));
                 crate::stderr::event(
                     Level::Info,
                     "disk_pressure_pruned",
-                    serde_json::json!({"sandboxId": id, "freedBytes": freed_bytes, "error": null}),
+                    serde_json::json!({"sandboxId": stale.id, "freedBytes": freed_bytes, "error": null}),
                 );
                 Some(freed_bytes)
             }
             Some(Err(error)) => {
-                log("disk_pressure_prune_failed", id, Some(error));
+                log("disk_pressure_prune_failed", &stale.id, Some(error));
                 None
             }
             None => None,
@@ -3072,6 +3144,7 @@ mod tests {
             stopped_at_ms: None,
             ephemeral: false,
             moved_from: None,
+            imported_at_ms: None,
         }
     }
 
