@@ -22,6 +22,7 @@ const summarySchema = z.object({
   createdAtMs: z.number(),
   startedAtMs: z.number().optional(),
   stoppedAtMs: z.number().optional(),
+  networkChangedAtMs: z.number().optional(),
   lastActivityAtMs: z.number(),
   activeOperations: z.number().optional(),
   openPreviews: z.number().optional(),
@@ -157,6 +158,9 @@ const eventSchema = z.object({
   reason: z.string().optional(),
   dropped: z.number().optional(),
   secrets: z.array(z.string()).optional(),
+  previousMode: z.string().optional(),
+  mode: z.string().optional(),
+  revoked: z.boolean().optional(),
 });
 const eventsSchema = z.object({
   events: z.array(eventSchema),
@@ -226,6 +230,7 @@ export function toInfo(summary: Summary): SandboxInfo {
     createdAtMs,
     startedAtMs,
     stoppedAtMs,
+    networkChangedAtMs,
     lastActivityAtMs,
     activeOperations,
     openPreviews,
@@ -238,6 +243,7 @@ export function toInfo(summary: Summary): SandboxInfo {
     createdAt: new Date(createdAtMs),
     ...(startedAtMs === undefined ? {} : { startedAt: new Date(startedAtMs) }),
     ...(stoppedAtMs === undefined ? {} : { stoppedAt: new Date(stoppedAtMs) }),
+    ...(networkChangedAtMs === undefined ? {} : { networkChangedAt: new Date(networkChangedAtMs) }),
     lastActivityAt: new Date(lastActivityAtMs),
   };
 }

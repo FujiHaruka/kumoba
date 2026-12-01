@@ -1027,17 +1027,20 @@ pub(crate) struct PolicySwitch {
 }
 
 impl PolicySwitch {
-    pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) {
+    pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) -> usize {
         let policy = policy.map(Arc::new);
         let mut registry = self.tunnels.registry();
         registry.switches += 1;
         let switch = registry.switches;
+        let mut revoked = 0;
         for open in registry.open.values() {
             if open.doom.borrow().is_none() && !(open.keep)(policy.as_deref()) {
                 open.doom.send_replace(Some(switch));
+                revoked += 1;
             }
         }
         self.policies.send_replace(policy);
+        revoked
     }
 
     pub(crate) fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
@@ -3928,29 +3931,35 @@ mod tests {
         let mut second = open_tunnel(&path, "93.184.216.91:443").await.unwrap();
         assert!(echoes(&mut first).await && echoes(&mut second).await);
 
-        switch.set(Some(
-            HttpConnectPolicy::allowlist(["93.184.216.91"]).unwrap(),
-        ));
+        assert_eq!(
+            switch.set(Some(
+                HttpConnectPolicy::allowlist(["93.184.216.91"]).unwrap(),
+            )),
+            1
+        );
         assert!(closed(&mut first).await);
         assert!(echoes(&mut second).await);
         assert_eq!(status(&path, "93.184.216.90:443").await, 403);
         let mut third = open_tunnel(&path, "93.184.216.91:443").await.unwrap();
         assert!(echoes(&mut third).await);
 
-        switch.set(Some(HttpConnectPolicy::public_web()));
+        assert_eq!(switch.set(Some(HttpConnectPolicy::public_web())), 2);
         assert!(closed(&mut second).await && closed(&mut third).await);
         assert_eq!(status(&path, "93.184.216.91:443").await, 403);
         let mut named = open_tunnel(&path, "web.swap.example:443").await.unwrap();
         assert!(echoes(&mut named).await);
 
-        switch.set(None);
+        assert_eq!(switch.set(None), 1);
         assert!(closed(&mut named).await);
         assert_eq!(status(&path, "web.swap.example:443").await, 403);
         assert_eq!(status(&path, "93.184.216.90:443").await, 403);
 
-        switch.set(Some(
-            HttpConnectPolicy::allowlist(["93.184.216.90"]).unwrap(),
-        ));
+        assert_eq!(
+            switch.set(Some(
+                HttpConnectPolicy::allowlist(["93.184.216.90"]).unwrap(),
+            )),
+            0
+        );
         let mut back = open_tunnel(&path, "93.184.216.90:443").await.unwrap();
         assert!(echoes(&mut back).await);
         drop(back);
@@ -4155,7 +4164,7 @@ mod tests {
             timeout(Duration::from_secs(5), switch.settled())
                 .await
                 .unwrap();
-            switch.set(Some(kept.clone()));
+            assert_eq!(switch.set(Some(kept.clone())), refused.len());
             timeout(Duration::from_secs(5), switch.settled())
                 .await
                 .unwrap();
@@ -4164,7 +4173,7 @@ mod tests {
             for client in &mut allowed {
                 assert!(echoes(client).await);
             }
-            switch.set(None);
+            assert_eq!(switch.set(None), allowed.len());
             timeout(Duration::from_secs(5), switch.settled())
                 .await
                 .unwrap();
@@ -4190,15 +4199,21 @@ mod tests {
             let mut context = Context::from_waker(std::task::Waker::noop());
             settled.as_mut().poll(&mut context).is_pending()
         };
-        switch.set(Some(
-            HttpConnectPolicy::allowlist(["second.example", "third.example"]).unwrap(),
-        ));
+        assert_eq!(
+            switch.set(Some(
+                HttpConnectPolicy::allowlist(["second.example", "third.example"]).unwrap(),
+            )),
+            1
+        );
         let mut by_first: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
-        switch.set(Some(
-            HttpConnectPolicy::allowlist(["third.example"]).unwrap(),
-        ));
+        assert_eq!(
+            switch.set(Some(
+                HttpConnectPolicy::allowlist(["third.example"]).unwrap(),
+            )),
+            1
+        );
         let mut by_second: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
-        switch.set(None);
+        assert_eq!(switch.set(None), 1);
         let mut by_third: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
         assert!(pending(&mut by_first));
         drop(first);
@@ -4209,7 +4224,7 @@ mod tests {
         assert!(pending(&mut by_third));
         drop(third);
         timeout(Duration::from_secs(1), by_third).await.unwrap();
-        switch.set(None);
+        assert_eq!(switch.set(None), 0);
         timeout(Duration::from_secs(1), switch.settled())
             .await
             .unwrap();

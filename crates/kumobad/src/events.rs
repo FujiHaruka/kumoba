@@ -1,4 +1,5 @@
 use crate::hourly::{Cursor, Durability, HourlyLog};
+use crate::model::NetworkMode;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -21,6 +22,7 @@ pub enum EventKind {
     Deleted,
     Dropped,
     SecretsDropped,
+    NetworkChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +53,12 @@ pub struct Event {
     pub dropped: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_mode: Option<NetworkMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<NetworkMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<bool>,
 }
 
 impl Event {
@@ -68,6 +76,9 @@ impl Event {
             reason: None,
             dropped: 0,
             secrets: Vec::new(),
+            previous_mode: None,
+            mode: None,
+            revoked: None,
         }
     }
 
@@ -80,6 +91,21 @@ impl Event {
         Self {
             reason: Some(reason),
             ..Self::new(EventKind::Stopped, sandbox_id, labels, at_ms)
+        }
+    }
+
+    pub fn network_changed(
+        sandbox_id: &str,
+        labels: BTreeMap<String, String>,
+        at_ms: u64,
+        modes: (NetworkMode, NetworkMode),
+        revoked: bool,
+    ) -> Self {
+        Self {
+            previous_mode: Some(modes.0),
+            mode: Some(modes.1),
+            revoked: Some(revoked),
+            ..Self::new(EventKind::NetworkChanged, sandbox_id, labels, at_ms)
         }
     }
 }
@@ -554,6 +580,54 @@ mod tests {
                 "atMs": 42,
                 "reason": "guest_exit",
             })
+        );
+        let changed = Event::network_changed(
+            "sbx",
+            BTreeMap::new(),
+            43,
+            (NetworkMode::Open, NetworkMode::Blocked),
+            false,
+        );
+        assert_eq!(
+            serde_json::to_value(&changed).unwrap(),
+            serde_json::json!({
+                "type": "network_changed",
+                "sandboxId": "sbx",
+                "labels": {},
+                "atMs": 43,
+                "previousMode": "open",
+                "mode": "blocked",
+                "revoked": false,
+            })
+        );
+    }
+
+    #[test]
+    fn a_line_of_a_type_this_version_does_not_know_is_skipped_and_read_past() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path().join("events")).unwrap();
+        created(&log, "before", HOUR_MS);
+        log.log
+            .append_in_order(
+                HOUR_MS + 1,
+                &serde_json::json!({"type": "from_a_newer_kumobad", "sandboxId": "x", "labels": {}, "atMs": 2, "mode": "sideways"}),
+            )
+            .unwrap();
+        log.record(
+            Event::new(EventKind::Started, "after", BTreeMap::new(), 3),
+            HOUR_MS + 2,
+        );
+        let first = log.page(None, 1).unwrap();
+        assert_eq!(kinds(&first), [(EventKind::Created, "before")]);
+        let rest = log.page(first.next_cursor, 10).unwrap();
+        assert_eq!(kinds(&rest), [(EventKind::Started, "after")]);
+        assert!(!rest.truncated && !rest.gap);
+        let runs = log
+            .last_runs(&HashSet::from(["x".to_string(), "after".to_string()]))
+            .unwrap();
+        assert_eq!(
+            runs,
+            HashMap::from([("after".to_string(), (EventKind::Started, 3))])
         );
     }
 }
