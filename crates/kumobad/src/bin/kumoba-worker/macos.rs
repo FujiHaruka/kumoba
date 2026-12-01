@@ -41,8 +41,10 @@ pub type Failure = Box<dyn std::error::Error>;
 pub const LIMIT_EXIT: i32 = 75;
 const VM_LIMIT_CODE: isize = 6;
 const MAX_BRIDGES: usize = 128;
+const MAX_EGRESS_BRIDGES: usize = 64;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 static BRIDGES: AtomicUsize = AtomicUsize::new(0);
+static EGRESS_BRIDGES: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Serialize, Deserialize)]
 pub struct Machine {
@@ -235,7 +237,7 @@ define_class!(
             let Ok(guest) = duplicate(unsafe { connection.fileDescriptor() }) else {
                 return Bool::NO;
             };
-            let accepted = bridge(move || {
+            let accepted = bridge(&EGRESS_BRIDGES, MAX_EGRESS_BRIDGES, move || {
                 if let Ok(host) = UnixStream::connect(&egress) {
                     splice(guest, OwnedFd::from(host));
                 }
@@ -269,17 +271,17 @@ fn duplicate(fd: i32) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
-fn bridge(work: impl FnOnce() + Send + 'static) -> bool {
-    if BRIDGES.fetch_add(1, Ordering::AcqRel) >= MAX_BRIDGES {
-        BRIDGES.fetch_sub(1, Ordering::AcqRel);
+fn bridge(count: &'static AtomicUsize, limit: usize, work: impl FnOnce() + Send + 'static) -> bool {
+    if count.fetch_add(1, Ordering::AcqRel) >= limit {
+        count.fetch_sub(1, Ordering::AcqRel);
         return false;
     }
     let spawned = std::thread::Builder::new().spawn(move || {
         work();
-        BRIDGES.fetch_sub(1, Ordering::AcqRel);
+        count.fetch_sub(1, Ordering::AcqRel);
     });
     if spawned.is_err() {
-        BRIDGES.fetch_sub(1, Ordering::AcqRel);
+        count.fetch_sub(1, Ordering::AcqRel);
     }
     spawned.is_ok()
 }
@@ -465,7 +467,7 @@ pub fn serve_agent(vm: &std::sync::Arc<Vm>, socket: &Path) -> Result<(), Failure
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let vm = vm.clone();
-            bridge(move || {
+            bridge(&BRIDGES, MAX_BRIDGES, move || {
                 if let Ok(guest) = vm.connect(AGENT_PORT) {
                     splice(OwnedFd::from(stream), guest);
                 }
@@ -520,4 +522,31 @@ pub fn run(config: &WorkerConfig, directory: &Path) -> Result<(), Failure> {
         }
     });
     crate::macos_screen::run_main_loop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_bridge_cap_refuses_only_its_own_kind() {
+        static GUEST: AtomicUsize = AtomicUsize::new(0);
+        static HOST: AtomicUsize = AtomicUsize::new(0);
+        let (release, held) = mpsc::channel::<()>();
+        let held = std::sync::Arc::new(Mutex::new(held));
+        let hold = {
+            let held = held.clone();
+            move || {
+                let _ = held.lock().unwrap().recv();
+            }
+        };
+        assert!(bridge(&GUEST, 1, hold.clone()));
+        assert!(!bridge(&GUEST, 1, hold.clone()));
+        assert!(bridge(&HOST, 1, || {}));
+        release.send(()).unwrap();
+        while GUEST.load(Ordering::Acquire) != 0 || HOST.load(Ordering::Acquire) != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(bridge(&GUEST, 1, || {}));
+    }
 }

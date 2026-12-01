@@ -52,12 +52,13 @@ async fn hold_open(mut stream: tokio::net::UnixStream) {
     while matches!(stream.read(&mut rest).await, Ok(count) if count > 0) {}
 }
 
-async fn serve_guest(dir: PathBuf) {
+async fn serve_guest(dir: PathBuf, bundle: PathBuf) {
     let Ok(listener) = tokio::net::UnixListener::bind(dir.join("agent.sock")) else {
         return;
     };
     while let Ok((mut stream, _)) = listener.accept().await {
         let dir = dir.clone();
+        let bundle = bundle.clone();
         tokio::spawn(async move {
             while let Ok(request) = receive::<_, Request>(&mut stream).await {
                 if matches!(request, Request::Exec(_)) {
@@ -90,6 +91,11 @@ async fn serve_guest(dir: PathBuf) {
                         clock: false,
                         upload: false,
                     },
+                    Request::Read { path, .. }
+                        if path == "/etc/ssl/certs/ca-certificates.crt" && !bundle.exists() =>
+                    {
+                        Response::Ok
+                    }
                     Request::Shutdown => {
                         end(&dir, 0);
                         Response::Ok
@@ -113,6 +119,12 @@ impl Daemon {
 
     pub fn with_guest() -> Self {
         Self::with_worker(true, booting_worker)
+    }
+
+    pub fn with_trusting_guest() -> Self {
+        let daemon = Self::with_guest();
+        std::fs::write(daemon.root.path().join("ca-bundle"), b"").unwrap();
+        daemon
     }
 
     fn with_worker(guest: bool, script: impl Fn(&Path) -> String) -> Self {
@@ -141,6 +153,7 @@ impl Daemon {
 
     fn serve_guests(&self) {
         let boots = self.root.path().join("boots");
+        let bundle = self.root.path().join("ca-bundle");
         tokio::spawn(async move {
             let mut served = 0;
             loop {
@@ -151,7 +164,7 @@ impl Daemon {
                     .collect();
                 for dir in dirs.into_iter().skip(served) {
                     served += 1;
-                    tokio::spawn(serve_guest(dir));
+                    tokio::spawn(serve_guest(dir, bundle.clone()));
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -159,7 +172,7 @@ impl Daemon {
     }
 
     pub async fn until_last_boot_ended(&self) -> u64 {
-        let dir = self.boots().pop().expect("a sandbox booted");
+        let dir = self.last_boot();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while dir.exists() {
             assert!(
@@ -178,8 +191,11 @@ impl Daemon {
     }
 
     pub fn end_last_boot(&self, code: u8) {
-        let dir = self.boots().pop().expect("a sandbox booted");
-        end(&dir, code);
+        end(&self.last_boot(), code);
+    }
+
+    pub fn last_boot(&self) -> PathBuf {
+        self.boots().pop().expect("a sandbox booted")
     }
 
     pub async fn runtime(&self) -> Runtime {

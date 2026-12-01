@@ -1,4 +1,7 @@
-use kumoba::{Command, DiskMode, Runtime, RuntimeConfig, SandboxConfig, Termination};
+use kumoba::{
+    Command, DiskMode, HttpConnectPolicy, Network, Runtime, RuntimeConfig, SandboxConfig,
+    SecretStore, Termination,
+};
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 
 fn required(name: &str) -> PathBuf {
@@ -209,5 +212,59 @@ async fn a_killed_layer_sandbox_boots_again_with_its_synced_writes()
     restored.delete().await?;
     sandbox.delete().await?;
     runtime.delete_snapshot(&snapshot).await?;
+    Ok(())
+}
+
+fn proxy_connect(target: &str) -> Command {
+    shell(&format!(
+        "printf 'CONNECT {target} HTTP/1.1\\r\\n\\r\\n' | nc -w 3 127.0.0.1 3128 | head -c 12"
+    ))
+}
+
+#[tokio::test]
+#[ignore = "requires a host worker, libkrun and a test image; run scripts/test-vm.sh"]
+async fn a_sandbox_started_blocked_opens_its_network_while_started()
+-> Result<(), Box<dyn std::error::Error>> {
+    let state = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let mut runtime_config = RuntimeConfig::for_host(required("KUMOBA_TEST_WORKER"), state.path())?;
+    runtime_config.secret_store = Some(SecretStore::new());
+    let runtime = Runtime::open(runtime_config).await?;
+    let mut config = SandboxConfig::new(required("KUMOBA_TEST_IMAGE"));
+    config.memory_mib = 512;
+    let mut sandbox = runtime.create(config).await?;
+    sandbox.start().await?;
+
+    for target in ["example.com:443", "169.254.169.254:80"] {
+        let refused = sandbox.exec(proxy_connect(target)).await?;
+        assert_eq!(refused.stdout, b"HTTP/1.1 403", "{target}: {refused:?}");
+    }
+    let direct = sandbox
+        .exec(shell(
+            "nc -w 3 93.184.216.34 443 </dev/null && echo reached || echo unreachable",
+        ))
+        .await?;
+    assert_eq!(direct.stdout, b"unreachable\n", "{direct:?}");
+
+    sandbox.set_network(Network::HttpConnect(HttpConnectPolicy::allowlist([
+        "example.com",
+    ])?))?;
+    let allowed = sandbox.exec(proxy_connect("example.com:443")).await?;
+    assert!(
+        allowed.stdout.starts_with(b"HTTP/1.1 ") && allowed.stdout != b"HTTP/1.1 403",
+        "{allowed:?}"
+    );
+    let unlisted = sandbox.exec(proxy_connect("example.org:443")).await?;
+    assert_eq!(unlisted.stdout, b"HTTP/1.1 403", "{unlisted:?}");
+    let trust = sandbox
+        .exec(shell("test -s /tmp/kumoba-ca-bundle.pem && echo trusted"))
+        .await?;
+    assert_eq!(trust.stdout, b"trusted\n", "{trust:?}");
+
+    sandbox.set_network(Network::Disabled)?;
+    let blocked = sandbox.exec(proxy_connect("example.com:443")).await?;
+    assert_eq!(blocked.stdout, b"HTTP/1.1 403", "{blocked:?}");
+    sandbox.delete().await?;
     Ok(())
 }

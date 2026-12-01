@@ -1074,7 +1074,7 @@ describe("Sandbox.update", () => {
     expect(sandbox.info.autoStopMinutes).toBe(3);
   });
 
-  it("changes the network of a started sandbox unless it started blocked", async () => {
+  it("changes the network of a started sandbox whatever it started with", async () => {
     const sandbox = await kumoba.create({ network: { allow: ["pypi.org"] } });
     await sandbox.update({ network: "open" });
     expect(sandbox.info).toMatchObject({ state: "started", network: { mode: "open" } });
@@ -1082,11 +1082,11 @@ describe("Sandbox.update", () => {
     await sandbox.update({ network: { allow: ["10.20.0.0/16"] } });
     expect(sandbox.info.network).toEqual({ mode: "allowlist", hosts: ["10.20.0.0/16"] });
     const offline = await kumoba.create({ network: "blocked" });
-    await expect(offline.update({ network: "open" })).rejects.toMatchObject({
-      status: 409,
-      code: "conflict",
+    await offline.update({ network: { allow: ["pypi.org"] } });
+    expect(offline.info).toMatchObject({
+      state: "started",
+      network: { mode: "allowlist", hosts: ["pypi.org"] },
     });
-    await offline.update({ network: "blocked" });
   });
 
   it("narrows the network and drops the secrets it no longer reaches in one call", async () => {
