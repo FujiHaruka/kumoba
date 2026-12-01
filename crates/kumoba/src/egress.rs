@@ -536,6 +536,13 @@ impl HttpConnectPolicy {
         &self.endpoints
     }
 
+    pub fn allows_any_of(&self, scope: &HttpConnectPolicy) -> bool {
+        scope
+            .endpoints()
+            .iter()
+            .any(|endpoint| self.allows(endpoint))
+    }
+
     pub(crate) fn allows(&self, endpoint: &EgressEndpoint) -> bool {
         if self.public_web {
             return matches!(endpoint.port, 80 | 443);
@@ -947,19 +954,116 @@ impl Default for Egress {
 
 type Policies = watch::Receiver<Option<Arc<HttpConnectPolicy>>>;
 
+type Keep = Box<dyn Fn(Option<&HttpConnectPolicy>) -> bool + Send + Sync>;
+
+struct Open {
+    keep: Keep,
+    doom: watch::Sender<Option<u64>>,
+}
+
+#[derive(Default)]
+struct Registry {
+    open: std::collections::BTreeMap<u64, Open>,
+    switches: u64,
+}
+
+#[derive(Default)]
+struct Tunnels {
+    registry: std::sync::Mutex<Registry>,
+    next: AtomicU64,
+    closed: tokio::sync::Notify,
+}
+
+impl Tunnels {
+    fn open(self: &Arc<Self>, keep: Keep) -> Tunnel {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (doom, doomed) = watch::channel(None);
+        self.registry().open.insert(id, Open { keep, doom });
+        Tunnel {
+            tunnels: self.clone(),
+            id,
+            doomed,
+        }
+    }
+
+    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn doomed_by(&self, switch: u64) -> bool {
+        self.registry()
+            .open
+            .values()
+            .any(|open| open.doom.borrow().is_some_and(|doomed| doomed <= switch))
+    }
+}
+
+struct Tunnel {
+    tunnels: Arc<Tunnels>,
+    id: u64,
+    doomed: watch::Receiver<Option<u64>>,
+}
+
+impl Tunnel {
+    async fn revoked(&mut self, revocation: Arc<std::sync::atomic::AtomicBool>) {
+        let _ = self.doomed.wait_for(Option::is_some).await;
+        revocation.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.tunnels.registry().open.remove(&self.id);
+        self.tunnels.closed.notify_waiters();
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct PolicySwitch(Arc<watch::Sender<Option<Arc<HttpConnectPolicy>>>>);
+pub(crate) struct PolicySwitch {
+    policies: Arc<watch::Sender<Option<Arc<HttpConnectPolicy>>>>,
+    tunnels: Arc<Tunnels>,
+}
 
 impl PolicySwitch {
     pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) {
-        self.0.send_replace(policy.map(Arc::new));
+        let policy = policy.map(Arc::new);
+        let mut registry = self.tunnels.registry();
+        registry.switches += 1;
+        let switch = registry.switches;
+        for open in registry.open.values() {
+            if open.doom.borrow().is_none() && !(open.keep)(policy.as_deref()) {
+                open.doom.send_replace(Some(switch));
+            }
+        }
+        self.policies.send_replace(policy);
+    }
+
+    pub(crate) fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
+        let tunnels = self.tunnels.clone();
+        let switch = tunnels.registry().switches;
+        async move {
+            loop {
+                let closed = tunnels.closed.notified();
+                tokio::pin!(closed);
+                closed.as_mut().enable();
+                if !tunnels.doomed_by(switch) {
+                    return;
+                }
+                closed.await;
+            }
+        }
     }
 }
 
 #[cfg(test)]
 impl PolicySwitch {
     pub(crate) fn detached() -> Self {
-        Self(Arc::new(watch::channel(None).0))
+        Self {
+            policies: Arc::new(watch::channel(None).0),
+            tunnels: Arc::default(),
+        }
     }
 }
 
@@ -980,9 +1084,11 @@ impl Broker {
         let listener = UnixListener::bind(path)?;
         let (stop, stopped) = oneshot::channel();
         let (policy, policies) = watch::channel(policy.into().map(Arc::new));
+        let tunnels = Arc::new(Tunnels::default());
         let task = tokio::spawn(serve(
             listener,
             policies,
+            tunnels.clone(),
             inspection,
             sink,
             Egress::new(egress),
@@ -991,7 +1097,10 @@ impl Broker {
         Ok(Self {
             task: Some(task),
             stop: Some(stop),
-            policy: PolicySwitch(Arc::new(policy)),
+            policy: PolicySwitch {
+                policies: Arc::new(policy),
+                tunnels,
+            },
         })
     }
 
@@ -1027,6 +1136,7 @@ impl Drop for Broker {
 async fn serve(
     listener: UnixListener,
     mut policies: Policies,
+    tunnels: Arc<Tunnels>,
     inspection: Option<crate::secret_https::Inspection>,
     sink: Option<AccessSink>,
     egress: Egress,
@@ -1065,10 +1175,11 @@ async fn serve(
                     },
                 };
                 let policies = policies.clone();
+                let tunnels = tunnels.clone();
                 let inspection = inspection.clone();
                 let scope = AccessScope::new(sink.clone());
                 let egress = egress.clone();
-                relays.spawn(async move { let _ = connection(stream, policies, inspection, scope, &egress).await; });
+                relays.spawn(async move { let _ = connection(stream, policies, &tunnels, inspection, scope, &egress).await; });
             }
         }
     };
@@ -1218,22 +1329,6 @@ async fn response(stream: &mut UnixStream, status: &'static [u8]) -> io::Result<
     timeout(SETUP_TIMEOUT, stream.write_all(status)).await?
 }
 
-async fn revoked(
-    policies: &mut Policies,
-    revocation: Arc<std::sync::atomic::AtomicBool>,
-    keep: impl Fn(Option<&HttpConnectPolicy>) -> bool,
-) {
-    loop {
-        if policies.changed().await.is_err() {
-            return std::future::pending().await;
-        }
-        if !keep(policies.borrow_and_update().as_deref()) {
-            revocation.store(true, Ordering::SeqCst);
-            return;
-        }
-    }
-}
-
 fn web(policy: Option<&HttpConnectPolicy>) -> bool {
     policy.is_some_and(HttpConnectPolicy::is_public_web)
 }
@@ -1241,6 +1336,7 @@ fn web(policy: Option<&HttpConnectPolicy>) -> bool {
 async fn connection(
     mut client: UnixStream,
     mut policies: Policies,
+    tunnels: &Arc<Tunnels>,
     inspection: Option<crate::secret_https::Inspection>,
     scope: AccessScope,
     egress: &Egress,
@@ -1252,9 +1348,14 @@ async fn connection(
             Ok(target) => (target, pending),
             Err(error) if error.kind() == io::ErrorKind::Unsupported && web(policy.as_deref()) => {
                 let revocation = scope.revocation();
+                let mut opened = tunnels.open(Box::new(web));
+                if !web(policies.borrow().as_deref()) {
+                    revocation.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
                 return tokio::select! {
                     biased;
-                    () = revoked(&mut policies, revocation, web) => Ok(()),
+                    () = opened.revoked(revocation) => Ok(()),
                     result = crate::public_http::serve(client, head, pending, scope, egress) => result,
                 };
             }
@@ -1327,6 +1428,10 @@ async fn connection(
             return Ok(());
         }
     };
+    let open = target.clone();
+    let mut opened = tunnels.open(Box::new(move |policy| {
+        policy.is_some_and(|policy| policy.allows_target(&open))
+    }));
     let policy = if policies.has_changed().unwrap_or(false) {
         policies.borrow_and_update().clone()
     } else {
@@ -1351,7 +1456,7 @@ async fn connection(
     let client = Counted::new(client, scope.counters());
     let result = tokio::select! {
         biased;
-        () = revoked(&mut policies, scope.revocation(), allows) => Ok(()),
+        () = opened.revoked(scope.revocation()) => Ok(()),
         result = tunnel(client, pending, remote, web(policy.as_deref()), inspection) => result,
     };
     scope.record(&host, port, AccessDecision::Allowed);
@@ -4020,6 +4125,94 @@ mod tests {
         }
         assert_eq!(status(&path, "93.184.216.96:443").await, 403);
         broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settled_answers_once_every_tunnel_the_new_policy_refuses_has_closed() {
+        let echo = echo_server().await;
+        let _dial = TestDial::new(&["93.184.216.100:443", "93.184.216.101:443"], echo);
+        let kept = HttpConnectPolicy::allowlist(["93.184.216.100"]).unwrap();
+        let both = HttpConnectPolicy::allowlist(["93.184.216.100", "93.184.216.101"]).unwrap();
+        let revoked = |records: &std::sync::Mutex<Vec<AccessRecord>>, host: &str| {
+            records
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|record| record.host == host && record.decision == AccessDecision::Revoked)
+                .count()
+        };
+        for _ in 0..20 {
+            let (mut broker, directory, records) =
+                broker_with(both.clone(), EgressConfig::default()).await;
+            let switch = broker.policy();
+            let path = directory.path().join("egress.sock");
+            let mut refused = Vec::new();
+            let mut allowed = Vec::new();
+            for _ in 0..MAX_CONNECTIONS / 2 {
+                refused.push(open_tunnel(&path, "93.184.216.101:443").await.unwrap());
+                allowed.push(open_tunnel(&path, "93.184.216.100:443").await.unwrap());
+            }
+            timeout(Duration::from_secs(5), switch.settled())
+                .await
+                .unwrap();
+            switch.set(Some(kept.clone()));
+            timeout(Duration::from_secs(5), switch.settled())
+                .await
+                .unwrap();
+            assert_eq!(revoked(&records, "93.184.216.101"), refused.len());
+            assert_eq!(revoked(&records, "93.184.216.100"), 0);
+            for client in &mut allowed {
+                assert!(echoes(client).await);
+            }
+            switch.set(None);
+            timeout(Duration::from_secs(5), switch.settled())
+                .await
+                .unwrap();
+            assert_eq!(revoked(&records, "93.184.216.100"), allowed.len());
+            broker.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn settled_waits_only_for_tunnels_its_own_or_an_earlier_switch_closed() {
+        let switch = PolicySwitch::detached();
+        let target = |host: &str| Target::Name(EgressEndpoint::new(host, 443).unwrap());
+        let open = |host: &str| {
+            let target = target(host);
+            switch.tunnels.open(Box::new(move |policy| {
+                policy.is_some_and(|policy| policy.allows_target(&target))
+            }))
+        };
+        let first = open("first.example");
+        let second = open("second.example");
+        let third = open("third.example");
+        let pending = |settled: &mut Pin<Box<dyn Future<Output = ()> + Send>>| {
+            let mut context = Context::from_waker(std::task::Waker::noop());
+            settled.as_mut().poll(&mut context).is_pending()
+        };
+        switch.set(Some(
+            HttpConnectPolicy::allowlist(["second.example", "third.example"]).unwrap(),
+        ));
+        let mut by_first: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
+        switch.set(Some(
+            HttpConnectPolicy::allowlist(["third.example"]).unwrap(),
+        ));
+        let mut by_second: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
+        switch.set(None);
+        let mut by_third: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
+        assert!(pending(&mut by_first));
+        drop(first);
+        timeout(Duration::from_secs(1), by_first).await.unwrap();
+        assert!(pending(&mut by_second));
+        drop(second);
+        timeout(Duration::from_secs(1), by_second).await.unwrap();
+        assert!(pending(&mut by_third));
+        drop(third);
+        timeout(Duration::from_secs(1), by_third).await.unwrap();
+        switch.set(None);
+        timeout(Duration::from_secs(1), switch.settled())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

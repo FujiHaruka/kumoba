@@ -28,6 +28,7 @@ const summarySchema = z.object({
   state: z.enum(["started", "stopped", "destroyed"]),
 });
 
+const updatedSchema = summarySchema.extend({ droppedSecrets: z.array(z.string()).optional() });
 const listSchema = z.object({ sandboxes: z.array(summarySchema), truncated: z.boolean() });
 const imagesSchema = z.object({ images: z.array(z.string()) });
 const maxRunningSourceSchema = z.discriminatedUnion("mode", [
@@ -155,6 +156,7 @@ const eventSchema = z.object({
   atMs: z.number(),
   reason: z.string().optional(),
   dropped: z.number().optional(),
+  secrets: z.array(z.string()).optional(),
 });
 const eventsSchema = z.object({
   events: z.array(eventSchema),
@@ -179,6 +181,7 @@ const deletedSchema = z.object({ deletedNames: z.array(z.string()) });
 const anySchema = z.unknown();
 
 export type Summary = z.infer<typeof summarySchema>;
+export type Updated = z.infer<typeof updatedSchema>;
 export type CapacitySummary = z.infer<typeof capacitySchema>;
 export type HostInfoSummary = z.infer<typeof hostInfoSchema>;
 export type DrainSummary = z.infer<typeof drainSchema>;
@@ -356,10 +359,15 @@ export class Api {
 
   async update(
     id: string,
-    patch: { labels?: Record<string, string>; autoStopMinutes?: number; network?: Network },
+    patch: {
+      labels?: Record<string, string>;
+      autoStopMinutes?: number;
+      network?: Network;
+      dropUnreachableSecrets?: boolean;
+    },
     signal?: AbortSignal
-  ): Promise<Summary> {
-    return this.http.json(summarySchema, {
+  ): Promise<Updated> {
+    return this.http.json(updatedSchema, {
       method: "PATCH",
       path: sandboxPath(id),
       json: patch,

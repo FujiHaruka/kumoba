@@ -52,12 +52,13 @@ async fn hold_open(mut stream: tokio::net::UnixStream) {
     while matches!(stream.read(&mut rest).await, Ok(count) if count > 0) {}
 }
 
-async fn serve_guest(dir: PathBuf) {
+async fn serve_guest(dir: PathBuf, bundle: PathBuf) {
     let Ok(listener) = tokio::net::UnixListener::bind(dir.join("agent.sock")) else {
         return;
     };
     while let Ok((mut stream, _)) = listener.accept().await {
         let dir = dir.clone();
+        let bundle = bundle.clone();
         tokio::spawn(async move {
             while let Ok(request) = receive::<_, Request>(&mut stream).await {
                 if matches!(request, Request::Exec(_)) {
@@ -90,13 +91,17 @@ async fn serve_guest(dir: PathBuf) {
                         clock: false,
                         upload: false,
                     },
-                    Request::Read { path, .. } if path == "/etc/ssl/certs/ca-certificates.crt" => {
+                    Request::Read { path, .. }
+                        if path == "/etc/ssl/certs/ca-certificates.crt" && !bundle.exists() =>
+                    {
                         Response::Ok
                     }
                     Request::Shutdown => {
                         end(&dir, 0);
                         Response::Ok
                     }
+                    Request::Read { .. } => Response::Data(String::new()),
+                    Request::Write { .. } => Response::Ok,
                     _ => Response::Error("not supported by the test guest".into()),
                 };
                 if send(&mut stream, &response).await.is_err() || stream.read_u8().await.is_err() {
@@ -114,6 +119,12 @@ impl Daemon {
 
     pub fn with_guest() -> Self {
         Self::with_worker(true, booting_worker)
+    }
+
+    pub fn with_trusting_guest() -> Self {
+        let daemon = Self::with_guest();
+        std::fs::write(daemon.root.path().join("ca-bundle"), b"").unwrap();
+        daemon
     }
 
     fn with_worker(guest: bool, script: impl Fn(&Path) -> String) -> Self {
@@ -142,6 +153,7 @@ impl Daemon {
 
     fn serve_guests(&self) {
         let boots = self.root.path().join("boots");
+        let bundle = self.root.path().join("ca-bundle");
         tokio::spawn(async move {
             let mut served = 0;
             loop {
@@ -152,7 +164,7 @@ impl Daemon {
                     .collect();
                 for dir in dirs.into_iter().skip(served) {
                     served += 1;
-                    tokio::spawn(serve_guest(dir));
+                    tokio::spawn(serve_guest(dir, bundle.clone()));
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -254,6 +266,27 @@ impl Daemon {
         .await
     }
 
+    pub async fn service_with_secrets(&self) -> (Arc<Service>, SecretStore) {
+        let store = SecretStore::new();
+        let runtime = self
+            .runtime_tuned(Duration::from_secs(60), |config| {
+                config.secret_store = Some(store.clone());
+            })
+            .await;
+        (self.service_sharing(runtime, store.clone()).await, store)
+    }
+
+    pub async fn service_sharing(&self, runtime: Runtime, store: SecretStore) -> Arc<Service> {
+        self.open_service_with(
+            runtime,
+            store,
+            crate::max_running::Source::Fixed,
+            BTreeMap::new(),
+            Drain::Off,
+        )
+        .await
+    }
+
     pub async fn service_limited_by(
         &self,
         runtime: Runtime,
@@ -280,6 +313,24 @@ impl Daemon {
         labels: BTreeMap<String, String>,
         drain: Drain,
     ) -> Arc<Service> {
+        self.open_service_with(
+            runtime,
+            SecretStore::new(),
+            max_running_source,
+            labels,
+            drain,
+        )
+        .await
+    }
+
+    async fn open_service_with(
+        &self,
+        runtime: Runtime,
+        store: SecretStore,
+        max_running_source: crate::max_running::Source,
+        labels: BTreeMap<String, String>,
+        drain: Drain,
+    ) -> Arc<Service> {
         let (_, access) = tokio::sync::mpsc::channel(1);
         let exits = self
             .exits
@@ -289,7 +340,7 @@ impl Daemon {
             .unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1);
         Service::open(
             runtime,
-            SecretStore::new(),
+            store,
             ServiceConfig {
                 state_dir: self.root.path().join("state"),
                 images: BTreeMap::from([("default".to_string(), self.image())]),

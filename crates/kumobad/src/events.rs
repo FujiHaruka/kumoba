@@ -20,6 +20,7 @@ pub enum EventKind {
     Stopped,
     Deleted,
     Dropped,
+    SecretsDropped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +49,8 @@ pub struct Event {
     pub reason: Option<StopReason>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
 }
 
 impl Event {
@@ -64,6 +67,7 @@ impl Event {
             at_ms,
             reason: None,
             dropped: 0,
+            secrets: Vec::new(),
         }
     }
 

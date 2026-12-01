@@ -202,6 +202,18 @@ export type UpdateOptions = CallOptions & {
    * new connections follow it and open connections it no longer allows are closed.
    */
   network?: NetworkOption;
+  /**
+   * With `network`, remove in the same call every secret the new policy no longer reaches,
+   * so a client can narrow the network without first removing those secrets. The result lists
+   * them in `droppedSecrets`. Without it such a change throws `invalid_request` and nothing
+   * changes. kumobad 0.12 and earlier refuse it with `invalid_request`.
+   */
+  dropUnreachableSecrets?: boolean;
+};
+
+export type UpdateResult = SandboxInfo & {
+  /** Only with `dropUnreachableSecrets`: the names of the secrets the update removed. */
+  droppedSecrets?: string[];
 };
 
 export type RunOptions = {
@@ -357,14 +369,16 @@ export type SandboxEventType =
   | "stopped"
   | "deleted"
   | "dropped"
+  | "secrets_dropped"
   | (string & {});
 
 /** One change in a sandbox's life, as kumobad recorded it. */
 export type SandboxEvent = {
   /**
-   * `created`, `started` (finished booting), `stopped` or `deleted`. `dropped` is a
-   * marker, not a change: `dropped` says how many events for this sandbox kumobad could
-   * not write.
+   * `created`, `started` (finished booting), `stopped` or `deleted`, or `secrets_dropped`
+   * when an update with `dropUnreachableSecrets` removed secrets, named in `secrets`.
+   * `dropped` is a marker, not a change: `dropped` says how many events for this sandbox
+   * kumobad could not write.
    */
   type: SandboxEventType;
   sandboxId: string;
@@ -380,6 +394,8 @@ export type SandboxEvent = {
   reason?: StopReason;
   /** Events not kept, only on `dropped` markers. */
   dropped?: number;
+  /** Names of the secrets removed, only on `secrets_dropped`. */
+  secrets?: string[];
 };
 
 export type EventsOptions = CallOptions & {

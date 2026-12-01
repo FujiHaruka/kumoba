@@ -26,7 +26,7 @@ export type FakeSandbox = {
   openPreviews?: number;
   state: "started" | "stopped" | "destroyed";
   files: Map<string, Buffer>;
-  secrets: { name: string; envVars: string[] }[];
+  secrets: { name: string; envVars: string[]; hosts: string[] }[];
 };
 
 export type FakeExecCall = {
@@ -63,6 +63,7 @@ export type FakeEvent = {
   atMs: number;
   reason?: string;
   dropped?: number;
+  secrets?: string[];
 };
 
 export type FakeKumobad = {
@@ -516,10 +517,41 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       if (method === "GET" && action === undefined) {
         send(response, 200, summary(sandbox));
       } else if (method === "PATCH" && action === undefined) {
-        const patch = JSON.parse((await body(request)).toString()) as Partial<FakeSandbox>;
+        const patch = JSON.parse((await body(request)).toString()) as Partial<FakeSandbox> & {
+          dropUnreachableSecrets?: boolean;
+        };
+        if (patch.dropUnreachableSecrets && !patch.network) {
+          send(response, 400, {
+            error: "invalid_request",
+            message: "dropUnreachableSecrets needs network",
+          });
+          return;
+        }
         if (patch.labels) sandbox.labels = patch.labels;
         if (patch.autoStopMinutes !== undefined) sandbox.autoStopMinutes = patch.autoStopMinutes;
-        if (patch.network) sandbox.network = patch.network;
+        if (patch.network) {
+          const network = patch.network;
+          const reaches = (host: string) =>
+            network.mode === "open" ||
+            (network.mode === "allowlist" && network.hosts.includes(host));
+          const unreachable = sandbox.secrets.filter((secret) => !secret.hosts.some(reaches));
+          if (unreachable.length > 0 && !patch.dropUnreachableSecrets) {
+            send(response, 400, {
+              error: "invalid_request",
+              message: `the new network reaches none of the hosts of secret ${unreachable.map((secret) => secret.name).join(", ")}; remove it first, or add dropUnreachableSecrets to remove it in the same call`,
+            });
+            return;
+          }
+          sandbox.network = network;
+          sandbox.secrets = sandbox.secrets.filter((secret) => !unreachable.includes(secret));
+          if (patch.dropUnreachableSecrets) {
+            send(response, 200, {
+              ...summary(sandbox),
+              droppedSecrets: unreachable.map((secret) => secret.name),
+            });
+            return;
+          }
+        }
         send(response, 200, summary(sandbox));
       } else if (method === "DELETE" && action === undefined) {
         fake.sandboxes.delete(sandbox.id);
@@ -562,7 +594,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         send(response, 200, summary(sandbox));
       } else if (method === "PUT" && action === "secrets") {
         const input = JSON.parse((await body(request)).toString()) as {
-          secrets: { name: string; envVars: string[] }[];
+          secrets: { name: string; envVars: string[]; hosts: string[] }[];
         };
         sandbox.secrets = input.secrets;
         send(response, 200, { mountedEnvVars: input.secrets.flatMap((secret) => secret.envVars) });

@@ -17,6 +17,7 @@ import type {
   Secret,
   StopOptions,
   UpdateOptions,
+  UpdateResult,
 } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
@@ -123,17 +124,19 @@ export class Sandbox implements AsyncDisposable {
     return withDeadline(options, (signal) => this.context.api.exportSandbox(this.id, signal));
   }
 
-  async update(options: UpdateOptions): Promise<SandboxInfo> {
-    const { labels, autoStopMinutes, network } = options;
+  async update(options: UpdateOptions): Promise<UpdateResult> {
+    const { labels, autoStopMinutes, network, dropUnreachableSecrets } = options;
     const patch = {
       ...(labels === undefined ? {} : { labels }),
       ...(autoStopMinutes === undefined ? {} : { autoStopMinutes }),
       ...(network === undefined ? {} : { network: toNetwork(network) }),
+      ...(dropUnreachableSecrets === undefined ? {} : { dropUnreachableSecrets }),
     };
-    this.current = toInfo(
-      await withDeadline(options, (signal) => this.context.api.update(this.id, patch, signal))
+    const { droppedSecrets, ...summary } = await withDeadline(options, (signal) =>
+      this.context.api.update(this.id, patch, signal)
     );
-    return this.current;
+    this.current = toInfo(summary);
+    return droppedSecrets === undefined ? this.current : { ...this.current, droppedSecrets };
   }
 
   /**

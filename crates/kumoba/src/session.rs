@@ -508,6 +508,34 @@ impl Sandbox {
     }
 
     pub fn set_network(&mut self, network: Network) -> Result<()> {
+        self.replace_network(network, None)
+    }
+
+    pub fn set_network_and_secrets(
+        &mut self,
+        network: Network,
+        bindings: std::collections::BTreeMap<String, crate::SecretId>,
+    ) -> Result<()> {
+        self.replace_network(network, Some(bindings))
+    }
+
+    pub fn network_settled(&self) -> impl Future<Output = ()> + Send + 'static {
+        let settled = match &self.phase {
+            Phase::Running(vm) => Some(vm.egress.settled()),
+            _ => None,
+        };
+        async move {
+            if let Some(settled) = settled {
+                settled.await;
+            }
+        }
+    }
+
+    fn replace_network(
+        &mut self,
+        network: Network,
+        bindings: Option<std::collections::BTreeMap<String, crate::SecretId>>,
+    ) -> Result<()> {
         self.available()?;
         let live = match (self.state()?, &self.phase) {
             (State::Stopped, _) => None,
@@ -523,20 +551,32 @@ impl Sandbox {
         };
         let mut next = self.manifest.config.clone();
         next.network = network;
+        if let Some(bindings) = &bindings {
+            next.secrets = bindings.clone();
+        }
         if live.is_some() && matches!(next.network, Network::Disabled) {
             let mut check = next.clone();
             check.secrets.clear();
             check.validate()?;
         } else {
             next.validate()?;
-            if live.is_some() {
-                self.inner.validate_secrets(&next)?;
-            }
+            self.inner.validate_secrets(&next)?;
         }
         let policy = next.network.policy();
         let previous = std::mem::replace(&mut self.manifest.config, next);
         if let Err(error) = save_manifest(&self.directory, &self.manifest) {
             self.manifest.config = previous;
+            return Err(error);
+        }
+        if let Some(bindings) = bindings
+            && let Err(error) = self.bindings.replace(bindings)
+        {
+            self.manifest.config = previous;
+            if let Err(restore) = save_manifest(&self.directory, &self.manifest) {
+                return Err(Error::OutcomeUnknown(format!(
+                    "{error}; restoring the sandbox manifest failed too: {restore}"
+                )));
+            }
             return Err(error);
         }
         if let Some(live) = live {
@@ -1293,6 +1333,208 @@ mod tests {
         };
         assert!(message.contains("remove its secrets"), "{message}");
         broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn narrowing_drops_unreachable_secrets_before_any_request_can_carry_them() {
+        narrow_with_a_request_in_flight(false).await;
+    }
+
+    #[tokio::test]
+    async fn widening_again_at_once_does_not_revive_a_request_holding_a_dropped_secret() {
+        narrow_with_a_request_in_flight(true).await;
+    }
+
+    async fn narrow_with_a_request_in_flight(widen_again: bool) {
+        use crate::secret_https::{Authority, Inspection};
+        const VALUE: &str = "DroppedSecretValue1234";
+        let state = tempfile::tempdir().unwrap();
+        let image = state.path().join("base.raw");
+        std::fs::write(&image, b"image").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let api = crate::EgressEndpoint::new("api.example.com", 443).unwrap();
+        let wide = HttpConnectPolicy::allowlist(["api.example.com", "other.example"]).unwrap();
+        let narrow = HttpConnectPolicy::allowlist(["other.example"]).unwrap();
+        let store = crate::SecretStore::new();
+        let api_secret = store
+            .create(
+                "api",
+                crate::SecretValue::new(VALUE).unwrap(),
+                HttpConnectPolicy::new([api.clone()]).unwrap(),
+            )
+            .unwrap();
+        let other_secret = store
+            .create(
+                "other",
+                crate::SecretValue::new("OtherSecretValue5678").unwrap(),
+                HttpConnectPolicy::allowlist(["other.example"]).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .unreachable(
+                    [api_secret.id, other_secret.id],
+                    &Network::HttpConnect(narrow.clone())
+                )
+                .unwrap(),
+            [api_secret.id].into()
+        );
+        let mut runtime_config =
+            crate::RuntimeConfig::new(&exe, &exe, &exe, state.path().join("state"));
+        runtime_config.secret_store = Some(store.clone());
+        let runtime = crate::Runtime::open(runtime_config).await.unwrap();
+        let mut config = crate::SandboxConfig::new(&image);
+        config.network = Network::HttpConnect(wide.clone());
+        config.secrets = [
+            ("API_TOKEN".to_string(), api_secret.id),
+            ("OTHER_TOKEN".to_string(), other_secret.id),
+        ]
+        .into();
+        let mut sandbox = runtime.create(config).await.unwrap();
+
+        let upstream_authority = Authority::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream_config = upstream_authority.test_server_config("api.example.com");
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (ended, mut upstream_ended) = watch::channel(false);
+        let upstream = {
+            let received = received.clone();
+            tokio::spawn(async move {
+                let (remote, _) = listener.accept().await.unwrap();
+                if let Ok(mut remote) = tokio_rustls::TlsAcceptor::from(upstream_config)
+                    .accept(remote)
+                    .await
+                {
+                    let mut block = [0u8; 1024];
+                    while let Ok(count) = remote.read(&mut block).await {
+                        if count == 0 {
+                            break;
+                        }
+                        received.lock().unwrap().extend_from_slice(&block[..count]);
+                    }
+                }
+                ended.send_replace(true);
+            })
+        };
+        let mut authority = Authority::new().unwrap();
+        authority.trust_test_authority(&upstream_authority);
+        authority.route_test_endpoint(api.clone(), address);
+        let authority = Arc::new(authority);
+        let sockets = tempfile::tempdir().unwrap();
+        let path = sockets.path().join("egress.sock");
+        let inspected = crate::secrets::SecretSession::new(store.clone(), sandbox.bindings.clone());
+        let mut broker = crate::egress::Broker::bind(
+            &path,
+            wide.clone(),
+            Some(Inspection::new(authority.clone(), inspected.clone())),
+            None,
+            Arc::default(),
+        )
+        .await
+        .unwrap();
+        let (host, _guest) = UnixStream::pair().unwrap();
+        let mut fake = running(host);
+        fake.vm.egress = broker.policy();
+        sandbox.phase = Phase::Running(Box::new(fake.vm));
+
+        let mut client = UnixStream::connect(&path).await.unwrap();
+        client
+            .write_all(b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut established = [0u8; 39];
+        client.read_exact(&mut established).await.unwrap();
+        assert!(established.starts_with(b"HTTP/1.1 200"));
+        let mut client = tokio_rustls::TlsConnector::from(authority.test_client_config())
+            .connect(
+                rustls::pki_types::ServerName::try_from("api.example.com").unwrap(),
+                client,
+            )
+            .await
+            .unwrap();
+        let placeholder = store.get(api_secret.id).unwrap().unwrap().placeholder;
+        client
+            .write_all(
+                format!(
+                    "POST / HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer {placeholder}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while inspected.requests() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            sandbox.set_network_and_secrets(
+                Network::HttpConnect(narrow.clone()),
+                [("API_TOKEN".to_string(), api_secret.id)].into(),
+            ),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(saved_network(&sandbox), Network::HttpConnect(wide.clone()));
+        let session = crate::secrets::SecretSession::new(store.clone(), sandbox.bindings.clone());
+        assert_eq!(session.environment().unwrap().len(), 2);
+
+        sandbox
+            .set_network_and_secrets(
+                Network::HttpConnect(narrow.clone()),
+                [("OTHER_TOKEN".to_string(), other_secret.id)].into(),
+            )
+            .unwrap();
+        if widen_again {
+            sandbox
+                .set_network(Network::HttpConnect(wide.clone()))
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), sandbox.network_settled())
+            .await
+            .unwrap();
+        let _ = client.write_all(b"body").await;
+        let _ = client.flush().await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            upstream_ended.wait_for(|ended| *ended),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&received.lock().unwrap()).contains(VALUE),
+            "the dropped secret reached its host after the update"
+        );
+        let current = if widen_again { wide } else { narrow };
+        assert_eq!(saved_network(&sandbox), Network::HttpConnect(current));
+        let manifest: Manifest =
+            serde_json::from_reader(File::open(sandbox.directory.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest.config.secrets,
+            [("OTHER_TOKEN".to_string(), other_secret.id)].into()
+        );
+        assert_eq!(
+            session
+                .environment()
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            ["OTHER_TOKEN"]
+        );
+        assert_eq!(
+            connect_status(&path, "api.example.com:443").await == "HTTP/1.1 403",
+            !widen_again
+        );
+
+        sandbox.phase = Phase::Stopped;
+        broker.shutdown().await.unwrap();
+        upstream.abort();
     }
 
     #[tokio::test]

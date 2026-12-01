@@ -102,11 +102,25 @@ pub struct UpdateRequest {
     )]
     pub network: Option<NetworkSpec>,
     #[serde(default)]
+    #[schemars(
+        description = "With network, remove in the same step every secret the new policy no longer reaches; the answer lists them in droppedSecrets"
+    )]
+    pub drop_unreachable_secrets: bool,
+    #[serde(default)]
     #[schemars(description = "Stop after this many idle minutes; 0 never stops")]
     pub auto_stop_minutes: Option<u32>,
     #[serde(default)]
     #[schemars(description = "Delete this many minutes after stopping; null keeps it")]
     pub auto_delete_minutes: Option<Option<u32>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Updated {
+    #[serde(flatten)]
+    pub summary: Summary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_secrets: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
