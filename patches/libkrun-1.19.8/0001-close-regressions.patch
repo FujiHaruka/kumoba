@@ -1,9 +1,11 @@
 --- a/src/devices/src/virtio/vsock/unix.rs
 +++ b/src/devices/src/virtio/vsock/unix.rs
-@@ -752,3 +752,181 @@
+@@ -765,5 +765,183 @@
+ impl AsRawFd for UnixAcceptorProxy {
+     fn as_raw_fd(&self) -> RawFd {
          self.fd.as_raw_fd()
-     }
- }
++    }
++}
 +
 +#[cfg(all(test, target_os = "linux"))]
 +mod close_regressions {
@@ -100,7 +102,7 @@
 +        assert_eq!(proxy.status, ProxyStatus::Closed);
 +        assert!(update.signal_queue);
 +        assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));
-+    }
+     }
 +    #[test]
 +    fn hangup_waits_for_credit_without_losing_tail() {
 +        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
@@ -181,4 +183,4 @@
 +        assert_eq!(received(&mem, &vq).1.last(), Some(&uapi::VSOCK_OP_RST));
 +        assert_eq!(proxy.status, ProxyStatus::Closed);
 +    }
-+}
+ }
