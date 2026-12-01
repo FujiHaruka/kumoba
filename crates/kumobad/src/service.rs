@@ -1102,9 +1102,7 @@ impl Service {
         let config = self.sandbox_config(&request)?;
         #[cfg(test)]
         let _gate = self.copy_gate.read().await;
-        let copying = std::time::Instant::now();
         let sandbox = self.create_sandbox(config).await?;
-        self.metrics.disk_copied(copying.elapsed());
         let meta = Meta {
             id: sandbox.id().to_string(),
             image: request.image,
@@ -1954,8 +1952,17 @@ impl Service {
         Ok(pruned)
     }
 
+    async fn copy_disk(&self, config: &SandboxConfig) -> kumoba::Result<Sandbox> {
+        let copying = std::time::Instant::now();
+        let created = self.runtime.create(config.clone()).await;
+        if created.is_ok() {
+            self.metrics.disk_copied(copying.elapsed());
+        }
+        created
+    }
+
     async fn create_sandbox(&self, config: SandboxConfig) -> ApiResult<Sandbox> {
-        let first = self.runtime.create(config.clone()).await;
+        let first = self.copy_disk(&config).await;
         let Some(older_than_ms) = self.config.prune_stopped_on_disk_pressure_ms else {
             return Ok(first?);
         };
@@ -1964,8 +1971,9 @@ impl Service {
         }
         let _pressure = self.disk_pressure.lock().await;
         let mut stale = self.stale_stopped(older_than_ms).await.into_iter();
+        let (mut sized, mut freed) = (0u64, 0u64);
         loop {
-            let (refused, short) = match self.runtime.create(config.clone()).await {
+            let (refused, short) = match self.copy_disk(&config).await {
                 Err(
                     refused @ kumoba::Error::DiskFull {
                         needed_bytes,
@@ -1981,22 +1989,32 @@ impl Service {
                 created => return Ok(created?),
             };
             loop {
-                let reclaimable: u64 = stale
+                let sizes: u64 = stale
                     .as_slice()
                     .iter()
                     .map(|(_, _, entry)| entry.stopped_disk_bytes.load(Ordering::SeqCst))
                     .sum();
-                let Some((since, id, entry)) = stale.next().filter(|_| reclaimable >= short) else {
+                let reclaimable = if sized == 0 {
+                    u128::from(sizes)
+                } else {
+                    u128::from(sizes) * u128::from(freed) / u128::from(sized)
+                };
+                let Some((since, id, entry)) =
+                    stale.next().filter(|_| reclaimable >= u128::from(short))
+                else {
                     return Err(refused.into());
                 };
-                if self.prune_for_pressure(&id, &entry, since).await {
+                let size = entry.stopped_disk_bytes.load(Ordering::SeqCst);
+                if let Some(bytes) = self.prune_for_pressure(&id, &entry, since).await {
+                    sized = sized.saturating_add(size);
+                    freed = freed.saturating_add(bytes.unwrap_or(size));
                     break;
                 }
             }
         }
     }
 
-    async fn prune_for_pressure(&self, id: &str, entry: &Entry, since: u64) -> bool {
+    async fn prune_for_pressure(&self, id: &str, entry: &Entry, since: u64) -> Option<Option<u64>> {
         let free = || self.runtime.disk_space().map(|space| space.free_bytes).ok();
         let before = free();
         match self
@@ -2012,13 +2030,13 @@ impl Service {
                     "disk_pressure_pruned",
                     serde_json::json!({"sandboxId": id, "freedBytes": freed_bytes, "error": null}),
                 );
-                true
+                Some(freed_bytes)
             }
             Some(Err(error)) => {
                 log("disk_pressure_prune_failed", id, Some(error));
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 

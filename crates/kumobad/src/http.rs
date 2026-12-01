@@ -3217,6 +3217,43 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_create_under_disk_pressure_stops_deleting_when_deletes_free_nothing() {
+        let daemon = crate::testing::Daemon::new();
+        let free = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX >> 1));
+        let measured = free.clone();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_secs(60), |config| {
+                config.min_free_disk_bytes = crate::testing::DISK_FLOOR;
+                config.disk_probe = kumoba::DiskProbe::new(move |_| {
+                    Ok(kumoba::DiskSpace {
+                        free_bytes: measured.load(std::sync::atomic::Ordering::SeqCst),
+                        total_bytes: u64::MAX >> 1,
+                    })
+                });
+            })
+            .await;
+        let service = daemon.service_pruning_on_disk_pressure(runtime, 0).await;
+        let (mut sender, _connection) = connect(service.clone()).await;
+        let mut stopped = Vec::new();
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let (status, created) = create_blocked(&mut sender).await;
+            assert_eq!(status, 200, "{created}");
+            stopped.push(created["id"].as_str().unwrap().to_string());
+        }
+        free.store(
+            crate::testing::DISK_FLOOR - 1,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let (status, body) = create_blocked(&mut sender).await;
+        assert_eq!((status, body["error"].as_str()), (507, Some("disk_full")));
+        assert_eq!(disk_pressure_deletes(&service).await, [stopped[0].clone()]);
+        let mut kept = vec![stopped[1].clone(), stopped[2].clone()];
+        kept.sort();
+        assert_eq!(sandbox_dirs(&daemon), kept);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_creates_under_disk_pressure_delete_only_what_they_need() {
         let daemon = crate::testing::Daemon::new();
