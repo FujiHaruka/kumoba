@@ -6,7 +6,10 @@ use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, sync::mpsc::UnboundedReceiver};
@@ -110,6 +113,31 @@ async fn serve_guest(dir: PathBuf, bundle: PathBuf) {
             }
         });
     }
+}
+
+pub const DISK_FLOOR: u64 = 1 << 30;
+
+pub fn bytes_under(directory: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                return 0;
+            };
+            if metadata.is_dir() {
+                bytes_under(&path)
+            } else if metadata.is_file() && metadata.nlink() == 1 {
+                metadata.blocks() * 512
+            } else {
+                0
+            }
+        })
+        .sum()
 }
 
 impl Daemon {
@@ -244,6 +272,30 @@ impl Daemon {
         Runtime::open(config).await.unwrap()
     }
 
+    pub async fn runtime_with_disk_budget(&self) -> (Runtime, Arc<AtomicU64>) {
+        let budget = Arc::new(AtomicU64::new(u64::MAX >> 1));
+        let disk = budget.clone();
+        let runtime = self
+            .runtime_tuned(Duration::from_secs(60), |config| {
+                config.min_free_disk_bytes = DISK_FLOOR;
+                config.disk_probe = kumoba::DiskProbe::new(move |state| {
+                    Ok(kumoba::DiskSpace {
+                        free_bytes: disk
+                            .load(Ordering::SeqCst)
+                            .saturating_sub(bytes_under(&state.join("sandboxes"))),
+                        total_bytes: u64::MAX >> 1,
+                    })
+                });
+            })
+            .await;
+        (runtime, budget)
+    }
+
+    pub fn fill_disk(&self, budget: &AtomicU64) {
+        let used = bytes_under(&self.state_dir().join("sandboxes"));
+        budget.store(DISK_FLOOR + used - 1, Ordering::SeqCst);
+    }
+
     pub fn image(&self) -> PathBuf {
         self.root.path().join("default.raw")
     }
@@ -284,6 +336,17 @@ impl Daemon {
             BTreeMap::new(),
             Drain::Off,
         )
+        .await
+    }
+
+    pub async fn service_pruning_on_disk_pressure(
+        &self,
+        runtime: Runtime,
+        older_than_ms: u64,
+    ) -> Arc<Service> {
+        self.open_service_configured(runtime, SecretStore::new(), |config| {
+            config.prune_stopped_on_disk_pressure_ms = Some(older_than_ms);
+        })
         .await
     }
 
@@ -331,6 +394,20 @@ impl Daemon {
         labels: BTreeMap<String, String>,
         drain: Drain,
     ) -> Arc<Service> {
+        self.open_service_configured(runtime, store, |config| {
+            config.max_running_source = max_running_source;
+            config.labels = labels;
+            config.drain = drain;
+        })
+        .await
+    }
+
+    async fn open_service_configured(
+        &self,
+        runtime: Runtime,
+        store: SecretStore,
+        tune: impl FnOnce(&mut ServiceConfig),
+    ) -> Arc<Service> {
         let (_, access) = tokio::sync::mpsc::channel(1);
         let exits = self
             .exits
@@ -338,18 +415,21 @@ impl Daemon {
             .unwrap()
             .take()
             .unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1);
+        let mut config = ServiceConfig {
+            state_dir: self.root.path().join("state"),
+            images: BTreeMap::from([("default".to_string(), self.image())]),
+            view: self.root.path().join("kumoba-view"),
+            max_running_source: crate::max_running::Source::Fixed,
+            labels: BTreeMap::new(),
+            drain: Drain::Off,
+            warm_spare_bytes: 0,
+            prune_stopped_on_disk_pressure_ms: None,
+        };
+        tune(&mut config);
         Service::open(
             runtime,
             store,
-            ServiceConfig {
-                state_dir: self.root.path().join("state"),
-                images: BTreeMap::from([("default".to_string(), self.image())]),
-                view: self.root.path().join("kumoba-view"),
-                max_running_source,
-                labels,
-                drain,
-                warm_spare_bytes: 0,
-            },
+            config,
             access,
             exits,
             DroppedRecords::default(),

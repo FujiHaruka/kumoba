@@ -21,6 +21,7 @@ pub struct RuntimeConfig {
     pub exit_sink: Option<ExitSink>,
     pub egress: Arc<crate::EgressConfig>,
     pub disk_mode: Option<DiskMode>,
+    pub disk_probe: DiskProbe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +65,34 @@ impl VmExit {
     }
 }
 
+type MeasureDisk = dyn Fn(&std::path::Path) -> std::io::Result<crate::DiskSpace> + Send + Sync;
+
+#[derive(Clone)]
+pub struct DiskProbe(Arc<MeasureDisk>);
+
+impl DiskProbe {
+    pub fn new(
+        measure: impl Fn(&std::path::Path) -> std::io::Result<crate::DiskSpace> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(measure))
+    }
+    pub(crate) fn measure(&self, path: &std::path::Path) -> std::io::Result<crate::DiskSpace> {
+        (self.0)(path)
+    }
+}
+
+impl Default for DiskProbe {
+    fn default() -> Self {
+        Self::new(crate::disk_space)
+    }
+}
+
+impl std::fmt::Debug for DiskProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DiskProbe")
+    }
+}
+
 #[derive(Clone)]
 pub struct ExitSink(Arc<dyn Fn(SandboxId) + Send + Sync>);
 
@@ -104,6 +133,7 @@ impl RuntimeConfig {
             exit_sink: None,
             egress: Arc::default(),
             disk_mode: None,
+            disk_probe: DiskProbe::default(),
         }
     }
 }

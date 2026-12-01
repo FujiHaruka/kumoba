@@ -65,7 +65,7 @@ pub(crate) struct DiskGuard {
     directory: PathBuf,
     min_free_bytes: u64,
     pending: Mutex<(u64, HashMap<u64, Pending>)>,
-    measure: fn(&Path) -> io::Result<DiskSpace>,
+    measure: crate::DiskProbe,
 }
 
 #[must_use = "a disk claim counts its bytes as taken until it is dropped"]
@@ -107,14 +107,10 @@ impl Drop for DiskClaim {
 }
 
 impl DiskGuard {
-    pub fn new(directory: PathBuf, min_free_bytes: u64) -> Arc<Self> {
-        Self::measured_by(directory, min_free_bytes, disk_space)
-    }
-
     pub fn measured_by(
         directory: PathBuf,
         min_free_bytes: u64,
-        measure: fn(&Path) -> io::Result<DiskSpace>,
+        measure: crate::DiskProbe,
     ) -> Arc<Self> {
         Arc::new(Self {
             directory,
@@ -133,7 +129,7 @@ impl DiskGuard {
     }
 
     pub fn space(&self) -> io::Result<DiskSpace> {
-        (self.measure)(&self.directory)
+        self.measure.measure(&self.directory)
     }
 
     fn check(&self, pending: &HashMap<u64, Pending>, bytes: u64, spare: u64) -> Result<()> {
@@ -181,6 +177,7 @@ impl DiskGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DiskProbe;
 
     const GIB: u64 = 1 << 30;
 
@@ -193,7 +190,8 @@ mod tests {
 
     #[test]
     fn a_claim_needs_its_bytes_plus_the_minimum_free() {
-        let guard = DiskGuard::measured_by(PathBuf::from("/"), 2 * GIB, ten_gib_free);
+        let guard =
+            DiskGuard::measured_by(PathBuf::from("/"), 2 * GIB, DiskProbe::new(ten_gib_free));
         let first = guard.claim(5 * GIB).unwrap();
         assert!(matches!(
             guard.claim(4 * GIB),
@@ -212,7 +210,8 @@ mod tests {
 
     #[test]
     fn a_claim_that_leaves_spare_room_counts_only_its_own_bytes() {
-        let guard = DiskGuard::measured_by(PathBuf::from("/"), 2 * GIB, ten_gib_free);
+        let guard =
+            DiskGuard::measured_by(PathBuf::from("/"), 2 * GIB, DiskProbe::new(ten_gib_free));
         assert!(matches!(
             guard.claim_leaving(6 * GIB, 3 * GIB),
             Err(Error::DiskFull { min_free_bytes, .. }) if min_free_bytes == 5 * GIB
@@ -225,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_copy_in_progress_counts_only_what_it_has_still_to_write() {
-        let guard = DiskGuard::measured_by(PathBuf::from("/"), 0, ten_gib_free);
+        let guard = DiskGuard::measured_by(PathBuf::from("/"), 0, DiskProbe::new(ten_gib_free));
         let first = guard.claim(6 * GIB).unwrap();
         assert!(guard.claim(4 * GIB + (4 << 20)).is_err());
         let staging = tempfile::tempdir().unwrap();
@@ -246,16 +245,16 @@ mod tests {
 
     #[test]
     fn an_unreadable_disk_blocks_creates_only_when_a_minimum_is_set() {
-        let open = DiskGuard::measured_by(PathBuf::from("/"), 0, unreadable);
+        let open = DiskGuard::measured_by(PathBuf::from("/"), 0, DiskProbe::new(unreadable));
         let claim = open.claim(10 * GIB).unwrap();
         assert!(claim.grow(GIB).is_ok());
-        let guarded = DiskGuard::measured_by(PathBuf::from("/"), 1, unreadable);
+        let guarded = DiskGuard::measured_by(PathBuf::from("/"), 1, DiskProbe::new(unreadable));
         assert!(matches!(guarded.claim(0), Err(Error::Io(_))));
     }
 
     #[test]
     fn a_claim_grows_only_while_the_disk_has_room() {
-        let guard = DiskGuard::measured_by(PathBuf::from("/"), GIB, ten_gib_free);
+        let guard = DiskGuard::measured_by(PathBuf::from("/"), GIB, DiskProbe::new(ten_gib_free));
         let claim = guard.claim(0).unwrap();
         assert!(claim.grow(9 * GIB).is_ok());
         assert!(matches!(claim.grow(1), Err(Error::DiskFull { .. })));
@@ -266,9 +265,10 @@ mod tests {
 
     #[test]
     fn a_minimum_alone_refuses_even_a_free_copy() {
-        let guard = DiskGuard::measured_by(PathBuf::from("/"), 11 * GIB, ten_gib_free);
+        let guard =
+            DiskGuard::measured_by(PathBuf::from("/"), 11 * GIB, DiskProbe::new(ten_gib_free));
         assert!(guard.claim(0).is_err());
-        let guard = DiskGuard::measured_by(PathBuf::from("/"), 0, ten_gib_free);
+        let guard = DiskGuard::measured_by(PathBuf::from("/"), 0, DiskProbe::new(ten_gib_free));
         assert!(guard.claim(0).is_ok());
         assert!(guard.claim(10 * GIB).is_ok());
     }

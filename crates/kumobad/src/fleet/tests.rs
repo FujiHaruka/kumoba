@@ -65,6 +65,27 @@ impl TestHost {
         }
     }
 
+    async fn pruning_on_disk_pressure() -> (Self, Arc<std::sync::atomic::AtomicU64>) {
+        let daemon = Daemon::new();
+        let (runtime, budget) = daemon.runtime_with_disk_budget().await;
+        let service = daemon
+            .service_pruning_on_disk_pressure(runtime.clone(), 0)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let serving = serve_api(&socket, &service);
+        let host = Self {
+            id: service.info().host_id,
+            daemon,
+            runtime,
+            service,
+            socket,
+            serving,
+            _dir: dir,
+        };
+        (host, budget)
+    }
+
     async fn with_secrets() -> Self {
         let daemon = Daemon::new();
         let store = kumoba::SecretStore::new();
@@ -3624,6 +3645,51 @@ async fn a_disk_full_create_names_the_hosts_to_prune() {
         .await;
     assert_eq!(status, 200, "{pruned}");
     assert_eq!(pruned["hosts"][0]["hostId"], short.id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_host_that_prunes_on_disk_pressure_takes_the_create() {
+    let (host, budget) = TestHost::pruning_on_disk_pressure().await;
+    let mut fleet = TestFleet::new(&[host.new_host(None)]).await;
+    let stopped = json!({"image": "default", "network": {"mode": "blocked"}});
+    let (status, _, old) = fleet.call("POST", "/v1/sandboxes", stopped.clone()).await;
+    assert_eq!(status, 200, "{old}");
+    host.daemon.fill_disk(&budget);
+    let (status, _, created) = fleet.call("POST", "/v1/sandboxes", stopped).await;
+    assert_eq!(status, 200, "{created}");
+    let (status, _, page) = fleet.call("GET", "/v1/events", Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    let deleted: Vec<(&Value, &Value)> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["type"] == "deleted")
+        .map(|event| (&event["sandboxId"], &event["reason"]))
+        .collect();
+    assert_eq!(deleted, [(&old["id"], &json!("disk_pressure"))]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_goes_to_a_host_with_disk_room_before_one_that_would_prune() {
+    let (full, budget) = TestHost::pruning_on_disk_pressure().await;
+    let roomy = TestHost::new(1, &[]).await;
+    full.service
+        .create(serde_json::from_str(STOPPED).unwrap(), false)
+        .await
+        .unwrap();
+    full.daemon.fill_disk(&budget);
+    let mut fleet = TestFleet::new(&[full.new_host(None), roomy.new_host(None)]).await;
+    fleet.poll().await;
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            serde_json::from_str(STOPPED).unwrap(),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    assert!(created["id"].as_str().unwrap().starts_with(&roomy.id));
+    assert_eq!(full.sandboxes(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

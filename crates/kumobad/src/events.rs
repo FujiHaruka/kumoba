@@ -35,6 +35,19 @@ pub enum StopReason {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteReason {
+    DiskPressure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Reason {
+    Stop(StopReason),
+    Delete(DeleteReason),
+}
+
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
@@ -48,7 +61,7 @@ pub struct Event {
     pub labels: BTreeMap<String, String>,
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<StopReason>,
+    pub reason: Option<Reason>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub dropped: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -89,8 +102,27 @@ impl Event {
         reason: StopReason,
     ) -> Self {
         Self {
-            reason: Some(reason),
+            reason: Some(Reason::Stop(reason)),
             ..Self::new(EventKind::Stopped, sandbox_id, labels, at_ms)
+        }
+    }
+
+    pub fn deleted(
+        sandbox_id: &str,
+        labels: BTreeMap<String, String>,
+        at_ms: u64,
+        reason: Option<DeleteReason>,
+    ) -> Self {
+        Self {
+            reason: reason.map(Reason::Delete),
+            ..Self::new(EventKind::Deleted, sandbox_id, labels, at_ms)
+        }
+    }
+
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        match self.reason {
+            Some(Reason::Stop(reason)) => Some(reason),
+            _ => None,
         }
     }
 
@@ -384,7 +416,7 @@ mod tests {
         let reopened = EventLog::open(dir.path().join("events")).unwrap();
         let next = reopened.page(idle.next_cursor.clone(), 2).unwrap();
         assert_eq!(kinds(&next), [(EventKind::Stopped, "c")]);
-        assert_eq!(next.events[0].reason, Some(StopReason::AutoStop));
+        assert_eq!(next.events[0].stop_reason(), Some(StopReason::AutoStop));
         assert_eq!(log.page(None, 0).unwrap().events.len(), 1);
     }
 
@@ -561,6 +593,29 @@ mod tests {
         assert!(page.gap, "a missed event behind a stale watermark");
         assert_eq!(kinds(&page), [(EventKind::Created, "kept")]);
         assert!(!log.page(page.next_cursor, 10).unwrap().gap);
+    }
+
+    #[test]
+    fn a_deleted_event_says_when_kumobad_deleted_it_to_free_disk() {
+        let event = Event::deleted("sbx", BTreeMap::new(), 7, Some(DeleteReason::DiskPressure));
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "type": "deleted",
+                "sandboxId": "sbx",
+                "labels": {},
+                "atMs": 7,
+                "reason": "disk_pressure",
+            })
+        );
+        assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), event);
+        assert_eq!(event.stop_reason(), None);
+        let plain = serde_json::to_value(Event::deleted("sbx", BTreeMap::new(), 7, None)).unwrap();
+        assert!(plain.get("reason").is_none(), "{plain}");
+        let stopped = Event::stopped("sbx", BTreeMap::new(), 7, StopReason::Crash);
+        let read: Event = serde_json::from_value(serde_json::to_value(&stopped).unwrap()).unwrap();
+        assert_eq!(read.stop_reason(), Some(StopReason::Crash));
     }
 
     #[test]

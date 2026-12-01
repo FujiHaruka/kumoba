@@ -131,7 +131,7 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn record(&self, event: &Event) {
-        let counter = match (event.kind, event.reason) {
+        let counter = match (event.kind, event.stop_reason()) {
             (EventKind::Created, _) => &self.created,
             (EventKind::Started, _) => &self.started,
             (EventKind::Deleted, _) => &self.deleted,

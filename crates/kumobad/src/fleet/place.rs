@@ -130,9 +130,11 @@ pub fn candidates(
             })
         }
     };
+    let disk_room = |host: &Arc<Host>| host.free_disk_bytes().is_none_or(|free| free > 0);
     active.sort_by(|left, right| {
-        free(right)
-            .cmp(&free(left))
+        disk_room(right)
+            .cmp(&disk_room(left))
+            .then_with(|| free(right).cmp(&free(left)))
             .then_with(|| left.record.host_id.cmp(&right.record.host_id))
     });
     Ok(active)

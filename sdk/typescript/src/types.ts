@@ -365,6 +365,12 @@ export type AccessEntry = {
 export type StopReason = "api" | "auto_stop" | "guest_exit" | "crash" | "shutdown" | (string & {});
 
 /**
+ * Why kumobad deleted a sandbox by itself. Newer daemons may report values this SDK does
+ * not know yet; those come through as plain strings.
+ */
+export type DeleteReason = "disk_pressure" | (string & {});
+
+/**
  * What happened to a sandbox. Newer daemons may report values this SDK does not know
  * yet; those come through as plain strings.
  */
@@ -394,11 +400,14 @@ export type SandboxEvent = {
   /** When it happened. */
   at: Date;
   /**
-   * Only on `stopped`: `api` (a stop or delete call), `auto_stop`, `guest_exit` (the guest
+   * On `stopped`: `api` (a stop or delete call), `auto_stop`, `guest_exit` (the guest
    * shut down cleanly), `crash` (the VM ended any other way, including while kumobad was
-   * down) or `shutdown` (kumobad was stopping).
+   * down) or `shutdown` (kumobad was stopping). On `deleted`: `disk_pressure` when kumobad
+   * deleted an old stopped sandbox to make room for a create
+   * (`KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS`); absent for a delete call, a prune or
+   * `autoDeleteMinutes`.
    */
-  reason?: StopReason;
+  reason?: StopReason | DeleteReason;
   /** Events not kept, only on `dropped` markers. */
   dropped?: number;
   /** Names of the secrets removed, only on `secrets_dropped`. */
