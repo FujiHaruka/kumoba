@@ -70,7 +70,7 @@ The sandbox was created from an image older than kumoba 0.3. [Upgrade](/guide/up
 
 Your CLI predates `kumoba shell`. Install the current version with the installer or `npm install -g kumoba@latest`.
 
-## `secret has no destination permitted by sandbox policy`
+## `the new network reaches none of the hosts of secret ...`
 
 The new network doesn't reach any host of one of the sandbox's secrets, so kumobad kept the old network. To narrow it anyway, add `--drop-unreachable-secrets` to `kumoba update` (`"dropUnreachableSecrets": true` in the API, `dropUnreachableSecrets: true` in the TypeScript SDK): those secrets are removed and the new network applies in one step. See [Narrow the network and drop secrets in one call](/http-api#narrow-the-network-and-drop-secrets-in-one-call).
 

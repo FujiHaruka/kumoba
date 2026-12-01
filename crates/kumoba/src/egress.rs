@@ -536,6 +536,13 @@ impl HttpConnectPolicy {
         &self.endpoints
     }
 
+    pub fn allows_any_of(&self, scope: &HttpConnectPolicy) -> bool {
+        scope
+            .endpoints()
+            .iter()
+            .any(|endpoint| self.allows(endpoint))
+    }
+
     pub(crate) fn allows(&self, endpoint: &EgressEndpoint) -> bool {
         if self.public_web {
             return matches!(endpoint.port, 80 | 443);

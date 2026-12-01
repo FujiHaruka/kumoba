@@ -520,13 +520,13 @@ impl Sandbox {
     }
 
     pub fn network_settled(&self) -> impl Future<Output = ()> + Send + 'static {
-        let egress = match &self.phase {
-            Phase::Running(vm) => Some(vm.egress.clone()),
+        let settled = match &self.phase {
+            Phase::Running(vm) => Some(vm.egress.settled()),
             _ => None,
         };
         async move {
-            if let Some(egress) = egress {
-                egress.settled().await;
+            if let Some(settled) = settled {
+                settled.await;
             }
         }
     }

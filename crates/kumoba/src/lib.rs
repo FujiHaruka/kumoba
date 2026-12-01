@@ -94,7 +94,7 @@ pub enum Error {
 
 pub use egress::{EgressEndpoint, HttpConnectPolicy, local_ipv4_addresses};
 
-pub use secrets::{SecretBackup, SecretId, SecretMetadata, SecretStore, SecretValue};
+pub use secrets::{SecretBackup, SecretChange, SecretId, SecretMetadata, SecretStore, SecretValue};
 
 #[cfg(test)]
 mod secrets_vm_tests;

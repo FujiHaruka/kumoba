@@ -93,30 +93,50 @@ fn valid_name(name: &str, hyphen: bool) -> bool {
 }
 
 fn validate_names(bindings: &BTreeMap<String, SecretId>) -> Result<()> {
-    const RESERVED: &[&str] = &[
-        "PATH",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "REQUESTS_CA_BUNDLE",
-        "CURL_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-        "AWS_CA_BUNDLE",
-        "GIT_SSL_CAINFO",
-        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
-    ];
-    if bindings.len() > MAX_BINDINGS {
-        return Err(invalid("at most 32 secret bindings are allowed"));
-    }
-    for name in bindings.keys() {
-        if !valid_name(name, false) || RESERVED.contains(&name.to_ascii_uppercase().as_str()) {
-            return Err(invalid("invalid or reserved secret environment name"));
+    SecretStore::check_env_names(bindings.keys())
+}
+
+pub enum SecretChange {
+    Replace {
+        id: SecretId,
+        value: SecretValue,
+        scope: HttpConnectPolicy,
+    },
+    Create {
+        name: String,
+        value: SecretValue,
+        scope: HttpConnectPolicy,
+    },
+}
+
+impl SecretStore {
+    pub fn check_env_names<'a>(names: impl IntoIterator<Item = &'a String>) -> Result<()> {
+        const RESERVED: &[&str] = &[
+            "PATH",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "AWS_CA_BUNDLE",
+            "GIT_SSL_CAINFO",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+        ];
+        let names: BTreeSet<&String> = names.into_iter().collect();
+        if names.len() > MAX_BINDINGS {
+            return Err(invalid("at most 32 secret bindings are allowed"));
         }
+        for name in names {
+            if !valid_name(name, false) || RESERVED.contains(&name.to_ascii_uppercase().as_str()) {
+                return Err(invalid("invalid or reserved secret environment name"));
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 impl SecretStore {
@@ -154,11 +174,7 @@ impl SecretStore {
         let metadata = SecretMetadata {
             id: SecretId(uuid::Uuid::new_v4()),
             name,
-            placeholder: format!(
-                "{TOKEN_PREFIX}{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            ),
+            placeholder: placeholder(),
             revision: 1,
             scope,
         };
@@ -256,12 +272,90 @@ impl SecretStore {
             .map(SecretBackup))
     }
 
-    pub fn restore(&self, backup: SecretBackup) -> Result<()> {
-        self.records
-            .write()
-            .map_err(|_| poisoned())?
-            .insert(backup.0.metadata.id, backup.0);
-        Ok(())
+    pub fn restore(&self, backup: SecretBackup) -> Result<bool> {
+        let mut records = self.records.write().map_err(|_| poisoned())?;
+        Ok(match records.get_mut(&backup.0.metadata.id) {
+            Some(record) => {
+                *record = backup.0;
+                true
+            }
+            None => false,
+        })
+    }
+
+    pub fn apply(&self, changes: Vec<SecretChange>) -> Result<Vec<SecretId>> {
+        let mut records = self.records.write().map_err(|_| poisoned())?;
+        let mut bytes: usize = records.values().map(|record| record.value.0.len()).sum();
+        let mut count = records.len();
+        let mut names: BTreeSet<&str> = records
+            .values()
+            .map(|record| record.metadata.name.as_str())
+            .collect();
+        let mut replaced = BTreeSet::new();
+        for change in &changes {
+            match change {
+                SecretChange::Replace { id, value, scope } => {
+                    let current = records
+                        .get(id)
+                        .ok_or_else(|| invalid("secret does not exist"))?;
+                    if scope.is_public_web() {
+                        return Err(invalid("secret scopes require exact endpoints"));
+                    }
+                    if !replaced.insert(*id) {
+                        return Err(invalid("a secret is replaced twice"));
+                    }
+                    current
+                        .metadata
+                        .revision
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("secret revision exhausted"))?;
+                    bytes = bytes - current.value.0.len() + value.0.len();
+                }
+                SecretChange::Create { name, value, scope } => {
+                    if scope.is_public_web() {
+                        return Err(invalid("secret scopes require exact endpoints"));
+                    }
+                    if !valid_name(name, true) {
+                        return Err(invalid("invalid secret name"));
+                    }
+                    if !names.insert(name) {
+                        return Err(invalid("secret name already exists"));
+                    }
+                    count += 1;
+                    bytes += value.0.len();
+                }
+            }
+        }
+        if count > MAX_SECRETS || bytes > MAX_VALUE_BYTES {
+            return Err(invalid("secret store capacity exceeded"));
+        }
+        let mut ids = Vec::with_capacity(changes.len());
+        for change in changes {
+            let record = match change {
+                SecretChange::Replace { id, value, scope } => {
+                    let mut metadata = records[&id].metadata.clone();
+                    metadata.revision += 1;
+                    metadata.scope = scope;
+                    StoredSecret {
+                        metadata,
+                        value: Arc::new(value),
+                    }
+                }
+                SecretChange::Create { name, value, scope } => StoredSecret {
+                    metadata: SecretMetadata {
+                        id: SecretId(uuid::Uuid::new_v4()),
+                        name,
+                        placeholder: placeholder(),
+                        revision: 1,
+                        scope,
+                    },
+                    value: Arc::new(value),
+                },
+            };
+            ids.push(record.metadata.id);
+            records.insert(record.metadata.id, Arc::new(record));
+        }
+        Ok(ids)
     }
 
     pub fn delete(&self, id: SecretId) -> Result<bool> {
@@ -310,12 +404,15 @@ impl SecretStore {
 }
 
 fn reaches(record: &StoredSecret, policy: &HttpConnectPolicy) -> bool {
-    record
-        .metadata
-        .scope
-        .endpoints()
-        .iter()
-        .any(|endpoint| policy.allows(endpoint))
+    policy.allows_any_of(&record.metadata.scope)
+}
+
+fn placeholder() -> String {
+    format!(
+        "{TOKEN_PREFIX}{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 #[derive(Clone)]
@@ -608,6 +705,73 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let gone = store.backup(created.id).unwrap().unwrap();
+        assert!(store.delete(created.id).unwrap());
+        assert!(!store.restore(gone).unwrap());
+        assert!(store.get(created.id).unwrap().is_none());
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn apply_changes_every_secret_or_none() {
+        let store = SecretStore::new();
+        let kept = store
+            .create("kept", value("kept-value-1234"), policy("a.example"))
+            .unwrap();
+        let replace = |text: &str, host: &str| SecretChange::Replace {
+            id: kept.id,
+            value: value(text),
+            scope: policy(host),
+        };
+        let create = |name: &str, text: String| SecretChange::Create {
+            name: name.into(),
+            value: SecretValue::new(text).unwrap(),
+            scope: policy("b.example"),
+        };
+        let unchanged = |store: &SecretStore| {
+            let now = store.get(kept.id).unwrap().unwrap();
+            assert_eq!(now.revision, kept.revision);
+            assert_eq!(now.scope.endpoints(), [endpoint("a.example")]);
+            assert_eq!(store.list().unwrap().len(), 1);
+        };
+        let big = "x".repeat(4096);
+        let mut too_many = vec![replace("next-value-1234", "c.example")];
+        too_many.extend((0..1100).map(|index| create(&format!("n{index}"), big.clone())));
+        assert!(store.apply(too_many).is_err());
+        unchanged(&store);
+        for refused in [
+            vec![
+                replace("next-value-1234", "c.example"),
+                create("kept", "other-value-1234".into()),
+            ],
+            vec![
+                replace("next-value-1234", "c.example"),
+                replace("again-value-1234", "c.example"),
+            ],
+            vec![
+                replace("next-value-1234", "c.example"),
+                SecretChange::Replace {
+                    id: SecretId(uuid::Uuid::new_v4()),
+                    value: value("missing-value-1234"),
+                    scope: policy("c.example"),
+                },
+            ],
+        ] {
+            assert!(store.apply(refused).is_err());
+            unchanged(&store);
+        }
+        let ids = store
+            .apply(vec![
+                replace("next-value-1234", "c.example"),
+                create("added", "added-value-1234".into()),
+            ])
+            .unwrap();
+        assert_eq!(ids[0], kept.id);
+        let replaced = store.get(kept.id).unwrap().unwrap();
+        assert_eq!(replaced.revision, kept.revision + 1);
+        assert_eq!(replaced.placeholder, kept.placeholder);
+        assert_eq!(replaced.scope.endpoints(), [endpoint("c.example")]);
+        assert_eq!(store.get(ids[1]).unwrap().unwrap().name, "added");
     }
     const OLD: &str = "old-credential-0123456789";
     const NEW: &str = "new-credential-0123456789";

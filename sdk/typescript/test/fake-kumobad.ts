@@ -538,7 +538,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
           if (unreachable.length > 0 && !patch.dropUnreachableSecrets) {
             send(response, 400, {
               error: "invalid_request",
-              message: "secret has no destination permitted by sandbox policy",
+              message: `the new network reaches none of the hosts of secret ${unreachable.map((secret) => secret.name).join(", ")}; remove it first, or add dropUnreachableSecrets to remove it in the same call`,
             });
             return;
           }

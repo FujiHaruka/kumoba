@@ -58,7 +58,7 @@ kumoba 0.3より前のイメージから作られたサンドボックスです�
 
 お使いのCLIは`kumoba shell`に対応する前のバージョンです。インストーラーか`npm install -g kumoba@latest`で最新版をインストールしてください。
 
-## `secret has no destination permitted by sandbox policy`と表示される
+## `the new network reaches none of the hosts of secret ...`と表示される
 
 新しいネットワークがサンドボックスのシークレットのどれかのホストに1つも届かないため、kumobadは元のネットワークのままにしました。それでも狭めるには、`kumoba update`に`--drop-unreachable-secrets`を付けてください(APIでは`"dropUnreachableSecrets": true`、TypeScript SDKでは`dropUnreachableSecrets: true`)。届かなくなるシークレットの削除と新しいネットワークの適用が1回で行われます。詳しくは[Narrow the network and drop secrets in one call](/http-api#narrow-the-network-and-drop-secrets-in-one-call)を参照してください。
 

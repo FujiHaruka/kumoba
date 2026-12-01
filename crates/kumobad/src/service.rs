@@ -6,7 +6,7 @@ use crate::model::{
 use crate::stderr::Level;
 use kumoba::{
     EgressEndpoint, HttpConnectPolicy, Network, Reservation, Runtime, Sandbox, SandboxConfig,
-    SecretId, SecretStore, SecretValue, State,
+    SecretChange, SecretId, SecretStore, SecretValue, State,
 };
 use serde::Serialize;
 use std::{
@@ -439,6 +439,17 @@ pub struct Service {
     pub delete_secrets_gate: RwLock<()>,
     #[cfg(test)]
     pub delete_secrets_parked: AtomicBool,
+    #[cfg(test)]
+    pub persist_faults: std::sync::Mutex<std::collections::VecDeque<Option<PersistFault>>>,
+    #[cfg(test)]
+    pub secret_writes: AtomicUsize,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersistFault {
+    Before,
+    After,
 }
 
 fn state_name(state: State) -> &'static str {
@@ -520,6 +531,10 @@ impl Service {
             delete_secrets_gate: RwLock::new(()),
             #[cfg(test)]
             delete_secrets_parked: AtomicBool::new(false),
+            #[cfg(test)]
+            persist_faults: std::sync::Mutex::default(),
+            #[cfg(test)]
+            secret_writes: AtomicUsize::new(0),
         });
         service.reconcile().await?;
         service.beat();
@@ -728,13 +743,43 @@ impl Service {
     }
 
     fn persist(&self, meta: &Meta) -> ApiResult<()> {
+        #[cfg(test)]
+        let fault = self.persist_faults.lock().unwrap().pop_front().flatten();
+        #[cfg(test)]
+        if fault == Some(PersistFault::Before) {
+            return Err(std::io::Error::other("injected failure before writing").into());
+        }
         let path = self.meta_path(&meta.id);
         let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("meta dir"))?;
         serde_json::to_writer(&mut file, meta).map_err(std::io::Error::other)?;
         file.as_file().sync_all()?;
         file.persist(&path).map_err(|error| error.error)?;
+        #[cfg(test)]
+        if fault == Some(PersistFault::After) {
+            return Err(std::io::Error::other("injected failure after writing").into());
+        }
         std::fs::File::open(path.parent().expect("meta dir"))?.sync_all()?;
         Ok(())
+    }
+
+    fn save_meta(&self, id: &str, next: &Meta, previous: &Meta) -> ApiResult<()> {
+        match self.persist(next).or_else(|_| self.persist(next)) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.restore_meta(id, previous, error)),
+        }
+    }
+
+    fn restore_meta(&self, id: &str, previous: &Meta, error: ApiError) -> ApiError {
+        match self.persist(previous) {
+            Ok(()) => error,
+            Err(restore) => {
+                let unknown = ApiError::Sandbox(kumoba::Error::OutcomeUnknown(format!(
+                    "{error}; restoring the sandbox's saved settings failed too: {restore}"
+                )));
+                log_error("meta_restore_failed", id, unknown.to_string());
+                unknown
+            }
+        }
     }
 
     fn align_with_log(&self, meta: &mut Meta, kind: EventKind, at_ms: u64) {
@@ -832,8 +877,18 @@ impl Service {
             }
             match network_policy(&meta.network) {
                 Ok(policy) if policy != sandbox.config().network => {
-                    if let Err(error) = sandbox.set_network(policy) {
-                        log_error("network_reconcile_failed", &key, error.into());
+                    let from = network_mode(&sandbox.config().network);
+                    match sandbox.set_network(policy) {
+                        Ok(()) => crate::stderr::event(
+                            Level::Warn,
+                            "network_reconciled",
+                            serde_json::json!({
+                                "sandboxId": key,
+                                "from": from,
+                                "to": meta.network.mode,
+                            }),
+                        ),
+                        Err(error) => log_error("network_reconcile_failed", &key, error),
                     }
                 }
                 Ok(_) => {}
@@ -1217,7 +1272,7 @@ impl Service {
             let mut meta = entry.meta.lock().expect("meta lock");
             let mut next = meta.clone();
             apply_update(&mut next, &request);
-            self.persist(&next).or_else(|_| self.persist(&next))?;
+            self.save_meta(id, &next, &meta)?;
             *meta = next;
             drop(meta);
             return Ok(Updated {
@@ -1227,11 +1282,14 @@ impl Service {
         };
         let policy = network_policy(network)?;
         let mut sandbox = entry.sandbox.lock().await;
+        if !request.drop_unreachable_secrets && matches!(policy, Network::HttpConnect(_)) {
+            self.refuse_unreachable(&entry, &policy)?;
+        }
         let dropped_secrets = {
             let mut meta = entry.meta.lock().expect("meta lock");
             let mut next = meta.clone();
             apply_update(&mut next, &request);
-            self.persist(&next).or_else(|_| self.persist(&next))?;
+            self.save_meta(id, &next, &meta)?;
             let switched = if request.drop_unreachable_secrets {
                 self.drop_unreachable(id, &entry, &mut sandbox, policy)
                     .map(Some)
@@ -1247,17 +1305,10 @@ impl Service {
                     dropped
                 }
                 Err(error) => {
-                    if let Err(restore) = self.persist(&meta) {
-                        log_error("meta_restore_failed", id, restore);
-                    }
                     if let ApiError::Sandbox(kumoba::Error::OutcomeUnknown(message)) = &error {
-                        log_error(
-                            "network_rollback_failed",
-                            id,
-                            ApiError::Status(500, message.clone()),
-                        );
+                        log_error("network_rollback_failed", id, message.clone());
                     }
-                    return Err(error);
+                    return Err(self.restore_meta(id, &meta, error));
                 }
             }
         };
@@ -1276,6 +1327,25 @@ impl Service {
             summary,
             dropped_secrets,
         })
+    }
+
+    fn refuse_unreachable(&self, entry: &Entry, policy: &Network) -> ApiResult<()> {
+        let secrets = entry.secrets.lock().expect("secrets lock").clone();
+        let unreachable = self
+            .store
+            .unreachable(secrets.values().map(|(secret, _)| *secret), policy)?;
+        let names: Vec<&str> = secrets
+            .iter()
+            .filter(|(_, (secret, _))| unreachable.contains(secret))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        Err(ApiError::bad_request(format!(
+            "the new network reaches none of the hosts of secret {}; remove it first, or add dropUnreachableSecrets to remove it in the same call",
+            names.join(", ")
+        )))
     }
 
     fn drop_unreachable(
@@ -1424,7 +1494,14 @@ impl Service {
 
     pub async fn put_secrets(&self, id: &str, specs: Vec<SecretSpec>) -> ApiResult<Vec<String>> {
         let mut staged = Vec::with_capacity(specs.len());
+        let mut names = std::collections::BTreeSet::new();
         for spec in specs {
+            if !names.insert(spec.name.clone()) {
+                return Err(ApiError::bad_request(format!(
+                    "secret {} is listed twice",
+                    spec.name
+                )));
+            }
             if spec.hosts.is_empty() {
                 return Err(ApiError::bad_request(format!(
                     "secret {} has no hosts",
@@ -1440,60 +1517,78 @@ impl Service {
             let value = SecretValue::new(spec.value)?;
             staged.push((spec.name, scope, value, spec.env_vars));
         }
+        SecretStore::check_env_names(staged.iter().flat_map(|(_, _, _, env_vars)| env_vars))?;
         let entry = self.entry(id).await?;
         let mut sandbox = entry.sandbox.lock().await;
-        let mut current = entry.secrets.lock().expect("secrets lock").clone();
+        if !staged.is_empty() {
+            let Network::HttpConnect(policy) = &sandbox.config().network else {
+                return Err(ApiError::bad_request(
+                    "a sandbox with secrets needs an open or allowlist network; change its network first",
+                ));
+            };
+            if let Some((name, ..)) = staged
+                .iter()
+                .find(|(_, scope, ..)| !policy.allows_any_of(scope))
+            {
+                return Err(ApiError::bad_request(format!(
+                    "secret {name} has no host the sandbox's network allows"
+                )));
+            }
+        }
+        let current = entry.secrets.lock().expect("secrets lock").clone();
         let mut backups = Vec::new();
         for (secret, _) in current.values() {
             backups.extend(self.store.backup(*secret)?);
         }
-        let mut created = Vec::new();
-        let mounted = async {
-            let mut next = BTreeMap::new();
-            for (name, scope, value, env_vars) in staged {
-                let secret = match current.remove(&name) {
-                    Some((secret, _)) => {
-                        self.store.rotate(secret, value)?;
-                        self.store.update_scope(secret, scope)?;
-                        secret
-                    }
-                    None => {
-                        let store_name = format!("g_{}", unique_suffix());
-                        let secret = self.store.create(store_name, value, scope)?.id;
-                        created.push(secret);
-                        secret
-                    }
-                };
-                next.insert(name, (secret, env_vars));
-            }
-            let bindings: BTreeMap<String, SecretId> = next
-                .values()
-                .flat_map(|(secret, env_vars)| {
-                    env_vars.iter().map(move |name| (name.clone(), *secret))
-                })
-                .collect();
-            sandbox.update_secret_bindings(bindings.clone()).await?;
-            Ok((next, bindings))
+        let mut changes = Vec::with_capacity(staged.len());
+        let mut env = Vec::with_capacity(staged.len());
+        for (name, scope, value, env_vars) in staged {
+            changes.push(match current.get(&name) {
+                Some((id, _)) => SecretChange::Replace {
+                    id: *id,
+                    value,
+                    scope,
+                },
+                None => SecretChange::Create {
+                    name: format!("g_{}", unique_suffix()),
+                    value,
+                    scope,
+                },
+            });
+            env.push((name, env_vars));
         }
-        .await;
-        let (next, bindings) = match mounted {
-            Ok(mounted) => mounted,
-            Err(error) => {
-                for secret in created {
-                    if let Err(error) = self.store.delete(secret) {
-                        log_error("secret_rollback_failed", id, error.into());
-                    }
+        #[cfg(test)]
+        self.secret_writes.fetch_add(1, Ordering::SeqCst);
+        let ids = self.store.apply(changes)?;
+        let next: BTreeMap<String, (SecretId, Vec<String>)> = env
+            .into_iter()
+            .zip(&ids)
+            .map(|((name, env_vars), id)| (name, (*id, env_vars)))
+            .collect();
+        let bindings: BTreeMap<String, SecretId> = next
+            .values()
+            .flat_map(|(secret, env_vars)| env_vars.iter().map(move |name| (name.clone(), *secret)))
+            .collect();
+        if let Err(error) = sandbox.update_secret_bindings(bindings.clone()).await {
+            let created = ids
+                .iter()
+                .filter(|id| !current.values().any(|(secret, _)| secret == *id));
+            for secret in created {
+                if let Err(error) = self.store.delete(*secret) {
+                    log_error("secret_rollback_failed", id, error);
                 }
-                for backup in backups {
-                    if let Err(error) = self.store.restore(backup) {
-                        log_error("secret_rollback_failed", id, error.into());
-                    }
-                }
-                return Err(error);
             }
-        };
-        for (secret, _) in current.into_values() {
-            if let Err(error) = self.store.delete(secret) {
+            for backup in backups {
+                if let Err(error) = self.store.restore(backup) {
+                    log_error("secret_rollback_failed", id, error);
+                }
+            }
+            return Err(error.into());
+        }
+        for (name, (secret, _)) in &current {
+            if !next.contains_key(name)
+                && let Err(error) = self.store.delete(*secret)
+            {
                 log("secret_delete_failed", id, Some(error.into()));
             }
         }
@@ -1891,7 +1986,17 @@ fn apply_update(meta: &mut Meta, request: &UpdateRequest) {
     }
 }
 
-fn log_error(event: &str, id: &str, error: ApiError) {
+fn network_mode(network: &Network) -> NetworkMode {
+    match network {
+        Network::HttpConnect(policy) if *policy == HttpConnectPolicy::public_web() => {
+            NetworkMode::Open
+        }
+        Network::HttpConnect(_) => NetworkMode::Allowlist,
+        _ => NetworkMode::Blocked,
+    }
+}
+
+fn log_error(event: &str, id: &str, error: impl std::fmt::Display) {
     crate::stderr::event(
         Level::Error,
         event,
@@ -2202,7 +2307,11 @@ mod tests {
         refused.drop_unreachable_secrets = false;
         let error = service.update(&id, refused).await.unwrap_err();
         assert_eq!((error.status(), error.code()), (400, "invalid_request"));
-        assert!(error.to_string().contains("no destination"), "{error}");
+        assert!(
+            error.to_string().contains("secret api;")
+                && error.to_string().contains("dropUnreachableSecrets"),
+            "{error}"
+        );
         assert_eq!(service.summary(&entry).unwrap().state, "stopped");
         assert_eq!(
             entry.meta().network.hosts,
@@ -2383,7 +2492,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_secret_set_leaves_existing_secrets_as_they_were() {
+    async fn a_refused_secret_set_never_touches_the_secrets_in_use() {
         let daemon = crate::testing::Daemon::with_trusting_guest();
         let (service, store) = daemon.service_with_secrets().await;
         let id = created(
@@ -2398,36 +2507,153 @@ mod tests {
             .unwrap();
         let entry = service.entry(&id).await.unwrap();
         let api = bound(&entry)["API_TOKEN"];
-        let before = store.get(api).unwrap().unwrap();
-        let widened = |second: SecretSpec| {
-            vec![
+        let before = serde_json::to_value(store.get(api).unwrap().unwrap()).unwrap();
+        let writes = service.secret_writes.load(Ordering::SeqCst);
+        let widened = SecretSpec {
+            value: "a-new-api-value".into(),
+            hosts: vec!["api.example.com".into(), "other.example".into()],
+            ..secret("api", "api.example.com", "API_TOKEN")
+        };
+        let refused = [
+            (
                 SecretSpec {
-                    value: "a-new-api-value".into(),
-                    hosts: vec!["api.example.com".into(), "other.example".into()],
-                    ..secret("api", "api.example.com", "API_TOKEN")
+                    value: "short".into(),
+                    ..secret("bad", "other.example", "BAD_TOKEN")
                 },
-                second,
-            ]
-        };
-        let invalid = SecretSpec {
-            value: "short".into(),
-            ..secret("bad", "other.example", "BAD_TOKEN")
-        };
-        let unreachable = secret("far", "far.example", "FAR_TOKEN");
-        for second in [invalid, unreachable] {
-            let error = service.put_secrets(&id, widened(second)).await.unwrap_err();
+                "visible ASCII",
+            ),
+            (
+                secret("far", "far.example", "FAR_TOKEN"),
+                "secret far has no host",
+            ),
+            (secret("path", "other.example", "PATH"), "reserved"),
+            (
+                secret("api", "other.example", "OTHER_TOKEN"),
+                "listed twice",
+            ),
+        ];
+        for (second, reason) in refused {
+            let error = service
+                .put_secrets(&id, vec![widened.clone(), second])
+                .await
+                .unwrap_err();
             assert_eq!(error.status(), 400, "{error}");
-            let after = store.get(api).unwrap().unwrap();
+            assert!(error.to_string().contains(reason), "{error}");
             assert_eq!(
-                serde_json::to_value(&after).unwrap(),
-                serde_json::to_value(&before).unwrap()
+                serde_json::to_value(store.get(api).unwrap().unwrap()).unwrap(),
+                before
             );
             assert_eq!(store.list().unwrap().len(), 1);
             assert_eq!(bound(&entry), [("API_TOKEN".to_string(), api)].into());
-            let session = entry.sandbox.lock().await.config().secrets.clone();
-            assert_eq!(session, bound(&entry));
         }
-        assert_consistent(&service, &store, &id, 0).await;
+        assert_eq!(service.secret_writes.load(Ordering::SeqCst), writes);
+        service
+            .update(
+                &id,
+                serde_json::from_str(r#"{"network":{"mode":"blocked"}}"#).unwrap(),
+            )
+            .await
+            .unwrap();
+        let error = service
+            .put_secrets(&id, vec![secret("api", "api.example.com", "API_TOKEN")])
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), 400, "{error}");
+        assert_eq!(service.secret_writes.load(Ordering::SeqCst), writes);
+        assert_eq!(
+            serde_json::to_value(store.get(api).unwrap().unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(bound(&entry), [("API_TOKEN".to_string(), api)].into());
+        assert_eq!(entry.sandbox.lock().await.config().secrets, bound(&entry));
+    }
+
+    fn saved_network(daemon: &crate::testing::Daemon, id: &str) -> NetworkMode {
+        let meta: Meta = serde_json::from_slice(
+            &std::fs::read(daemon.meta_dir().join(format!("{id}.json"))).unwrap(),
+        )
+        .unwrap();
+        meta.network.mode
+    }
+
+    #[tokio::test]
+    async fn a_failed_settings_save_leaves_the_old_settings_or_says_the_outcome_is_unknown() {
+        use PersistFault::{After, Before};
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_secs(60), |config| {
+                config.secret_store = Some(SecretStore::new());
+            })
+            .await;
+        let service = daemon.service(runtime).await;
+        let id = created(
+            &service,
+            r#"{"image":"default","network":{"mode":"blocked"}}"#,
+        )
+        .await;
+        service.start(&id).await.unwrap();
+        let entry = service.entry(&id).await.unwrap();
+        let open = || serde_json::from_str(r#"{"network":{"mode":"open"}}"#).unwrap();
+        let labels = || serde_json::from_str(r#"{"labels":{"team":"a"}}"#).unwrap();
+        type Case = (
+            &'static str,
+            fn() -> UpdateRequest,
+            Vec<Option<PersistFault>>,
+            u16,
+        );
+        let cases: [Case; 5] = [
+            ("switch refused", open, vec![None, None], 422),
+            (
+                "switch refused, restore fails",
+                open,
+                vec![None, Some(Before)],
+                500,
+            ),
+            (
+                "save fails after writing",
+                open,
+                vec![Some(After), Some(After), None],
+                500,
+            ),
+            (
+                "save and restore fail",
+                open,
+                vec![Some(After), Some(After), Some(Before)],
+                500,
+            ),
+            (
+                "labels save fails",
+                labels,
+                vec![Some(After), Some(After), None],
+                500,
+            ),
+        ];
+        for (case, request, faults, status) in cases {
+            *service.persist_faults.lock().unwrap() = faults.into();
+            let error = service.update(&id, request()).await.unwrap_err();
+            assert_eq!(error.status(), status, "{case}: {error}");
+            assert!(service.persist_faults.lock().unwrap().is_empty(), "{case}");
+            assert_eq!(entry.meta().network.mode, NetworkMode::Blocked, "{case}");
+            assert!(entry.meta().labels.is_empty(), "{case}");
+            let restored = !matches!(
+                case,
+                "switch refused, restore fails" | "save and restore fail"
+            );
+            if restored {
+                assert_eq!(saved_network(&daemon, &id), NetworkMode::Blocked, "{case}");
+            } else {
+                assert!(error.to_string().contains("restoring"), "{case}: {error}");
+                let logged = crate::stderr::recorded::matching(|line| {
+                    line["event"] == "meta_restore_failed" && line["sandboxId"] == id.as_str()
+                });
+                assert_eq!(logged.last().unwrap()["level"], "error", "{case}");
+            }
+            assert_eq!(
+                entry.sandbox.lock().await.config().network,
+                Network::Disabled,
+                "{case}"
+            );
+        }
     }
 
     #[tokio::test]
