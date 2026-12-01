@@ -90,6 +90,9 @@ async fn serve_guest(dir: PathBuf) {
                         clock: false,
                         upload: false,
                     },
+                    Request::Read { path, .. } if path == "/etc/ssl/certs/ca-certificates.crt" => {
+                        Response::Ok
+                    }
                     Request::Shutdown => {
                         end(&dir, 0);
                         Response::Ok

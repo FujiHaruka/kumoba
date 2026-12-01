@@ -1056,7 +1056,13 @@ async fn serve(
             accepted = listener.accept(), if relays.len() < limit => {
                 let (stream, _) = match accepted {
                     Ok(value) => value,
-                    Err(error) => break Err(error),
+                    Err(error) => match accept_pause(&error) {
+                        Some(pause) => {
+                            tokio::time::sleep(pause).await;
+                            continue;
+                        }
+                        None => break Err(error),
+                    },
                 };
                 let policies = policies.clone();
                 let inspection = inspection.clone();
@@ -1069,6 +1075,14 @@ async fn serve(
     drop(listener);
     relays.shutdown().await;
     result
+}
+
+fn accept_pause(error: &io::Error) -> Option<Duration> {
+    match error.raw_os_error() {
+        Some(libc::EMFILE | libc::ENFILE) => Some(Duration::from_millis(100)),
+        Some(libc::ECONNABORTED) => Some(Duration::ZERO),
+        _ => None,
+    }
 }
 
 pub(crate) fn raw_target(authority: &str) -> Option<(String, u16)> {
@@ -1245,7 +1259,9 @@ async fn connection(
                 };
             }
             Err(error) => {
-                if let Some((host, port)) = raw_connect_target(&head) {
+                if let Some((host, port)) = raw_connect_target(&head)
+                    && policy.is_some()
+                {
                     scope.record(&host, port, AccessDecision::Denied);
                 }
                 let status: &[u8] = if error.kind() == io::ErrorKind::Unsupported {
@@ -1271,7 +1287,9 @@ async fn connection(
         policy.is_some_and(|policy| policy.allows_target(&target))
     };
     if !allows(policy.as_deref()) {
-        scope.record(&host, port, AccessDecision::Denied);
+        if policy.is_some() {
+            scope.record(&host, port, AccessDecision::Denied);
+        }
         response(
             &mut client,
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1315,7 +1333,9 @@ async fn connection(
         policy
     };
     if !allows(policy.as_deref()) {
-        scope.record(&host, port, AccessDecision::Denied);
+        if policy.is_some() {
+            scope.record(&host, port, AccessDecision::Denied);
+        }
         response(
             &mut client,
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -3830,7 +3850,7 @@ mod tests {
         assert!(echoes(&mut back).await);
         drop(back);
 
-        let seen = settled(&records, 9).await;
+        let seen = settled(&records, 7).await;
         broker.shutdown().await.unwrap();
         use AccessDecision::{Allowed, Denied, Revoked};
         assert_eq!(
@@ -3838,12 +3858,10 @@ mod tests {
             [
                 ("93.184.216.90".to_string(), 443, Allowed),
                 ("93.184.216.90".to_string(), 443, Denied),
-                ("93.184.216.90".to_string(), 443, Denied),
                 ("93.184.216.90".to_string(), 443, Revoked),
                 ("93.184.216.91".to_string(), 443, Denied),
                 ("93.184.216.91".to_string(), 443, Revoked),
                 ("93.184.216.91".to_string(), 443, Revoked),
-                ("web.swap.example".to_string(), 443, Denied),
                 ("web.swap.example".to_string(), 443, Revoked),
             ]
         );
@@ -3876,6 +3894,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(reply.starts_with("HTTP/1.1 405"), "{reply}");
+        let mut garbled = UnixStream::connect(&path).await.unwrap();
+        garbled
+            .write_all(b"CONNECT 93.184.216.95:443 HTTP/9\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        timeout(Duration::from_secs(2), garbled.read_to_string(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert!(records.lock().unwrap().is_empty());
 
         switch.set(Some(
             HttpConnectPolicy::allowlist(["93.184.216.95"]).unwrap(),
@@ -3886,20 +3916,31 @@ mod tests {
         assert!(closed(&mut tunnel).await);
         assert_eq!(status(&path, "93.184.216.95:443").await, 403);
 
-        let seen = settled(&records, 6).await;
-        broker.shutdown().await.unwrap();
-        use AccessDecision::{Denied, Revoked};
         assert_eq!(
-            seen,
-            [
-                ("169.254.169.254".to_string(), 80, Denied),
-                ("93.184.216.95".to_string(), 443, Denied),
-                ("93.184.216.95".to_string(), 443, Denied),
-                ("93.184.216.95".to_string(), 443, Revoked),
-                ("metadata.google.internal".to_string(), 80, Denied),
-                ("stalled.blocked.example".to_string(), 443, Denied),
-            ]
+            settled(&records, 1).await,
+            [("93.184.216.95".to_string(), 443, AccessDecision::Revoked)]
         );
+        assert_eq!(status(&path, "stalled.blocked.example:443").await, 403);
+        broker.shutdown().await.unwrap();
+        assert_eq!(records.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_broker_keeps_accepting_through_fd_pressure_and_aborted_clients() {
+        for (code, pause) in [
+            (libc::EMFILE, Some(Duration::from_millis(100))),
+            (libc::ENFILE, Some(Duration::from_millis(100))),
+            (libc::ECONNABORTED, Some(Duration::ZERO)),
+            (libc::EBADF, None),
+            (libc::EINVAL, None),
+        ] {
+            assert_eq!(
+                accept_pause(&io::Error::from_raw_os_error(code)),
+                pause,
+                "{code}"
+            );
+        }
+        assert_eq!(accept_pause(&io::Error::other("closed")), None);
     }
 
     #[tokio::test]

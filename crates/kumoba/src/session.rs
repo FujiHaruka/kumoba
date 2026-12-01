@@ -30,6 +30,7 @@ const MACOS_BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 const OUTDATED_MACOS_AGENT: &str = "this macOS sandbox's guest agent is from another kumoba release; run `kumobad macos-image` to update the image, then create the sandbox again";
 const MACOS_STOP_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_LIMIT_EXIT: i32 = 75;
+const NO_PROXY: &str = "localhost,127.0.0.1,::1,0.0.0.0,sandbox";
 
 pub type Tunnel = UnixStream;
 
@@ -469,16 +470,14 @@ impl Sandbox {
         }
         if let Some(authority) = &self.inner.authority {
             let certificate = authority.certificate_pem();
-            match self.install_trust(&certificate).await {
-                Ok(()) => {}
-                Err(Error::Guest(error))
-                    if matches!(self.manifest.config.network, Network::Disabled) =>
-                {
-                    if let Phase::Running(vm) = &mut self.phase {
-                        vm.untrusted = Some(error);
-                    }
+            let installed = self.install_trust(&certificate).await;
+            let blocked = matches!(self.manifest.config.network, Network::Disabled);
+            match (installed, &mut self.phase) {
+                (Ok(()), _) => {}
+                (Err(error), Phase::Running(vm)) if blocked && !vm.tainted => {
+                    vm.untrusted = Some(error.to_string());
                 }
-                Err(error) => {
+                (Err(error), _) => {
                     self.force_stop().await?;
                     return Err(error);
                 }
@@ -515,7 +514,7 @@ impl Sandbox {
             (State::Running, Phase::Running(vm)) => match (&vm.untrusted, &network) {
                 (Some(error), Network::HttpConnect(_)) => {
                     return Err(Error::Guest(format!(
-                        "the network can't be turned on: the guest refused the proxy's CA certificate at start: {error}"
+                        "the network can't be turned on: installing the proxy's CA certificate in the guest failed at start: {error}"
                     )));
                 }
                 _ => Some(vm.egress.clone()),
@@ -744,7 +743,7 @@ impl Sandbox {
             command
                 .env
                 .entry(name.into())
-                .or_insert_with(|| "localhost,127.0.0.1".into());
+                .or_insert_with(|| NO_PROXY.into());
         }
         if matches!(&self.phase, Phase::Running(vm) if vm.desktop.is_some()) {
             command
@@ -767,14 +766,22 @@ impl Sandbox {
                 command.env.insert(name, placeholder);
             }
             if matches!(&self.phase, Phase::Running(vm) if vm.untrusted.is_none()) {
-                for name in ["SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"] {
-                    command
-                        .env
-                        .insert(name.into(), "/tmp/kumoba-ca-bundle.pem".into());
+                let blocked = matches!(self.manifest.config.network, Network::Disabled);
+                for (name, path) in [
+                    ("SSL_CERT_FILE", "/tmp/kumoba-ca-bundle.pem"),
+                    ("CURL_CA_BUNDLE", "/tmp/kumoba-ca-bundle.pem"),
+                    ("REQUESTS_CA_BUNDLE", "/tmp/kumoba-ca-bundle.pem"),
+                    ("NODE_EXTRA_CA_CERTS", "/tmp/kumoba-ca.pem"),
+                ] {
+                    if blocked {
+                        command
+                            .env
+                            .entry(name.into())
+                            .or_insert_with(|| path.into());
+                    } else {
+                        command.env.insert(name.into(), path.into());
+                    }
                 }
-                command
-                    .env
-                    .insert("NODE_EXTRA_CA_CERTS".into(), "/tmp/kumoba-ca.pem".into());
             }
         }
         command.validate()?;
@@ -1312,11 +1319,34 @@ mod tests {
             for name in ["HTTPS_PROXY", "https_proxy", "http_proxy"] {
                 assert_eq!(command.env[name], "http://127.0.0.1:3128");
             }
+            for name in ["NO_PROXY", "no_proxy"] {
+                let bypassed: Vec<&str> = command.env[name].split(',').collect();
+                for local in ["localhost", "127.0.0.1", "::1", "0.0.0.0", "sandbox"] {
+                    assert!(bypassed.contains(&local), "{name} misses {local}");
+                }
+            }
             assert_eq!(
                 command.env.get("SSL_CERT_FILE").map(String::as_str),
                 untrusted.is_none().then_some("/tmp/kumoba-ca-bundle.pem"),
             );
         }
+        let (host, _guest) = UnixStream::pair().unwrap();
+        sandbox.phase = Phase::Running(Box::new(running(host).vm));
+        let own = Command::new("/bin/true")
+            .env("SSL_CERT_FILE", "/srv/own.pem")
+            .env("NODE_EXTRA_CA_CERTS", "/srv/own.pem")
+            .env("NO_PROXY", "intranet.local");
+        let blocked = sandbox.prepare_command(own.clone()).unwrap();
+        assert_eq!(blocked.env["SSL_CERT_FILE"], "/srv/own.pem");
+        assert_eq!(blocked.env["NODE_EXTRA_CA_CERTS"], "/srv/own.pem");
+        assert_eq!(blocked.env["CURL_CA_BUNDLE"], "/tmp/kumoba-ca-bundle.pem");
+        assert_eq!(blocked.env["NO_PROXY"], "intranet.local");
+        sandbox
+            .set_network(Network::HttpConnect(HttpConnectPolicy::public_web()))
+            .unwrap();
+        let networked = sandbox.prepare_command(own).unwrap();
+        assert_eq!(networked.env["SSL_CERT_FILE"], "/tmp/kumoba-ca-bundle.pem");
+        assert_eq!(networked.env["NODE_EXTRA_CA_CERTS"], "/tmp/kumoba-ca.pem");
         sandbox.phase = Phase::Stopped;
     }
 

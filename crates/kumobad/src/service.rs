@@ -2399,7 +2399,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_guest_that_refuses_the_proxy_ca_still_starts_blocked_but_keeps_its_network_off() {
+    async fn a_failed_ca_install_still_starts_blocked_but_keeps_its_network_off() {
         let daemon = crate::testing::Daemon::with_guest();
         let runtime = daemon
             .runtime_tuned(Duration::from_secs(60), |config| {
@@ -2425,6 +2425,8 @@ mod tests {
             proxy_status(&egress, "example.com:443").await,
             "HTTP/1.1 403"
         );
+        let networked = created(&service, r#"{"image":"default","network":{"mode":"open"}}"#).await;
+        assert!(service.start(&networked).await.is_err());
     }
 
     async fn created(service: &Service, body: &str) -> String {

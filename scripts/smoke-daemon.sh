@@ -84,8 +84,9 @@ keep_id=$(api -X POST http://d/v1/sandboxes -H 'content-type: application/json' 
 api -X POST "http://d/v1/sandboxes/$keep_id/start" >/dev/null
 api -X POST "http://d/v1/sandboxes/$keep_id/exec" -H 'content-type: application/json' \
   -d '{"argv":["/bin/sh","-c","echo survived > /workspace/restart.txt"],"timeoutMs":10000}' >/dev/null
-opened=$(api -X PATCH "http://d/v1/sandboxes/$keep_id" -H 'content-type: application/json' -d '{"network":{"mode":"allowlist","hosts":["pypi.org","*.github.com"]}}')
-check network-while-blocked "$opened" '"mode":"allowlist"'
+opened=$(curl -sS -w ' status=%{http_code}' --unix-socket "$socket" -H "authorization: Bearer $token" -X PATCH "http://d/v1/sandboxes/$keep_id" -H 'content-type: application/json' -d '{"network":{"mode":"allowlist","hosts":["pypi.org","*.github.com"]}}')
+check network-while-blocked "$opened" 'status=200'
+check network-while-blocked-mode "$opened" '"mode":"allowlist"'
 check network-while-blocked-started "$opened" '"state":"started"'
 api -X PATCH "http://d/v1/sandboxes/$keep_id" -H 'content-type: application/json' -d '{"network":{"mode":"blocked"}}' >/dev/null
 KUMOBA_URL="unix://$socket" KUMOBA_TOKEN="$token" bash scripts/cli-smoke.sh .local/bin/kumoba
