@@ -3,14 +3,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/host-env.sh
 bash scripts/build.sh
-version=3.22.6
+version=3.24.4
 case "$alpine_arch" in
-  aarch64) digest=821565fa8f3953eefd12497b166b4b50add2f7c57fb312e75862f5867e06fefe ;;
-  x86_64) digest=27694aaa55fd7a9e3ef596e0ad4eb66802308bb20172b17030cd5f4d8ae9bac2 ;;
+  aarch64) digest=4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de ;;
+  x86_64) digest=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012 ;;
 esac
 archive=".local/downloads/alpine-minirootfs-${version}-${alpine_arch}.tar.gz"
 mkdir -p .local/downloads
-[[ -f "$archive" ]] || curl --fail --location --retry 2 "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/${alpine_arch}/alpine-minirootfs-${version}-${alpine_arch}.tar.gz" -o "$archive"
+[[ -f "$archive" ]] || curl --fail --location --retry 2 "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/${alpine_arch}/alpine-minirootfs-${version}-${alpine_arch}.tar.gz" -o "$archive"
 printf '%s  %s\n' "$digest" "$archive" | verify_sha256
 staging=$(mktemp -d .local/rootfs.XXXXXX)
 trap 'rm -rf "$staging" "${staging}.owners"' EXIT
