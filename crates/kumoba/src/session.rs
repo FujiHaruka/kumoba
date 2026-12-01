@@ -560,9 +560,7 @@ impl Sandbox {
             check.validate()?;
         } else {
             next.validate()?;
-            if live.is_some() {
-                self.inner.validate_secrets(&next)?;
-            }
+            self.inner.validate_secrets(&next)?;
         }
         let policy = next.network.policy();
         let previous = std::mem::replace(&mut self.manifest.config, next);

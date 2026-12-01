@@ -3857,6 +3857,18 @@ async fn a_network_update_through_the_fleet_drops_the_secrets_it_no_longer_reach
         .await;
     assert_eq!(status, 200, "{mounted}");
     let narrower = json!({"mode": "allowlist", "hosts": ["other.example"]});
+    let (status, _, refused) = fleet
+        .call(
+            "PATCH",
+            &format!("/v1/sandboxes/{id}"),
+            json!({"network": narrower}),
+        )
+        .await;
+    assert_eq!(
+        (status, refused["error"].as_str()),
+        (400, Some("invalid_request")),
+        "{refused}"
+    );
     let (status, _, narrowed) = fleet
         .call(
             "PATCH",

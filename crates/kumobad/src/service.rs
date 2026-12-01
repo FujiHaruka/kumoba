@@ -2178,6 +2178,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stopped_sandbox_refuses_a_network_its_secrets_cannot_reach() {
+        let daemon = crate::testing::Daemon::with_trusting_guest();
+        let (service, store) = daemon.service_with_secrets().await;
+        let id = created(
+            &service,
+            r#"{"image":"default","network":{"mode":"allowlist","hosts":["api.example.com","other.example"]}}"#,
+        )
+        .await;
+        service
+            .put_secrets(
+                &id,
+                vec![
+                    secret("api", "api.example.com", "API_TOKEN"),
+                    secret("other", "other.example", "OTHER_TOKEN"),
+                ],
+            )
+            .await
+            .unwrap();
+        let entry = service.entry(&id).await.unwrap();
+        let wide = allowlist(&["api.example.com", "other.example"]).unwrap();
+        let mut refused = network(&["other.example"]);
+        refused.drop_unreachable_secrets = false;
+        let error = service.update(&id, refused).await.unwrap_err();
+        assert_eq!((error.status(), error.code()), (400, "invalid_request"));
+        assert!(error.to_string().contains("no destination"), "{error}");
+        assert_eq!(service.summary(&entry).unwrap().state, "stopped");
+        assert_eq!(
+            entry.meta().network.hosts,
+            ["api.example.com", "other.example"]
+        );
+        assert_eq!(entry.sandbox.lock().await.config().network, wide);
+        assert_eq!(bound(&entry).len(), 2);
+        assert_eq!(store.list().unwrap().len(), 2);
+
+        let updated = service
+            .update(&id, network(&["other.example"]))
+            .await
+            .unwrap();
+        assert_eq!(updated.dropped_secrets, Some(vec!["api".to_string()]));
+        assert_eq!(
+            entry.sandbox.lock().await.config().network,
+            allowlist(&["other.example"]).unwrap()
+        );
+        service.start(&id).await.unwrap();
+        assert_consistent(&service, &store, &id, 0).await;
+    }
+
+    #[tokio::test]
     async fn dropping_secrets_needs_a_network_and_works_on_a_stopped_sandbox() {
         let daemon = crate::testing::Daemon::with_trusting_guest();
         let (service, store) = daemon.service_with_secrets().await;
