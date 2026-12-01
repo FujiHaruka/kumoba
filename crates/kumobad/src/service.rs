@@ -2369,14 +2369,18 @@ mod tests {
         )
         .await;
         assert_eq!(service.start(&id).await.unwrap().state, "started");
+        let boot = daemon.last_boot();
+        let egress = boot.join("egress.sock");
+        assert_eq!(
+            proxy_status(&egress, "allowed.invalid:443").await,
+            "HTTP/1.1 403"
+        );
         let allowlist =
             serde_json::from_str(r#"{"network":{"mode":"allowlist","hosts":["allowed.invalid"]}}"#)
                 .unwrap();
         let summary = service.update(&id, allowlist).await.unwrap();
         assert_eq!(summary.state, "started");
         assert_eq!(summary.meta.network.mode, NetworkMode::Allowlist);
-        let boot = daemon.last_boot();
-        let egress = boot.join("egress.sock");
         assert_ne!(
             proxy_status(&egress, "allowed.invalid:443").await,
             "HTTP/1.1 403"
