@@ -19,7 +19,7 @@ scripts/build-image.sh default          # → .local/images/default.raw (16 GB s
 DISK_SIZE=32G scripts/build-image.sh default
 ```
 
-The script builds for the host's architecture and needs no root privileges.
+The script builds for the host's architecture and needs no root privileges, only Docker with buildx. BuildKit streams the finished filesystem straight into `mkfs.ext4`, so the image never enters Docker's image store and dockerd's memory stays far below the image size, also for a multi-GB image on a small CI runner.
 
 ## The test image
 
@@ -36,6 +36,18 @@ Any Linux root filesystem works as long as:
 
 Put your Dockerfile and any `rootfs/` overlay in `images/<name>/` and run `scripts/build-image.sh <name>`. The script copies `kumoba-guest` and `kumoba-view` into the build context for you.
 
+## From an existing image
+
+If you already maintain a container image for your sandboxes, turn it into a kumoba image with one command:
+
+```sh
+scripts/build-image.sh --from ghcr.io/acme/sandbox:1.4 acme   # → .local/images/acme.raw
+```
+
+The script adds `kumoba-guest`, `kumoba-view` and the `kumoba-desktop` helper to `/usr/local/bin` on top of that image, plus the proxy settings of the default image's overlay for interactive shells (`/etc/profile.d/kumoba-proxy.sh`) and Chromium (`/etc/chromium/policies/managed/kumoba-proxy.json`), and writes the result like any other image. It leaves the image's other files alone, so its own `/etc/pip.conf` or `/etc/hosts` stays; `kumoba-guest` adds the `sandbox` name to `/etc/hosts` at boot.
+
+The image must have a variant for the host's architecture (`linux/arm64` on Apple silicon and ARM Linux, `linux/amd64` on x86_64). The reference can be any image Docker can pull, or one in the local image store when the builder uses the docker driver (the default unless you ran `docker buildx use`). Docker uses a tag it already has, so run `docker pull` first to pick up a newer one. The rules above still apply: the image needs `/bin/sh`, and the desktop packages for `sandbox.desktop`. Only the filesystem is used: `kumoba-guest` is the VM's init, so the image's `ENTRYPOINT`, `CMD`, `USER` and `ENV` don't apply.
+
 ## Sizing
 
-An image file is sparse: it shows the guest's full disk size but uses only what the image contains, about 1.5 GB for `default`. On APFS, XFS and Btrfs each new sandbox costs only what it writes. On ext4 each sandbox costs the image's used size.
+An image file is sparse: it shows the guest's full disk size but uses only what the image contains, about 1.5 GB for `default`. kumobad keeps one read-only copy of each image version in its state directory: a clone on APFS, XFS and Btrfs, and a real copy of the used blocks, made once, on ext4 and other Linux filesystems that can't clone files. Each new sandbox is a clone of that copy or, on ext4, a copy-on-write layer over it, so it costs only what it writes. `KUMOBAD_DISK_MODE=copy` gives every sandbox a full copy instead. See [Disks](/architecture#disks).

@@ -108,12 +108,8 @@ pub async fn run() -> io::Result<()> {
 
 fn ensure_hosts() -> io::Result<()> {
     let current = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
-    if current.lines().any(|line| {
-        line.split_whitespace()
-            .skip(1)
-            .any(|name| name == "localhost")
-    }) {
-        return Ok(());
+    match crate::hosts::with_sandbox(&current) {
+        Some(hosts) => std::fs::write("/etc/hosts", hosts),
+        None => Ok(()),
     }
-    std::fs::write("/etc/hosts", "127.0.0.1 localhost sandbox\n::1 localhost\n")
 }

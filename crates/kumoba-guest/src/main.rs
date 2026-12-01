@@ -11,6 +11,8 @@ mod egress;
 mod execute;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod files;
+#[cfg(any(target_os = "linux", test))]
+mod hosts;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
