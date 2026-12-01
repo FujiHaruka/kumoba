@@ -408,8 +408,9 @@ export type SandboxEvent = {
   /** The network mode after the change, only on `network_changed`; it can equal `previousMode`. */
   mode?: NetworkMode | (string & {});
   /**
-   * Only on `network_changed`: true when the change closed open connections the new policy
-   * no longer allows. Always false for a stopped sandbox.
+   * Only on `network_changed`: true when the change closed established connections the new
+   * policy no longer allows, each with a `revoked` access log entry. Always false for a
+   * stopped sandbox.
    */
   revoked?: boolean;
 };

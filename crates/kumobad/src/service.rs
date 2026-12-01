@@ -1324,9 +1324,10 @@ impl Service {
         {
             self.refuse_unreachable(&entry, &policy)?;
         }
+        let previous_mode = network_mode(&sandbox.config().network);
         let changed = policy != sandbox.config().network;
         let at_ms = now_ms();
-        let (dropped_secrets, change) = {
+        let (dropped_secrets, revoked, next) = {
             let mut meta = entry.meta.lock().expect("meta lock");
             let mut next = meta.clone();
             apply_update(&mut next, &request);
@@ -1345,9 +1346,8 @@ impl Service {
             };
             match switched {
                 Ok((revoked, dropped)) => {
-                    let modes = (meta.network.mode, next.network.mode);
-                    *meta = next;
-                    (dropped, changed.then_some((modes, revoked > 0)))
+                    *meta = next.clone();
+                    (dropped, revoked, next)
                 }
                 Err(error) => {
                     if let ApiError::Sandbox(kumoba::Error::OutcomeUnknown(message)) = &error {
@@ -1357,24 +1357,24 @@ impl Service {
                 }
             }
         };
-        let settled = sandbox.network_settled();
-        drop(sandbox);
-        if let Some((modes, revoked)) = change {
+        if changed {
             self.record(Event::network_changed(
                 id,
-                entry.meta().labels,
+                next.labels.clone(),
                 at_ms,
-                modes,
-                revoked,
+                (previous_mode, next.network.mode),
+                revoked > 0,
             ));
         }
         if let Some(names) = dropped_secrets.as_ref().filter(|names| !names.is_empty()) {
             self.record(Event {
                 secrets: names.clone(),
-                ..Event::new(EventKind::SecretsDropped, id, entry.meta().labels, now_ms())
+                ..Event::new(EventKind::SecretsDropped, id, next.labels, now_ms())
             });
             log("secrets_dropped", id, None);
         }
+        let settled = sandbox.network_settled();
+        drop(sandbox);
         let summary = self.summary(&entry)?;
         settled.await;
         Ok(Updated {
@@ -2963,6 +2963,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved.network_changed_at_ms, Some(event.at_ms));
+
+        let hosts = |hosts: &str| {
+            serde_json::from_str(&format!(
+                r#"{{"network":{{"mode":"allowlist","hosts":{hosts}}}}}"#
+            ))
+            .unwrap()
+        };
+        let narrowed = service
+            .update(&id, hosts(r#"["b.example","a.example"]"#))
+            .await
+            .unwrap()
+            .summary;
+        for same in [
+            r#"["a.example","b.example"]"#,
+            r#"["a.example","b.example","a.example","b.example"]"#,
+        ] {
+            let summary = service.update(&id, hosts(same)).await.unwrap().summary;
+            assert_eq!(
+                summary.meta.network_changed_at_ms, narrowed.meta.network_changed_at_ms,
+                "{same}"
+            );
+        }
+        assert_eq!(all_events(&service).await.len(), seen + 2);
     }
 
     #[tokio::test]
@@ -3794,6 +3817,64 @@ mod tests {
             .filter(|event| event.kind == EventKind::NetworkChanged)
             .count();
         assert_eq!(changes, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_updates_and_a_delete_record_events_in_the_order_they_took_effect() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let update = |id: &str, by: &str, network: &str| {
+            let service = service.clone();
+            let id = id.to_string();
+            let request: UpdateRequest = serde_json::from_str(&format!(
+                r#"{{"labels":{{"by":"{by}"}},"network":{network}}}"#
+            ))
+            .unwrap();
+            tokio::spawn(async move { service.update(&id, request).await })
+        };
+        let open = r#"{"mode":"open"}"#;
+        let allowlist = r#"{"mode":"allowlist","hosts":["x.example"]}"#;
+        for _ in 0..30 {
+            let id = created(&service, BLOCKED).await;
+            let (first, second) = tokio::join!(update(&id, "a", open), update(&id, "b", allowlist));
+            first.unwrap().unwrap();
+            second.unwrap().unwrap();
+            let entry = service.entry(&id).await.unwrap();
+            let changes: Vec<Event> = all_events(&service)
+                .await
+                .into_iter()
+                .filter(|event| event.sandbox_id == id && event.kind == EventKind::NetworkChanged)
+                .collect();
+            assert_eq!(changes.len(), 2, "{changes:?}");
+            assert_eq!(changes[0].previous_mode, Some(NetworkMode::Blocked));
+            assert_eq!(changes[1].previous_mode, changes[0].mode);
+            assert_eq!(changes[1].mode, Some(entry.meta().network.mode));
+            assert_eq!(entry.meta().network_changed_at_ms, Some(changes[1].at_ms));
+            for change in &changes {
+                let by = if change.mode == Some(NetworkMode::Open) {
+                    "a"
+                } else {
+                    "b"
+                };
+                assert_eq!(change.labels["by"], by, "{changes:?}");
+            }
+
+            let patched = update(&id, "c", open);
+            let deleted = {
+                let service = service.clone();
+                let id = id.clone();
+                tokio::spawn(async move { service.delete(&id).await })
+            };
+            let _ = patched.await.unwrap();
+            deleted.await.unwrap().unwrap();
+            let kinds: Vec<EventKind> = all_events(&service)
+                .await
+                .into_iter()
+                .filter(|event| event.sandbox_id == id)
+                .map(|event| event.kind)
+                .collect();
+            assert_eq!(kinds.last(), Some(&EventKind::Deleted), "{kinds:?}");
+        }
     }
 
     async fn next_event(service: &Service, seen: usize) -> Event {
