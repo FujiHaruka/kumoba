@@ -145,6 +145,8 @@ pub struct Meta {
     pub moved_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_changed_at_ms: Option<u64>,
 }
 
 impl Meta {

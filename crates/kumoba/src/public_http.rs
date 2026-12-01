@@ -203,6 +203,7 @@ async fn forward(
         .allowed
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(endpoint);
+    scope.established();
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(remote))
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;

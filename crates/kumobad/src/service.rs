@@ -932,15 +932,29 @@ impl Service {
                 Ok(policy) if policy != sandbox.config().network => {
                     let from = network_mode(&sandbox.config().network);
                     match sandbox.set_network(policy) {
-                        Ok(()) => crate::stderr::event(
-                            Level::Warn,
-                            "network_reconciled",
-                            serde_json::json!({
-                                "sandboxId": key,
-                                "from": from,
-                                "to": meta.network.mode,
-                            }),
-                        ),
+                        Ok(revoked) => {
+                            crate::stderr::event(
+                                Level::Warn,
+                                "network_reconciled",
+                                serde_json::json!({
+                                    "sandboxId": key,
+                                    "from": from,
+                                    "to": meta.network.mode,
+                                }),
+                            );
+                            let at_ms = now_ms();
+                            meta.network_changed_at_ms = Some(at_ms);
+                            if let Err(error) = self.persist(&meta) {
+                                log("meta_persist_failed", &key, Some(error));
+                            }
+                            self.record(Event::network_changed(
+                                &key,
+                                meta.labels.clone(),
+                                at_ms,
+                                (from, meta.network.mode),
+                                revoked > 0,
+                            ));
+                        }
                         Err(error) => log_error("network_reconcile_failed", &key, error),
                     }
                 }
@@ -1168,6 +1182,7 @@ impl Service {
             ephemeral,
             moved_from: None,
             imported_at_ms: None,
+            network_changed_at_ms: None,
         };
         if let Err(error) = self.persist(&meta) {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -1270,6 +1285,7 @@ impl Service {
             ephemeral: false,
             moved_from,
             imported_at_ms: Some(now),
+            network_changed_at_ms: None,
         };
         if let Err(error) = self.persist(&meta) {
             return Err(self.abandon(sandbox, &meta.id, error).await);
@@ -1362,24 +1378,30 @@ impl Service {
         {
             self.refuse_unreachable(&entry, &policy)?;
         }
-        let dropped_secrets = {
+        let previous_mode = network_mode(&sandbox.config().network);
+        let changed = policy != sandbox.config().network;
+        let at_ms = now_ms();
+        let (dropped_secrets, revoked, next) = {
             let mut meta = entry.meta.lock().expect("meta lock");
             let mut next = meta.clone();
             apply_update(&mut next, &request);
+            if changed {
+                next.network_changed_at_ms = Some(at_ms);
+            }
             self.save_meta(id, &next, &meta)?;
             let switched = if request.drop_unreachable_secrets {
                 self.drop_unreachable(id, &entry, &mut sandbox, policy)
-                    .map(Some)
+                    .map(|(revoked, names)| (revoked, Some(names)))
             } else {
                 sandbox
                     .set_network(policy)
-                    .map(|()| None)
+                    .map(|revoked| (revoked, None))
                     .map_err(ApiError::from)
             };
             match switched {
-                Ok(dropped) => {
-                    *meta = next;
-                    dropped
+                Ok((revoked, dropped)) => {
+                    *meta = next.clone();
+                    (dropped, revoked, next)
                 }
                 Err(error) => {
                     if let ApiError::Sandbox(kumoba::Error::OutcomeUnknown(message)) = &error {
@@ -1389,15 +1411,24 @@ impl Service {
                 }
             }
         };
-        let settled = sandbox.network_settled();
-        drop(sandbox);
+        if changed {
+            self.record(Event::network_changed(
+                id,
+                next.labels.clone(),
+                at_ms,
+                (previous_mode, next.network.mode),
+                revoked > 0,
+            ));
+        }
         if let Some(names) = dropped_secrets.as_ref().filter(|names| !names.is_empty()) {
             self.record(Event {
                 secrets: names.clone(),
-                ..Event::new(EventKind::SecretsDropped, id, entry.meta().labels, now_ms())
+                ..Event::new(EventKind::SecretsDropped, id, next.labels, now_ms())
             });
             log("secrets_dropped", id, None);
         }
+        let settled = sandbox.network_settled();
+        drop(sandbox);
         let summary = self.summary(&entry)?;
         settled.await;
         Ok(Updated {
@@ -1429,7 +1460,7 @@ impl Service {
         entry: &Entry,
         sandbox: &mut Sandbox,
         policy: Network,
-    ) -> ApiResult<Vec<String>> {
+    ) -> ApiResult<(usize, Vec<String>)> {
         let current = entry.secrets.lock().expect("secrets lock").clone();
         let unreachable = self.store.unreachable(bound_ids(&current), &policy)?;
         let (gone, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = current
@@ -1439,14 +1470,14 @@ impl Service {
             .values()
             .flat_map(|(secret, env_vars)| env_vars.iter().map(move |name| (name.clone(), *secret)))
             .collect();
-        sandbox.set_network_and_secrets(policy, bindings)?;
+        let revoked = sandbox.set_network_and_secrets(policy, bindings)?;
         *entry.secrets.lock().expect("secrets lock") = kept;
         for (secret, _) in gone.values() {
             if let Err(error) = self.store.delete(*secret) {
                 log("secret_delete_failed", id, Some(error.into()));
             }
         }
-        Ok(gone.into_keys().collect())
+        Ok((revoked, gone.into_keys().collect()))
     }
 
     pub async fn start(&self, id: &str) -> ApiResult<Summary> {
@@ -2469,7 +2500,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             kept.values().copied().collect::<Vec<_>>()
         );
-        let event = next_event(&service, seen).await;
+        let changed = next_event(&service, seen).await;
+        assert_eq!(
+            (changed.kind, changed.revoked),
+            (EventKind::NetworkChanged, Some(false))
+        );
+        assert_eq!(
+            updated.summary.meta.network_changed_at_ms,
+            Some(changed.at_ms)
+        );
+        let event = next_event(&service, seen + 1).await;
         assert_eq!(event.kind, EventKind::SecretsDropped);
         assert_eq!(event.sandbox_id, id);
         assert_eq!(event.secrets, ["api"]);
@@ -2484,7 +2524,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unchanged.dropped_secrets, Some(Vec::new()));
-        assert_eq!(all_events(&service).await.len(), seen + 1);
+        assert_eq!(all_events(&service).await.len(), seen + 2);
 
         let blocked =
             serde_json::from_str(r#"{"network":{"mode":"blocked"},"dropUnreachableSecrets":true}"#)
@@ -3046,7 +3086,80 @@ mod tests {
                 Network::Disabled,
                 "{case}"
             );
+            assert_eq!(entry.meta().network_changed_at_ms, None, "{case}");
         }
+        assert!(
+            all_events(&service)
+                .await
+                .iter()
+                .all(|event| event.kind != EventKind::NetworkChanged)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_sandbox_records_its_network_change_with_nothing_revoked() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let id = created(&service, BLOCKED).await;
+        let entry = service.entry(&id).await.unwrap();
+        assert!(
+            summary_json(&service, &entry)
+                .get("networkChangedAtMs")
+                .is_none()
+        );
+        let seen = all_events(&service).await.len();
+        let open = || serde_json::from_str(r#"{"network":{"mode":"open"}}"#).unwrap();
+        let summary = service.update(&id, open()).await.unwrap().summary;
+        service.update(&id, open()).await.unwrap();
+        let events = all_events(&service).await;
+        assert_eq!(events.len(), seen + 1);
+        let event = &events[seen];
+        assert_eq!(
+            (
+                event.kind,
+                event.sandbox_id.as_str(),
+                event.previous_mode,
+                event.mode,
+                event.revoked
+            ),
+            (
+                EventKind::NetworkChanged,
+                id.as_str(),
+                Some(NetworkMode::Blocked),
+                Some(NetworkMode::Open),
+                Some(false)
+            )
+        );
+        assert_eq!(event.labels["team"], "a");
+        assert_eq!(summary.meta.network_changed_at_ms, Some(event.at_ms));
+        let saved: Meta = serde_json::from_slice(
+            &std::fs::read(daemon.meta_dir().join(format!("{id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.network_changed_at_ms, Some(event.at_ms));
+
+        let hosts = |hosts: &str| {
+            serde_json::from_str(&format!(
+                r#"{{"network":{{"mode":"allowlist","hosts":{hosts}}}}}"#
+            ))
+            .unwrap()
+        };
+        let narrowed = service
+            .update(&id, hosts(r#"["b.example","a.example"]"#))
+            .await
+            .unwrap()
+            .summary;
+        for same in [
+            r#"["a.example","b.example"]"#,
+            r#"["a.example","b.example","a.example","b.example"]"#,
+        ] {
+            let summary = service.update(&id, hosts(same)).await.unwrap().summary;
+            assert_eq!(
+                summary.meta.network_changed_at_ms, narrowed.meta.network_changed_at_ms,
+                "{same}"
+            );
+        }
+        assert_eq!(all_events(&service).await.len(), seen + 2);
     }
 
     #[tokio::test]
@@ -3106,12 +3219,31 @@ mod tests {
             ),
         )
         .unwrap();
+        let before = now_ms();
         let service = daemon.service(runtime).await;
         let entry = service.entry(&id.to_string()).await.unwrap();
         assert_eq!(
             entry.sandbox.lock().await.config().network,
             allowlist(&["other.example"]).unwrap()
         );
+        let events = all_events(&service).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(
+            (event.kind, event.previous_mode, event.mode, event.revoked),
+            (
+                EventKind::NetworkChanged,
+                Some(NetworkMode::Allowlist),
+                Some(NetworkMode::Allowlist),
+                Some(false)
+            )
+        );
+        assert!(event.at_ms >= before);
+        assert_eq!(entry.meta().network_changed_at_ms, Some(event.at_ms));
+        let saved: Meta =
+            serde_json::from_slice(&std::fs::read(meta_dir.join(format!("{id}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(saved.network_changed_at_ms, Some(event.at_ms));
     }
 
     #[tokio::test]
@@ -3145,6 +3277,7 @@ mod tests {
             ephemeral: false,
             moved_from: None,
             imported_at_ms: None,
+            network_changed_at_ms: None,
         }
     }
 
@@ -3684,6 +3817,240 @@ mod tests {
         assert!((before_start..=after_start).contains(&events[1].at_ms));
         assert_eq!(events[2].at_ms, stopped_at);
         assert!((after_stop..=after_delete).contains(&events[3].at_ms));
+    }
+
+    async fn holding_proxy() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if client.read_exact(&mut byte).await.is_err() {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let established = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+                    if client.write_all(established).await.is_err() {
+                        return;
+                    }
+                    let mut sink = [0u8; 256];
+                    while matches!(client.read(&mut sink).await, Ok(read) if read > 0) {}
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    async fn held_tunnel(egress: &std::path::Path, target: &str) -> tokio::net::UnixStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut client = tokio::net::UnixStream::connect(egress).await.unwrap();
+        client
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let established = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+        let mut answer = vec![0u8; established.len()];
+        tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer, established);
+        client
+    }
+
+    type Records = Arc<std::sync::Mutex<Vec<kumoba::AccessRecord>>>;
+
+    fn revoked_records(records: &Records, host: &str) -> usize {
+        records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| {
+                record.host == host && record.decision == kumoba::AccessDecision::Revoked
+            })
+            .count()
+    }
+
+    fn summary_json(service: &Service, entry: &Arc<Entry>) -> serde_json::Value {
+        serde_json::to_value(service.summary(entry).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn narrowing_a_started_sandbox_records_one_network_change_at_the_summary_time() {
+        use tokio::io::AsyncReadExt;
+        let proxy = holding_proxy().await;
+        let records = Records::default();
+        let daemon = crate::testing::Daemon::with_guest();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_secs(60), |config| {
+                config.egress =
+                    Arc::new(kumoba::EgressConfig::parse("", Some(&proxy), "").unwrap());
+                let records = records.clone();
+                config.access_sink = Some(kumoba::AccessSink::new(move |_, record| {
+                    records.lock().unwrap().push(record);
+                }));
+            })
+            .await;
+        let service = daemon.service(runtime.clone()).await;
+        let id = created(
+            &service,
+            r#"{"image":"default","labels":{"team":"a"},"network":{"mode":"allowlist","hosts":["93.184.216.34","93.184.216.35"]}}"#,
+        )
+        .await;
+        service.start(&id).await.unwrap();
+        let egress = daemon.last_boot().join("egress.sock");
+        let mut dropped = held_tunnel(&egress, "93.184.216.34:443").await;
+        let mut kept = held_tunnel(&egress, "93.184.216.35:443").await;
+        let seen = all_events(&service).await.len();
+        let narrower = || {
+            serde_json::from_str(r#"{"network":{"mode":"allowlist","hosts":["93.184.216.35"]}}"#)
+                .unwrap()
+        };
+
+        let before = now_ms();
+        let updated = service.update(&id, narrower()).await.unwrap();
+        let after = now_ms();
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), dropped.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let events = all_events(&service).await;
+        assert_eq!(events.len(), seen + 1, "{events:?}");
+        let event = serde_json::to_value(&events[seen]).unwrap();
+        let at = event["atMs"].as_u64().unwrap();
+        assert!((before..=after).contains(&at), "{before} {at} {after}");
+        assert_eq!(
+            event,
+            serde_json::json!({
+                "type": "network_changed",
+                "sandboxId": id,
+                "labels": {"team": "a"},
+                "atMs": at,
+                "previousMode": "allowlist",
+                "mode": "allowlist",
+                "revoked": true,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&updated).unwrap()["networkChangedAtMs"],
+            at
+        );
+        let entry = service.entry(&id).await.unwrap();
+        assert_eq!(summary_json(&service, &entry)["networkChangedAtMs"], at);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while revoked_records(&records, "93.184.216.34") == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "no revoked record");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(revoked_records(&records, "93.184.216.35"), 0);
+
+        service.update(&id, narrower()).await.unwrap();
+        let labels = serde_json::from_str(r#"{"labels":{"team":"b"}}"#).unwrap();
+        service.update(&id, labels).await.unwrap();
+        assert_eq!(all_events(&service).await.len(), seen + 1);
+        assert_eq!(summary_json(&service, &entry)["networkChangedAtMs"], at);
+
+        let blocked = serde_json::from_str(r#"{"network":{"mode":"blocked"}}"#).unwrap();
+        let blocked_at = service.update(&id, blocked).await.unwrap().summary.meta;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), kept.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let event = next_event(&service, seen + 1).await;
+        assert_eq!(
+            (event.kind, event.previous_mode, event.mode, event.revoked),
+            (
+                EventKind::NetworkChanged,
+                Some(NetworkMode::Allowlist),
+                Some(NetworkMode::Blocked),
+                Some(true)
+            )
+        );
+        assert_eq!(event.labels["team"], "b");
+        assert_eq!(blocked_at.network_changed_at_ms, Some(event.at_ms));
+        drop(entry);
+
+        let service = reopen(&daemon, &runtime, service).await;
+        let entry = service.entry(&id).await.unwrap();
+        let summary = summary_json(&service, &entry);
+        assert_eq!(summary["state"], "stopped");
+        assert_eq!(summary["networkChangedAtMs"], event.at_ms);
+        let changes = all_events(&service)
+            .await
+            .into_iter()
+            .filter(|event| event.kind == EventKind::NetworkChanged)
+            .count();
+        assert_eq!(changes, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_updates_and_a_delete_record_events_in_the_order_they_took_effect() {
+        let daemon = crate::testing::Daemon::new();
+        let service = daemon.service(daemon.runtime().await).await;
+        let update = |id: &str, by: &str, network: &str| {
+            let service = service.clone();
+            let id = id.to_string();
+            let request: UpdateRequest = serde_json::from_str(&format!(
+                r#"{{"labels":{{"by":"{by}"}},"network":{network}}}"#
+            ))
+            .unwrap();
+            tokio::spawn(async move { service.update(&id, request).await })
+        };
+        let open = r#"{"mode":"open"}"#;
+        let allowlist = r#"{"mode":"allowlist","hosts":["x.example"]}"#;
+        for _ in 0..30 {
+            let id = created(&service, BLOCKED).await;
+            let (first, second) = tokio::join!(update(&id, "a", open), update(&id, "b", allowlist));
+            first.unwrap().unwrap();
+            second.unwrap().unwrap();
+            let entry = service.entry(&id).await.unwrap();
+            let changes: Vec<Event> = all_events(&service)
+                .await
+                .into_iter()
+                .filter(|event| event.sandbox_id == id && event.kind == EventKind::NetworkChanged)
+                .collect();
+            assert_eq!(changes.len(), 2, "{changes:?}");
+            assert_eq!(changes[0].previous_mode, Some(NetworkMode::Blocked));
+            assert_eq!(changes[1].previous_mode, changes[0].mode);
+            assert_eq!(changes[1].mode, Some(entry.meta().network.mode));
+            assert_eq!(entry.meta().network_changed_at_ms, Some(changes[1].at_ms));
+            for change in &changes {
+                let by = if change.mode == Some(NetworkMode::Open) {
+                    "a"
+                } else {
+                    "b"
+                };
+                assert_eq!(change.labels["by"], by, "{changes:?}");
+            }
+
+            let patched = update(&id, "c", open);
+            let deleted = {
+                let service = service.clone();
+                let id = id.clone();
+                tokio::spawn(async move { service.delete(&id).await })
+            };
+            let _ = patched.await.unwrap();
+            deleted.await.unwrap().unwrap();
+            let kinds: Vec<EventKind> = all_events(&service)
+                .await
+                .into_iter()
+                .filter(|event| event.sandbox_id == id)
+                .map(|event| event.kind)
+                .collect();
+            assert_eq!(kinds.last(), Some(&EventKind::Deleted), "{kinds:?}");
+        }
     }
 
     async fn next_event(service: &Service, seen: usize) -> Event {

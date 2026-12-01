@@ -412,13 +412,18 @@ export class Kumoba {
       this.api.events({ cursor: options.cursor, limit: options.limit }, signal)
     );
     return {
-      events: page.events.map(({ atMs, reason, dropped, secrets, ...rest }) => ({
-        ...rest,
-        at: new Date(atMs),
-        ...(reason === undefined ? {} : { reason }),
-        ...(dropped === undefined ? {} : { dropped }),
-        ...(secrets === undefined ? {} : { secrets }),
-      })),
+      events: page.events.map(
+        ({ atMs, reason, dropped, secrets, previousMode, mode, revoked, ...rest }) => ({
+          ...rest,
+          at: new Date(atMs),
+          ...(reason === undefined ? {} : { reason }),
+          ...(dropped === undefined ? {} : { dropped }),
+          ...(secrets === undefined ? {} : { secrets }),
+          ...(previousMode === undefined ? {} : { previousMode }),
+          ...(mode === undefined ? {} : { mode }),
+          ...(revoked === undefined ? {} : { revoked }),
+        })
+      ),
       truncated: page.truncated,
       nextCursor: page.nextCursor,
       reset: page.reset ?? false,

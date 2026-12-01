@@ -3959,3 +3959,57 @@ async fn a_network_update_through_the_fleet_drops_the_secrets_it_no_longer_reach
     assert_eq!(dropped[0]["secrets"], json!(["api"]));
     assert!(!page.to_string().contains("secret-value"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_change_through_the_fleet_is_in_its_events_and_the_summary() {
+    let host = TestHost::new(1, &[]).await;
+    let mut fleet = TestFleet::new(&[host.new_host(None)]).await;
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "labels": {"team": "a"}, "network": {"mode": "open"}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    assert!(created.get("networkChangedAtMs").is_none(), "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/sandboxes/{id}");
+    let (status, _, updated) = fleet
+        .call(
+            "PATCH",
+            &path,
+            json!({"network": {"mode": "allowlist", "hosts": ["api.example.com"]}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{updated}");
+    let (status, _, page) = fleet.call("GET", "/v1/events", Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    let changes: Vec<&Value> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["type"] == "network_changed")
+        .collect();
+    assert_eq!(changes.len(), 1, "{page}");
+    let at = changes[0]["atMs"].as_u64().unwrap();
+    assert_eq!(
+        *changes[0],
+        json!({
+            "type": "network_changed",
+            "sandboxId": id,
+            "labels": {"team": "a"},
+            "atMs": at,
+            "previousMode": "open",
+            "mode": "allowlist",
+            "revoked": false,
+        })
+    );
+    assert_eq!(updated["networkChangedAtMs"], at);
+    let (status, _, summary) = fleet.call("GET", &path, Value::Null).await;
+    assert_eq!(status, 200, "{summary}");
+    assert_eq!(summary["networkChangedAtMs"], at);
+    let (status, _, listed) = fleet.call("GET", "/v1/sandboxes", Value::Null).await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(listed["sandboxes"][0]["networkChangedAtMs"], at);
+}

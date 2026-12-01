@@ -64,6 +64,9 @@ export type FakeEvent = {
   reason?: string;
   dropped?: number;
   secrets?: string[];
+  previousMode?: string;
+  mode?: string;
+  revoked?: boolean;
 };
 
 export type FakeKumobad = {

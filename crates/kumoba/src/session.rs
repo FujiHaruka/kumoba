@@ -507,7 +507,7 @@ impl Sandbox {
         Ok(())
     }
 
-    pub fn set_network(&mut self, network: Network) -> Result<()> {
+    pub fn set_network(&mut self, network: Network) -> Result<usize> {
         self.replace_network(network, None)
     }
 
@@ -515,7 +515,7 @@ impl Sandbox {
         &mut self,
         network: Network,
         bindings: std::collections::BTreeMap<String, crate::SecretId>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         self.replace_network(network, Some(bindings))
     }
 
@@ -535,7 +535,7 @@ impl Sandbox {
         &mut self,
         network: Network,
         bindings: Option<std::collections::BTreeMap<String, crate::SecretId>>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         self.available()?;
         let live = match (self.state()?, &self.phase) {
             (State::Stopped, _) => None,
@@ -579,10 +579,7 @@ impl Sandbox {
             }
             return Err(error);
         }
-        if let Some(live) = live {
-            live.set(policy);
-        }
-        Ok(())
+        Ok(live.map_or(0, |live| live.set(policy)))
     }
 
     async fn mount_host_directories(&mut self) -> Result<()> {
