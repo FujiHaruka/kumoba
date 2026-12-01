@@ -10,22 +10,22 @@ export CC_LINUX=gcc
 for tool in cargo curl tar patch flock sha256sum readelf gcc; do
   command -v "$tool" >/dev/null || { printf 'Missing prerequisite: %s\n' "$tool" >&2; exit 2; }
 done
-patches="$PWD/patches/libkrun-1.19.6"
+patches="$PWD/patches/libkrun-1.19.8"
 cache="$PWD/.local/libkrun-closefix"
 mkdir -p "$cache"
 exec 9>"$cache/build.lock"
 flock -n 9 || { echo 'Another closefix build is running.' >&2; exit 1; }
 sha256sum -c "$patches/SHA256SUMS"
-archive="$cache/source.tar.gz"
+archive="$cache/libkrun-1.19.8.tar.gz"
 if [[ ! -f "$archive" ]]; then
-  curl --fail --location --retry 2 https://api.github.com/repos/libkrun/libkrun/tarball/v1.19.6 -o "$archive.partial"
+  curl --fail --location --retry 2 https://api.github.com/repos/libkrun/libkrun/tarball/v1.19.8 -o "$archive.partial"
   mv "$archive.partial" "$archive"
 fi
-printf '%s  %s\n' 3e80db0928be7b00e2b94910ef782613aad40ede692c629e7d909b7d73dc891d "$archive" | sha256sum -c -
+printf '%s  %s\n' 680176bbdf7c091527be0d28b15690b85de6890a5197bf67b22df8843a77584f "$archive" | sha256sum -c -
 source_dir=$(mktemp -d "$cache/source-$mode.XXXXXX")
 tar -xzf "$archive" --strip-components=1 -C "$source_dir"
 imago=$(awk '/^name = "imago"$/ { getline; gsub(/"/, "", $3); print $3 }' "$source_dir/Cargo.lock")
-[[ "$imago" == "$(<"$patches/imago-version")" ]] || { echo "libkrun links imago $imago; update patches/libkrun-1.19.6/imago-version and the imago dev-dependency of the kumoba crate to match" >&2; exit 1; }
+[[ "$imago" == "$(<"$patches/imago-version")" ]] || { echo "libkrun links imago $imago; update patches/libkrun-1.19.8/imago-version and the imago dev-dependency of the kumoba crate to match" >&2; exit 1; }
 patch -d "$source_dir" -p1 < "$patches/0001-close-regressions.patch"
 if [[ "$mode" == patched ]]; then
   patch -d "$source_dir" -p1 < "$patches/0002-drain-before-reset.patch"
@@ -40,7 +40,7 @@ mkdir -p "$output"
 cp "$CARGO_TARGET_DIR/release/libkrun.so" "$output/libkrun.so.1.next"
 mv "$output/libkrun.so.1.next" "$output/libkrun.so.1"
 {
-  printf 'Upstream commit: 227b2de6ed323fe180e02f871c5f325a90c13cc2\nMode: %s\nFeatures: default init-blob, blk\nSource: %s\n' "$mode" "$source_dir"
+  printf 'Upstream commit: c4d283c233bc0ae1993c289ec2a1b4da2242f1f8\nMode: %s\nFeatures: default init-blob, blk\nSource: %s\n' "$mode" "$source_dir"
   rustc +1.99.0 -Vv
   "$CC_LINUX" --version | head -1
   sha256sum "$archive" "$patches/0001-close-regressions.patch" "$patches/0002-drain-before-reset.patch" Cargo.lock "$output/libkrun.so.1"
