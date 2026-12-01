@@ -273,16 +273,18 @@ impl Daemon {
                 config.secret_store = Some(store.clone());
             })
             .await;
-        let service = self
-            .open_service_with(
-                runtime,
-                store.clone(),
-                crate::max_running::Source::Fixed,
-                BTreeMap::new(),
-                Drain::Off,
-            )
-            .await;
-        (service, store)
+        (self.service_sharing(runtime, store.clone()).await, store)
+    }
+
+    pub async fn service_sharing(&self, runtime: Runtime, store: SecretStore) -> Arc<Service> {
+        self.open_service_with(
+            runtime,
+            store,
+            crate::max_running::Source::Fixed,
+            BTreeMap::new(),
+            Drain::Off,
+        )
+        .await
     }
 
     pub async fn service_limited_by(

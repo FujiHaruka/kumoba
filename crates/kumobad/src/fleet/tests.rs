@@ -65,6 +65,29 @@ impl TestHost {
         }
     }
 
+    async fn with_secrets() -> Self {
+        let daemon = Daemon::new();
+        let store = kumoba::SecretStore::new();
+        let runtime = daemon
+            .runtime_tuned(Duration::from_millis(300), |config| {
+                config.secret_store = Some(store.clone());
+            })
+            .await;
+        let service = daemon.service_sharing(runtime.clone(), store).await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let serving = serve_api(&socket, &service);
+        Self {
+            id: service.info().host_id,
+            daemon,
+            runtime,
+            service,
+            socket,
+            serving,
+            _dir: dir,
+        }
+    }
+
     fn new_host(&self, preview_url: Option<String>) -> NewHost {
         NewHost {
             host_id: self.id.clone(),
@@ -287,17 +310,6 @@ async fn ids_carry_their_host_and_every_call_on_one_goes_there() {
         .await;
     assert_eq!((status, &updated["labels"]), (200, &json!({"team": "qa"})));
     assert_eq!(updated["id"], id);
-    let (status, _, narrowed) = fleet
-        .call(
-            "PATCH",
-            &format!("/v1/sandboxes/{id}"),
-            json!({"network": {"mode": "blocked"}, "dropUnreachableSecrets": true}),
-        )
-        .await;
-    assert_eq!(status, 200, "{narrowed}");
-    assert_eq!(narrowed["id"], id);
-    assert_eq!(narrowed["network"]["mode"], "blocked");
-    assert_eq!(narrowed["droppedSecrets"], json!([]));
     for missing in [
         format!("/v1/sandboxes/{sandbox_id}"),
         format!("/v1/sandboxes/nohost.{sandbox_id}"),
@@ -3817,4 +3829,55 @@ async fn pruning_every_host_reports_the_hosts_that_did_not() {
         "no host pruned: {body}"
     );
     assert!(failed(&body, &gone.id)["message"].is_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_network_update_through_the_fleet_drops_the_secrets_it_no_longer_reaches() {
+    let host = TestHost::with_secrets().await;
+    let mut fleet = TestFleet::new(&[host.new_host(None)]).await;
+    let (status, _, created) = fleet
+        .call(
+            "POST",
+            "/v1/sandboxes",
+            json!({"image": "default", "network": {"mode": "allowlist", "hosts": ["api.example.com", "other.example"]}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let secret = |name: &str, host: &str, env: &str| json!({"name": name, "value": format!("{name}-secret-value"), "hosts": [host], "envVars": [env]});
+    let (status, _, mounted) = fleet
+        .call(
+            "PUT",
+            &format!("/v1/sandboxes/{id}/secrets"),
+            json!({"secrets": [
+                secret("api", "api.example.com", "API_TOKEN"),
+                secret("other", "other.example", "OTHER_TOKEN"),
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{mounted}");
+    let narrower = json!({"mode": "allowlist", "hosts": ["other.example"]});
+    let (status, _, narrowed) = fleet
+        .call(
+            "PATCH",
+            &format!("/v1/sandboxes/{id}"),
+            json!({"network": narrower, "dropUnreachableSecrets": true}),
+        )
+        .await;
+    assert_eq!(status, 200, "{narrowed}");
+    assert_eq!(narrowed["id"], id);
+    assert_eq!(narrowed["network"], narrower);
+    assert_eq!(narrowed["droppedSecrets"], json!(["api"]));
+    assert!(!narrowed.to_string().contains("secret-value"));
+    let (status, _, page) = fleet.call("GET", "/v1/events", Value::Null).await;
+    assert_eq!(status, 200, "{page}");
+    let dropped: Vec<&Value> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["type"] == "secrets_dropped")
+        .collect();
+    assert_eq!(dropped.len(), 1, "{page}");
+    assert_eq!(dropped[0]["secrets"], json!(["api"]));
+    assert!(!page.to_string().contains("secret-value"));
 }

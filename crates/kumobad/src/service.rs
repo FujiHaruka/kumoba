@@ -435,6 +435,10 @@ pub struct Service {
     pub copy_gate: RwLock<()>,
     #[cfg(test)]
     pub delete_gate: RwLock<()>,
+    #[cfg(test)]
+    pub delete_secrets_gate: RwLock<()>,
+    #[cfg(test)]
+    pub delete_secrets_parked: AtomicBool,
 }
 
 fn state_name(state: State) -> &'static str {
@@ -512,6 +516,10 @@ impl Service {
             copy_gate: RwLock::new(()),
             #[cfg(test)]
             delete_gate: RwLock::new(()),
+            #[cfg(test)]
+            delete_secrets_gate: RwLock::new(()),
+            #[cfg(test)]
+            delete_secrets_parked: AtomicBool::new(false),
         });
         service.reconcile().await?;
         service.beat();
@@ -821,6 +829,15 @@ impl Service {
             }
             if !sandbox.config().secrets.is_empty() {
                 sandbox.update_secret_bindings(BTreeMap::new()).await?;
+            }
+            match network_policy(&meta.network) {
+                Ok(policy) if policy != sandbox.config().network => {
+                    if let Err(error) = sandbox.set_network(policy) {
+                        log_error("network_reconcile_failed", &key, error.into());
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => log_error("network_reconcile_failed", &key, error),
             }
             entries.insert(
                 key,
@@ -1196,56 +1213,74 @@ impl Service {
             ));
         }
         let entry = self.entry(id).await?;
-        let mut dropped_secrets = None;
-        let mut settled = None;
-        if let Some(network) = &request.network {
-            let policy = network_policy(network)?;
-            let mut sandbox = entry.sandbox.lock().await;
-            if request.drop_unreachable_secrets {
-                dropped_secrets = Some(self.drop_unreachable(&entry, &mut sandbox, policy)?);
+        let Some(network) = &request.network else {
+            let mut meta = entry.meta.lock().expect("meta lock");
+            let mut next = meta.clone();
+            apply_update(&mut next, &request);
+            self.persist(&next).or_else(|_| self.persist(&next))?;
+            *meta = next;
+            drop(meta);
+            return Ok(Updated {
+                summary: self.summary(&entry)?,
+                dropped_secrets: None,
+            });
+        };
+        let policy = network_policy(network)?;
+        let mut sandbox = entry.sandbox.lock().await;
+        let dropped_secrets = {
+            let mut meta = entry.meta.lock().expect("meta lock");
+            let mut next = meta.clone();
+            apply_update(&mut next, &request);
+            self.persist(&next).or_else(|_| self.persist(&next))?;
+            let switched = if request.drop_unreachable_secrets {
+                self.drop_unreachable(id, &entry, &mut sandbox, policy)
+                    .map(Some)
             } else {
-                sandbox.set_network(policy)?;
+                sandbox
+                    .set_network(policy)
+                    .map(|()| None)
+                    .map_err(ApiError::from)
+            };
+            match switched {
+                Ok(dropped) => {
+                    *meta = next;
+                    dropped
+                }
+                Err(error) => {
+                    if let Err(restore) = self.persist(&meta) {
+                        log_error("meta_restore_failed", id, restore);
+                    }
+                    if let ApiError::Sandbox(kumoba::Error::OutcomeUnknown(message)) = &error {
+                        log_error(
+                            "network_rollback_failed",
+                            id,
+                            ApiError::Status(500, message.clone()),
+                        );
+                    }
+                    return Err(error);
+                }
             }
-            settled = Some(sandbox.network_settled());
-            entry.meta.lock().expect("meta lock").network = network.clone();
-        }
+        };
+        let settled = sandbox.network_settled();
+        drop(sandbox);
         if let Some(names) = dropped_secrets.as_ref().filter(|names| !names.is_empty()) {
-            let labels = entry.meta().labels;
             self.record(Event {
                 secrets: names.clone(),
-                ..Event::new(EventKind::SecretsDropped, id, labels, now_ms())
+                ..Event::new(EventKind::SecretsDropped, id, entry.meta().labels, now_ms())
             });
             log("secrets_dropped", id, None);
         }
-        {
-            let mut meta = entry.meta.lock().expect("meta lock");
-            if let Some(labels) = request.labels {
-                meta.labels = labels;
-            }
-            if let Some(minutes) = request.auto_stop_minutes {
-                meta.auto_stop_minutes = minutes;
-            }
-            if let Some(minutes) = request.auto_delete_minutes {
-                meta.auto_delete_minutes = minutes;
-            }
-            if let Err(error) = self.persist(&meta).or_else(|_| self.persist(&meta)) {
-                if request.network.is_none() {
-                    return Err(error);
-                }
-                log("network_persist_failed", id, Some(error));
-            }
-        }
-        if let Some(settled) = settled {
-            settled.await;
-        }
+        let summary = self.summary(&entry)?;
+        settled.await;
         Ok(Updated {
-            summary: self.summary(&entry)?,
+            summary,
             dropped_secrets,
         })
     }
 
     fn drop_unreachable(
         &self,
+        id: &str,
         entry: &Entry,
         sandbox: &mut Sandbox,
         policy: Network,
@@ -1265,7 +1300,7 @@ impl Service {
         *entry.secrets.lock().expect("secrets lock") = kept;
         for (secret, _) in gone.values() {
             if let Err(error) = self.store.delete(*secret) {
-                log("secret_delete_failed", &entry.meta().id, Some(error.into()));
+                log("secret_delete_failed", id, Some(error.into()));
             }
         }
         Ok(gone.into_keys().collect())
@@ -1388,27 +1423,35 @@ impl Service {
     }
 
     pub async fn put_secrets(&self, id: &str, specs: Vec<SecretSpec>) -> ApiResult<Vec<String>> {
+        let mut staged = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if spec.hosts.is_empty() {
+                return Err(ApiError::bad_request(format!(
+                    "secret {} has no hosts",
+                    spec.name
+                )));
+            }
+            let scope = HttpConnectPolicy::new(
+                spec.hosts
+                    .iter()
+                    .map(|host| EgressEndpoint::new(host.clone(), 443))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )?;
+            let value = SecretValue::new(spec.value)?;
+            staged.push((spec.name, scope, value, spec.env_vars));
+        }
         let entry = self.entry(id).await?;
         let mut sandbox = entry.sandbox.lock().await;
         let mut current = entry.secrets.lock().expect("secrets lock").clone();
+        let mut backups = Vec::new();
+        for (secret, _) in current.values() {
+            backups.extend(self.store.backup(*secret)?);
+        }
         let mut created = Vec::new();
         let mounted = async {
             let mut next = BTreeMap::new();
-            for spec in specs {
-                if spec.hosts.is_empty() {
-                    return Err(ApiError::bad_request(format!(
-                        "secret {} has no hosts",
-                        spec.name
-                    )));
-                }
-                let scope = HttpConnectPolicy::new(
-                    spec.hosts
-                        .iter()
-                        .map(|host| EgressEndpoint::new(host.clone(), 443))
-                        .collect::<Result<Vec<_>, _>>()?,
-                )?;
-                let value = SecretValue::new(spec.value)?;
-                let secret = match current.remove(&spec.name) {
+            for (name, scope, value, env_vars) in staged {
+                let secret = match current.remove(&name) {
                     Some((secret, _)) => {
                         self.store.rotate(secret, value)?;
                         self.store.update_scope(secret, scope)?;
@@ -1421,7 +1464,7 @@ impl Service {
                         secret
                     }
                 };
-                next.insert(spec.name, (secret, spec.env_vars));
+                next.insert(name, (secret, env_vars));
             }
             let bindings: BTreeMap<String, SecretId> = next
                 .values()
@@ -1437,13 +1480,22 @@ impl Service {
             Ok(mounted) => mounted,
             Err(error) => {
                 for secret in created {
-                    let _ = self.store.delete(secret);
+                    if let Err(error) = self.store.delete(secret) {
+                        log_error("secret_rollback_failed", id, error.into());
+                    }
+                }
+                for backup in backups {
+                    if let Err(error) = self.store.restore(backup) {
+                        log_error("secret_rollback_failed", id, error.into());
+                    }
                 }
                 return Err(error);
             }
         };
         for (secret, _) in current.into_values() {
-            self.store.delete(secret)?;
+            if let Err(error) = self.store.delete(secret) {
+                log("secret_delete_failed", id, Some(error.into()));
+            }
         }
         *entry.secrets.lock().expect("secrets lock") = next;
         Ok(bindings.into_keys().collect())
@@ -1466,6 +1518,11 @@ impl Service {
             if !holds(&entry) {
                 continue;
             }
+            #[cfg(test)]
+            let _gate = {
+                self.delete_secrets_parked.store(true, Ordering::SeqCst);
+                self.delete_secrets_gate.read().await
+            };
             let mut sandbox = entry.sandbox.lock().await;
             if !holds(&entry) {
                 continue;
@@ -1819,6 +1876,29 @@ fn unique_suffix() -> String {
     format!("{:x}{:x}", now_ms(), COUNTER.fetch_add(1, Ordering::SeqCst))
 }
 
+fn apply_update(meta: &mut Meta, request: &UpdateRequest) {
+    if let Some(labels) = &request.labels {
+        meta.labels.clone_from(labels);
+    }
+    if let Some(network) = &request.network {
+        meta.network = network.clone();
+    }
+    if let Some(minutes) = request.auto_stop_minutes {
+        meta.auto_stop_minutes = minutes;
+    }
+    if let Some(minutes) = request.auto_delete_minutes {
+        meta.auto_delete_minutes = minutes;
+    }
+}
+
+fn log_error(event: &str, id: &str, error: ApiError) {
+    crate::stderr::event(
+        Level::Error,
+        event,
+        serde_json::json!({"sandboxId": id, "error": error.to_string()}),
+    );
+}
+
 pub(crate) fn log(event: &str, id: &str, error: Option<ApiError>) {
     crate::stderr::event(
         Level::Info,
@@ -1977,28 +2057,6 @@ mod tests {
         assert!(!adopted.meta().ephemeral);
         let summary = serde_json::to_value(service.summary(&adopted).unwrap()).unwrap();
         assert!(summary.get("ephemeral").is_none());
-    }
-
-    #[tokio::test]
-    async fn a_network_change_in_force_is_answered_even_when_its_metadata_cannot_be_saved() {
-        let daemon = crate::testing::Daemon::new();
-        let service = daemon.service(daemon.runtime().await).await;
-        let request = serde_json::from_str(r#"{"image":"default"}"#).unwrap();
-        let id = service.create(request, false).await.unwrap().meta.id;
-        let path = daemon.meta_dir().join(format!("{id}.json"));
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("occupied"), b"x").unwrap();
-        let labels = serde_json::from_str(r#"{"labels":{"team":"a"}}"#).unwrap();
-        assert!(service.update(&id, labels).await.is_err());
-        let network = serde_json::from_str(r#"{"network":{"mode":"blocked"}}"#).unwrap();
-        let summary = service.update(&id, network).await.unwrap();
-        assert_eq!(summary.summary.meta.network.mode, NetworkMode::Blocked);
-        let failed = crate::stderr::recorded::matching(|line| {
-            line["event"] == "network_persist_failed" && line["sandboxId"] == id.as_str()
-        });
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0]["level"], "error");
     }
 
     fn secret(name: &str, host: &str, env: &str) -> SecretSpec {
@@ -2160,8 +2218,124 @@ mod tests {
         assert!(open.get("droppedSecrets").is_none());
     }
 
+    async fn assert_consistent(service: &Service, store: &SecretStore, id: &str, round: usize) {
+        let entry = service.entry(id).await.unwrap();
+        let kept = bound(&entry);
+        let sandbox = entry.sandbox.lock().await;
+        assert_eq!(sandbox.config().secrets, kept, "round {round}");
+        let network = sandbox.config().network.clone();
+        drop(sandbox);
+        assert_eq!(
+            network_policy(&entry.meta().network).unwrap(),
+            network,
+            "round {round}"
+        );
+        assert!(
+            store
+                .unreachable(kept.values().copied(), &network)
+                .unwrap()
+                .is_empty(),
+            "round {round}"
+        );
+        let mut live: Vec<_> = kept.values().copied().collect();
+        live.sort();
+        live.dedup();
+        let mut stored: Vec<_> = store
+            .list()
+            .unwrap()
+            .iter()
+            .map(|secret| secret.id)
+            .collect();
+        stored.sort();
+        assert_eq!(stored, live, "round {round}");
+    }
+
+    async fn with_two_secrets(service: &Service, id: &str) {
+        service
+            .update(id, network(&["api.example.com", "other.example"]))
+            .await
+            .unwrap();
+        service
+            .put_secrets(
+                id,
+                vec![
+                    secret("api", "api.example.com", "API_TOKEN"),
+                    secret("other", "other.example", "OTHER_TOKEN"),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
+    async fn a_delete_that_waited_for_the_sandbox_sees_the_secrets_a_drop_removed() {
+        let daemon = crate::testing::Daemon::with_trusting_guest();
+        let (service, store) = daemon.service_with_secrets().await;
+        let id = created(&service, r#"{"image":"default"}"#).await;
+        service.start(&id).await.unwrap();
+        with_two_secrets(&service, &id).await;
+        let gate = service.delete_secrets_gate.write().await;
+        let deleting = {
+            let service = service.clone();
+            tokio::spawn(async move { service.delete_secrets(&["other".to_string()]).await })
+        };
+        while !service.delete_secrets_parked.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let dropped = service
+            .update(&id, network(&["other.example"]))
+            .await
+            .unwrap();
+        assert_eq!(dropped.dropped_secrets, Some(vec!["api".to_string()]));
+        drop(gate);
+        assert_eq!(deleting.await.unwrap().unwrap(), ["other"]);
+        assert!(bound(&service.entry(&id).await.unwrap()).is_empty());
+        assert_consistent(&service, &store, &id, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_secret_calls_never_leave_a_dropped_secret_bound() {
+        let daemon = crate::testing::Daemon::with_trusting_guest();
+        let (service, store) = daemon.service_with_secrets().await;
+        let id = created(&service, r#"{"image":"default"}"#).await;
+        service.start(&id).await.unwrap();
+        for round in 0..40 {
+            with_two_secrets(&service, &id).await;
+            let barrier = Arc::new(tokio::sync::Barrier::new(4));
+            let call = |kind: usize| {
+                let (service, id, barrier) = (service.clone(), id.clone(), barrier.clone());
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    match kind {
+                        0 | 1 => service
+                            .update(&id, network(&["other.example"]))
+                            .await
+                            .map(drop),
+                        2 => service
+                            .put_secrets(&id, vec![secret("api", "api.example.com", "API_TOKEN")])
+                            .await
+                            .map(drop),
+                        _ => service
+                            .delete_secrets(&["other".to_string()])
+                            .await
+                            .map(drop),
+                    }
+                })
+            };
+            let calls: Vec<_> = (0..4).map(call).collect();
+            let mut results = Vec::new();
+            for call in calls {
+                results.push(call.await.unwrap());
+            }
+            results[0].as_ref().unwrap();
+            results[1].as_ref().unwrap();
+            results[3].as_ref().unwrap();
+            assert_consistent(&service, &store, &id, round).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_secret_set_leaves_existing_secrets_as_they_were() {
         let daemon = crate::testing::Daemon::with_trusting_guest();
         let (service, store) = daemon.service_with_secrets().await;
         let id = created(
@@ -2170,56 +2344,107 @@ mod tests {
         )
         .await;
         service.start(&id).await.unwrap();
+        service
+            .put_secrets(&id, vec![secret("api", "api.example.com", "API_TOKEN")])
+            .await
+            .unwrap();
         let entry = service.entry(&id).await.unwrap();
-        for round in 0..20 {
-            service
-                .update(&id, network(&["api.example.com", "other.example"]))
-                .await
-                .unwrap();
-            service
-                .put_secrets(
-                    &id,
-                    vec![
-                        secret("api", "api.example.com", "API_TOKEN"),
-                        secret("other", "other.example", "OTHER_TOKEN"),
-                    ],
-                )
-                .await
-                .unwrap();
-            let names = ["other".to_string()];
-            let (narrowed, again, put, deleted) = tokio::join!(
-                service.update(&id, network(&["other.example"])),
-                service.update(&id, network(&["other.example"])),
-                service.put_secrets(&id, vec![secret("api", "api.example.com", "API_TOKEN")]),
-                service.delete_secrets(&names),
+        let api = bound(&entry)["API_TOKEN"];
+        let before = store.get(api).unwrap().unwrap();
+        let widened = |second: SecretSpec| {
+            vec![
+                SecretSpec {
+                    value: "a-new-api-value".into(),
+                    hosts: vec!["api.example.com".into(), "other.example".into()],
+                    ..secret("api", "api.example.com", "API_TOKEN")
+                },
+                second,
+            ]
+        };
+        let invalid = SecretSpec {
+            value: "short".into(),
+            ..secret("bad", "other.example", "BAD_TOKEN")
+        };
+        let unreachable = secret("far", "far.example", "FAR_TOKEN");
+        for second in [invalid, unreachable] {
+            let error = service.put_secrets(&id, widened(second)).await.unwrap_err();
+            assert_eq!(error.status(), 400, "{error}");
+            let after = store.get(api).unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(&before).unwrap()
             );
-            narrowed.unwrap();
-            again.unwrap();
-            let _ = (put, deleted.unwrap());
-            let kept = bound(&entry);
-            let sandbox = entry.sandbox.lock().await;
-            assert_eq!(sandbox.config().secrets, kept, "round {round}");
-            let network = sandbox.config().network.clone();
-            drop(sandbox);
-            assert!(
-                store
-                    .unreachable(kept.values().copied(), &network)
-                    .unwrap()
-                    .is_empty(),
-                "round {round}"
-            );
-            let mut live: Vec<_> = kept.values().copied().collect();
-            live.sort();
-            live.dedup();
-            let mut stored: Vec<_> = store
-                .list()
-                .unwrap()
-                .iter()
-                .map(|secret| secret.id)
-                .collect();
-            stored.sort();
-            assert_eq!(stored, live, "round {round}");
+            assert_eq!(store.list().unwrap().len(), 1);
+            assert_eq!(bound(&entry), [("API_TOKEN".to_string(), api)].into());
+            let session = entry.sandbox.lock().await.config().secrets.clone();
+            assert_eq!(session, bound(&entry));
         }
+        assert_consistent(&service, &store, &id, 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_network_change_whose_metadata_cannot_be_saved_changes_nothing() {
+        let daemon = crate::testing::Daemon::with_trusting_guest();
+        let (service, store) = daemon.service_with_secrets().await;
+        let id = created(
+            &service,
+            r#"{"image":"default","network":{"mode":"allowlist","hosts":["api.example.com"]}}"#,
+        )
+        .await;
+        service.start(&id).await.unwrap();
+        service
+            .put_secrets(&id, vec![secret("api", "api.example.com", "API_TOKEN")])
+            .await
+            .unwrap();
+        let path = daemon.meta_dir().join(format!("{id}.json"));
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("occupied"), b"x").unwrap();
+        for body in [
+            r#"{"labels":{"team":"a"}}"#,
+            r#"{"network":{"mode":"blocked"}}"#,
+            r#"{"network":{"mode":"blocked"},"dropUnreachableSecrets":true}"#,
+        ] {
+            let request = serde_json::from_str(body).unwrap();
+            assert!(service.update(&id, request).await.is_err(), "{body}");
+            let entry = service.entry(&id).await.unwrap();
+            assert_eq!(entry.meta().network.mode, NetworkMode::Allowlist, "{body}");
+            assert!(entry.meta().labels.is_empty(), "{body}");
+            assert_eq!(
+                entry.sandbox.lock().await.config().network,
+                allowlist(&["api.example.com"]).unwrap(),
+                "{body}"
+            );
+            assert_eq!(bound(&entry).len(), 1, "{body}");
+        }
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, saved).unwrap();
+        assert_consistent(&service, &store, &id, 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_saved_network_the_sandbox_never_took_is_applied_when_kumobad_starts() {
+        let daemon = crate::testing::Daemon::new();
+        let runtime = daemon.runtime().await;
+        let mut config = SandboxConfig::new(daemon.image());
+        config.network = allowlist(&["api.example.com", "other.example"]).unwrap();
+        let id = runtime.create(config).await.unwrap().id();
+        let meta_dir = daemon.meta_dir();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        std::fs::write(
+            meta_dir.join(format!("{id}.json")),
+            format!(
+                r#"{{"id":"{id}","image":"default","labels":{{}},"cpu":1,"memoryMib":512,"autoStopMinutes":0,"autoDeleteMinutes":null,"network":{{"mode":"allowlist","hosts":["other.example"]}},"createdAtMs":0}}"#
+            ),
+        )
+        .unwrap();
+        let service = daemon.service(runtime).await;
+        let entry = service.entry(&id.to_string()).await.unwrap();
+        assert_eq!(
+            entry.sandbox.lock().await.config().network,
+            allowlist(&["other.example"]).unwrap()
+        );
     }
 
     #[tokio::test]

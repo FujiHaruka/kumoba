@@ -54,6 +54,14 @@ struct StoredSecret {
     value: Arc<SecretValue>,
 }
 
+pub struct SecretBackup(Arc<StoredSecret>);
+
+impl fmt::Debug for SecretBackup {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SecretBackup([REDACTED])")
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct SecretStore {
     records: Arc<RwLock<BTreeMap<SecretId, Arc<StoredSecret>>>>,
@@ -238,6 +246,24 @@ impl SecretStore {
         Ok(metadata)
     }
 
+    pub fn backup(&self, id: SecretId) -> Result<Option<SecretBackup>> {
+        Ok(self
+            .records
+            .read()
+            .map_err(|_| poisoned())?
+            .get(&id)
+            .cloned()
+            .map(SecretBackup))
+    }
+
+    pub fn restore(&self, backup: SecretBackup) -> Result<()> {
+        self.records
+            .write()
+            .map_err(|_| poisoned())?
+            .insert(backup.0.metadata.id, backup.0);
+        Ok(())
+    }
+
     pub fn delete(&self, id: SecretId) -> Result<bool> {
         Ok(self
             .records
@@ -311,11 +337,23 @@ impl LiveBindings {
 pub(crate) struct SecretSession {
     store: SecretStore,
     bindings: LiveBindings,
+    #[cfg(test)]
+    requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SecretSession {
     pub(crate) fn new(store: SecretStore, bindings: LiveBindings) -> Self {
-        Self { store, bindings }
+        Self {
+            store,
+            bindings,
+            #[cfg(test)]
+            requests: Arc::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) fn environment(&self) -> Result<BTreeMap<String, String>> {
@@ -333,6 +371,9 @@ impl SecretSession {
     }
 
     pub(crate) fn request(&self, endpoint: &EgressEndpoint) -> Result<RequestSecrets> {
+        #[cfg(test)]
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let bindings = self.bindings.0.read().map_err(|_| poisoned())?;
         validate_names(&bindings)?;
         let records = self.store.records.read().map_err(|_| poisoned())?;
@@ -536,6 +577,37 @@ mod tests {
     }
     fn bindings(id: SecretId) -> BTreeMap<String, SecretId> {
         BTreeMap::from([("API_KEY".into(), id)])
+    }
+
+    #[test]
+    fn a_restored_backup_brings_back_the_value_and_scope() {
+        let store = SecretStore::new();
+        let created = store
+            .create("api", value("first-value-1234"), policy("a.example"))
+            .unwrap();
+        let backup = store.backup(created.id).unwrap().unwrap();
+        assert_eq!(format!("{backup:?}"), "SecretBackup([REDACTED])");
+        store
+            .rotate(created.id, value("second-value-1234"))
+            .unwrap();
+        store.update_scope(created.id, policy("b.example")).unwrap();
+        store.restore(backup).unwrap();
+        let restored = store.get(created.id).unwrap().unwrap();
+        assert_eq!(restored.scope.endpoints(), [endpoint("a.example")]);
+        assert_eq!(restored.placeholder, created.placeholder);
+        let session = SecretSession::new(store.clone(), LiveBindings::new(bindings(created.id)));
+        let secrets = session.request(&endpoint("a.example")).unwrap();
+        let placeholder = created.placeholder.as_bytes();
+        assert_eq!(
+            secrets.substitute(placeholder, 1024).unwrap(),
+            b"first-value-1234"
+        );
+        assert!(
+            store
+                .backup(SecretId(uuid::Uuid::new_v4()))
+                .unwrap()
+                .is_none()
+        );
     }
     const OLD: &str = "old-credential-0123456789";
     const NEW: &str = "new-credential-0123456789";

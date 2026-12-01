@@ -951,12 +951,18 @@ type Keep = Box<dyn Fn(Option<&HttpConnectPolicy>) -> bool + Send + Sync>;
 
 struct Open {
     keep: Keep,
-    doom: watch::Sender<bool>,
+    doom: watch::Sender<Option<u64>>,
+}
+
+#[derive(Default)]
+struct Registry {
+    open: std::collections::BTreeMap<u64, Open>,
+    switches: u64,
 }
 
 #[derive(Default)]
 struct Tunnels {
-    open: std::sync::Mutex<std::collections::BTreeMap<u64, Open>>,
+    registry: std::sync::Mutex<Registry>,
     next: AtomicU64,
     closed: tokio::sync::Notify,
 }
@@ -964,8 +970,8 @@ struct Tunnels {
 impl Tunnels {
     fn open(self: &Arc<Self>, keep: Keep) -> Tunnel {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (doom, doomed) = watch::channel(false);
-        self.registry().insert(id, Open { keep, doom });
+        let (doom, doomed) = watch::channel(None);
+        self.registry().open.insert(id, Open { keep, doom });
         Tunnel {
             tunnels: self.clone(),
             id,
@@ -973,33 +979,36 @@ impl Tunnels {
         }
     }
 
-    fn registry(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, Open>> {
-        self.open
+    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn doomed_open(&self) -> bool {
-        self.registry().values().any(|open| *open.doom.borrow())
+    fn doomed_by(&self, switch: u64) -> bool {
+        self.registry()
+            .open
+            .values()
+            .any(|open| open.doom.borrow().is_some_and(|doomed| doomed <= switch))
     }
 }
 
 struct Tunnel {
     tunnels: Arc<Tunnels>,
     id: u64,
-    doomed: watch::Receiver<bool>,
+    doomed: watch::Receiver<Option<u64>>,
 }
 
 impl Tunnel {
     async fn revoked(&mut self, revocation: Arc<std::sync::atomic::AtomicBool>) {
-        let _ = self.doomed.wait_for(|doomed| *doomed).await;
+        let _ = self.doomed.wait_for(Option::is_some).await;
         revocation.store(true, Ordering::SeqCst);
     }
 }
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        self.tunnels.registry().remove(&self.id);
+        self.tunnels.registry().open.remove(&self.id);
         self.tunnels.closed.notify_waiters();
     }
 }
@@ -1013,10 +1022,12 @@ pub(crate) struct PolicySwitch {
 impl PolicySwitch {
     pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) {
         let policy = policy.map(Arc::new);
-        let registry = self.tunnels.registry();
-        for open in registry.values() {
-            if !(open.keep)(policy.as_deref()) {
-                open.doom.send_replace(true);
+        let mut registry = self.tunnels.registry();
+        registry.switches += 1;
+        let switch = registry.switches;
+        for open in registry.open.values() {
+            if open.doom.borrow().is_none() && !(open.keep)(policy.as_deref()) {
+                open.doom.send_replace(Some(switch));
             }
         }
         self.policies.send_replace(policy);
@@ -1024,12 +1035,13 @@ impl PolicySwitch {
 
     pub(crate) fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
         let tunnels = self.tunnels.clone();
+        let switch = tunnels.registry().switches;
         async move {
             loop {
                 let closed = tunnels.closed.notified();
                 tokio::pin!(closed);
                 closed.as_mut().enable();
-                if !tunnels.doomed_open() {
+                if !tunnels.doomed_by(switch) {
                     return;
                 }
                 closed.await;
@@ -4152,6 +4164,48 @@ mod tests {
             assert_eq!(revoked(&records, "93.184.216.100"), allowed.len());
             broker.shutdown().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn settled_waits_only_for_tunnels_its_own_or_an_earlier_switch_closed() {
+        let switch = PolicySwitch::detached();
+        let target = |host: &str| Target::Name(EgressEndpoint::new(host, 443).unwrap());
+        let open = |host: &str| {
+            let target = target(host);
+            switch.tunnels.open(Box::new(move |policy| {
+                policy.is_some_and(|policy| policy.allows_target(&target))
+            }))
+        };
+        let first = open("first.example");
+        let second = open("second.example");
+        let third = open("third.example");
+        let pending = |settled: &mut Pin<Box<dyn Future<Output = ()> + Send>>| {
+            let mut context = Context::from_waker(std::task::Waker::noop());
+            settled.as_mut().poll(&mut context).is_pending()
+        };
+        switch.set(Some(
+            HttpConnectPolicy::allowlist(["second.example", "third.example"]).unwrap(),
+        ));
+        let mut by_first: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
+        switch.set(Some(
+            HttpConnectPolicy::allowlist(["third.example"]).unwrap(),
+        ));
+        let mut by_second: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
+        switch.set(None);
+        let mut by_third: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(switch.settled());
+        assert!(pending(&mut by_first));
+        drop(first);
+        timeout(Duration::from_secs(1), by_first).await.unwrap();
+        assert!(pending(&mut by_second));
+        drop(second);
+        timeout(Duration::from_secs(1), by_second).await.unwrap();
+        assert!(pending(&mut by_third));
+        drop(third);
+        timeout(Duration::from_secs(1), by_third).await.unwrap();
+        switch.set(None);
+        timeout(Duration::from_secs(1), switch.settled())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

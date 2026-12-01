@@ -574,7 +574,11 @@ impl Sandbox {
             && let Err(error) = self.bindings.replace(bindings)
         {
             self.manifest.config = previous;
-            let _ = save_manifest(&self.directory, &self.manifest);
+            if let Err(restore) = save_manifest(&self.directory, &self.manifest) {
+                return Err(Error::OutcomeUnknown(format!(
+                    "{error}; restoring the sandbox manifest failed too: {restore}"
+                )));
+            }
             return Err(error);
         }
         if let Some(live) = live {
@@ -1395,27 +1399,24 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let upstream_config = upstream_authority.test_server_config("api.example.com");
         let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (ended, mut upstream_ended) = watch::channel(false);
         let upstream = {
             let received = received.clone();
             tokio::spawn(async move {
-                while let Ok((remote, _)) = listener.accept().await {
-                    let config = upstream_config.clone();
-                    let received = received.clone();
-                    tokio::spawn(async move {
-                        let Ok(mut remote) =
-                            tokio_rustls::TlsAcceptor::from(config).accept(remote).await
-                        else {
-                            return;
-                        };
-                        let mut block = [0u8; 1024];
-                        while let Ok(count) = remote.read(&mut block).await {
-                            if count == 0 {
-                                return;
-                            }
-                            received.lock().unwrap().extend_from_slice(&block[..count]);
+                let (remote, _) = listener.accept().await.unwrap();
+                if let Ok(mut remote) = tokio_rustls::TlsAcceptor::from(upstream_config)
+                    .accept(remote)
+                    .await
+                {
+                    let mut block = [0u8; 1024];
+                    while let Ok(count) = remote.read(&mut block).await {
+                        if count == 0 {
+                            break;
                         }
-                    });
+                        received.lock().unwrap().extend_from_slice(&block[..count]);
+                    }
                 }
+                ended.send_replace(true);
             })
         };
         let mut authority = Authority::new().unwrap();
@@ -1424,13 +1425,11 @@ mod tests {
         let authority = Arc::new(authority);
         let sockets = tempfile::tempdir().unwrap();
         let path = sockets.path().join("egress.sock");
+        let inspected = crate::secrets::SecretSession::new(store.clone(), sandbox.bindings.clone());
         let mut broker = crate::egress::Broker::bind(
             &path,
             wide.clone(),
-            Some(Inspection::new(
-                authority.clone(),
-                crate::secrets::SecretSession::new(store.clone(), sandbox.bindings.clone()),
-            )),
+            Some(Inspection::new(authority.clone(), inspected.clone())),
             None,
             Arc::default(),
         )
@@ -1467,7 +1466,13 @@ mod tests {
             .await
             .unwrap();
         client.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while inspected.requests() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
 
         assert!(matches!(
             sandbox.set_network_and_secrets(
@@ -1496,7 +1501,13 @@ mod tests {
             .unwrap();
         let _ = client.write_all(b"body").await;
         let _ = client.flush().await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            upstream_ended.wait_for(|ended| *ended),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(
             !String::from_utf8_lossy(&received.lock().unwrap()).contains(VALUE),
             "the dropped secret reached its host after the update"
