@@ -44,7 +44,9 @@ If you already maintain a container image for your sandboxes, turn it into a kum
 scripts/build-image.sh --from ghcr.io/acme/sandbox:1.4 acme   # → .local/images/acme.raw
 ```
 
-The script adds `kumoba-guest`, `kumoba-view` and the `kumoba-desktop` helper to `/usr/local/bin` on top of that image, for the host's architecture, and writes the result like any other image. The reference can be any image Docker can pull, or, with Docker's default builder, one in the local image store. The rules above still apply: the image needs `/bin/sh`, and the desktop packages for `sandbox.desktop`. Only the filesystem is used: `kumoba-guest` is the VM's init, so the image's `ENTRYPOINT`, `CMD`, `USER` and `ENV` don't apply.
+The script adds `kumoba-guest`, `kumoba-view` and the `kumoba-desktop` helper to `/usr/local/bin` on top of that image, plus the proxy settings of the default image's overlay for interactive shells (`/etc/profile.d/kumoba-proxy.sh`) and Chromium (`/etc/chromium/policies/managed/kumoba-proxy.json`), and writes the result like any other image. It leaves the image's other files alone, so its own `/etc/pip.conf` or `/etc/hosts` stays; `kumoba-guest` adds the `sandbox` name to `/etc/hosts` at boot.
+
+The image must have a variant for the host's architecture (`linux/arm64` on Apple silicon and ARM Linux, `linux/amd64` on x86_64). The reference can be any image Docker can pull, or one in the local image store when the builder uses the docker driver (the default unless you ran `docker buildx use`). Docker uses a tag it already has, so run `docker pull` first to pick up a newer one. The rules above still apply: the image needs `/bin/sh`, and the desktop packages for `sandbox.desktop`. Only the filesystem is used: `kumoba-guest` is the VM's init, so the image's `ENTRYPOINT`, `CMD`, `USER` and `ENV` don't apply.
 
 ## Sizing
 

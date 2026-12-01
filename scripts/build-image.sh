@@ -29,9 +29,12 @@ context=$(mktemp -d .local/image-context.XXXXXX)
 trap 'rm -rf "$context" ".local/images/$name.raw.next"' EXIT
 build_args=()
 if [[ -n "$from" ]]; then
-  cp images/default/rootfs/usr/local/bin/kumoba-desktop "$context/"
+  mkdir "$context/rootfs"
+  # Only the kumoba-* files of the default overlay: its other files, like /etc/pip.conf, would
+  # replace the existing image's own configuration.
+  (cd images/default/rootfs && find . -type f -name 'kumoba-*' -print0 | tar --null -T - -cf -) | tar -C "$context/rootfs" -xf -
   printf '%s\n' 'ARG BASE' 'FROM ${BASE}' \
-    'COPY --chmod=0755 kumoba-guest kumoba-view kumoba-desktop /usr/local/bin/' > "$context/Dockerfile"
+    'COPY --chmod=0755 kumoba-guest kumoba-view /usr/local/bin/' 'COPY rootfs/ /' > "$context/Dockerfile"
   build_args=(--build-arg "BASE=$from")
 else
   cp -R "images/$name/." "$context/"
@@ -44,7 +47,7 @@ truncate -s "${DISK_SIZE:-16G}" ".local/images/$name.raw.next"
 # BuildKit streams the final stage as a tar, so the image never enters Docker's image store,
 # where dockerd would hold and re-export every layer of a multi-GB image.
 # mkfs.ext4 -d reads the tar through libarchive, which needs a UTF-8 locale for non-ASCII file names.
-docker buildx build --platform "$platform" ${build_args[@]+"${build_args[@]}"} --output type=tar,dest=- "$context" \
+docker buildx build --platform "$platform" --provenance=false --sbom=false ${build_args[@]+"${build_args[@]}"} --output type=tar,dest=- "$context" \
   | docker run --rm -i --platform "$platform" -e LC_ALL=C.UTF-8 -v "$PWD/.local/images:/out" kumoba-image:mkfs \
     mkfs.ext4 -q -F -b 4096 -E root_owner=0:0 -d - "/out/$name.raw.next"
 mv ".local/images/$name.raw.next" ".local/images/$name.raw"
