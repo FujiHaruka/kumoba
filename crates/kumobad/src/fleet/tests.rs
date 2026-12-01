@@ -287,6 +287,17 @@ async fn ids_carry_their_host_and_every_call_on_one_goes_there() {
         .await;
     assert_eq!((status, &updated["labels"]), (200, &json!({"team": "qa"})));
     assert_eq!(updated["id"], id);
+    let (status, _, narrowed) = fleet
+        .call(
+            "PATCH",
+            &format!("/v1/sandboxes/{id}"),
+            json!({"network": {"mode": "blocked"}, "dropUnreachableSecrets": true}),
+        )
+        .await;
+    assert_eq!(status, 200, "{narrowed}");
+    assert_eq!(narrowed["id"], id);
+    assert_eq!(narrowed["network"]["mode"], "blocked");
+    assert_eq!(narrowed["droppedSecrets"], json!([]));
     for missing in [
         format!("/v1/sandboxes/{sandbox_id}"),
         format!("/v1/sandboxes/nohost.{sandbox_id}"),

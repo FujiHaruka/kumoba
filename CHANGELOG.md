@@ -6,6 +6,15 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- `PATCH /v1/sandboxes/{id}` takes `"dropUnreachableSecrets": true` with `network` (`kumoba update --drop-unreachable-secrets`, `sandbox.update({ dropUnreachableSecrets: true })`) to narrow a sandbox's network and remove the secrets the new policy no longer reaches in one call, for example when a host is taken away. It is all or nothing: either the new policy is in force and those secrets are gone when the call answers, or nothing changed. The answer lists the removed names in `droppedSecrets`, and a new event, `secrets_dropped`, records them, never the values. With `blocked` every secret is removed, also on a stopped sandbox. A kumobad from 0.12 or earlier refuses the field with 400 `invalid_request`. Rust crate: `Sandbox::set_network_and_secrets`, `Sandbox::network_settled` and `SecretStore::unreachable`.
+
+### Changed
+
+- A network change on a started sandbox now answers only after the open connections the new policy no longer allows are closed; before, the proxy closed them promptly but possibly just after the answer. A connection one change refuses is closed even when the next change, sent right after, would allow it again.
+
+### Fixed
+
+- A `PUT /v1/sandboxes/{id}/secrets` that failed no longer leaves the new secrets it had created in kumobad's memory, and `POST /v1/secrets/delete` reads a sandbox's secrets only once it holds that sandbox, so it can't put back a secret a concurrent call removed.
 - A fleet prunes stopped sandboxes. `POST /v1/sandboxes/prune-stopped` through `kumobad fleet` runs each host's own prune, so running, booting and busy sandboxes stay, `olderThanMs` and `dryRun` work as on one host, and the reply lists what went with fleet ids. `host=HOST_ID` (`kumoba prune-stopped --host`, `kumoba.pruneStopped({ host })`) prunes one host; without it every host prunes, `hosts` gives each host's freed bytes and `failedHosts` names the hosts that did not prune and why, with `mayHavePruned` when a host got the request but its answer was lost. The fleet answers 200 when any host pruned and 503 `host_unavailable` when none did.
 - A fleet's 507 `disk_full` on a create names the hosts short of disk in `diskFullHosts`, so a client can prune them through the fleet and create again. In the TypeScript SDK the `KumobaError` carries them as `diskFullHosts`, and a failed fleet prune's error carries `failedHosts` or `mayHavePruned`.
 

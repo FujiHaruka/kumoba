@@ -94,6 +94,8 @@ async fn serve_guest(dir: PathBuf) {
                         end(&dir, 0);
                         Response::Ok
                     }
+                    Request::Read { .. } => Response::Data(String::new()),
+                    Request::Write { .. } => Response::Ok,
                     _ => Response::Error("not supported by the test guest".into()),
                 };
                 if send(&mut stream, &response).await.is_err() || stream.read_u8().await.is_err() {
@@ -248,6 +250,25 @@ impl Daemon {
         .await
     }
 
+    pub async fn service_with_secrets(&self) -> (Arc<Service>, SecretStore) {
+        let store = SecretStore::new();
+        let runtime = self
+            .runtime_tuned(Duration::from_secs(60), |config| {
+                config.secret_store = Some(store.clone());
+            })
+            .await;
+        let service = self
+            .open_service_with(
+                runtime,
+                store.clone(),
+                crate::max_running::Source::Fixed,
+                BTreeMap::new(),
+                Drain::Off,
+            )
+            .await;
+        (service, store)
+    }
+
     pub async fn service_limited_by(
         &self,
         runtime: Runtime,
@@ -274,6 +295,24 @@ impl Daemon {
         labels: BTreeMap<String, String>,
         drain: Drain,
     ) -> Arc<Service> {
+        self.open_service_with(
+            runtime,
+            SecretStore::new(),
+            max_running_source,
+            labels,
+            drain,
+        )
+        .await
+    }
+
+    async fn open_service_with(
+        &self,
+        runtime: Runtime,
+        store: SecretStore,
+        max_running_source: crate::max_running::Source,
+        labels: BTreeMap<String, String>,
+        drain: Drain,
+    ) -> Arc<Service> {
         let (_, access) = tokio::sync::mpsc::channel(1);
         let exits = self
             .exits
@@ -283,7 +322,7 @@ impl Daemon {
             .unwrap_or_else(|| tokio::sync::mpsc::unbounded_channel().1);
         Service::open(
             runtime,
-            SecretStore::new(),
+            store,
             ServiceConfig {
                 state_dir: self.root.path().join("state"),
                 images: BTreeMap::from([("default".to_string(), self.image())]),

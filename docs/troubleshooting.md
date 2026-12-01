@@ -70,6 +70,10 @@ The sandbox was created from an image older than kumoba 0.3. [Upgrade](/guide/up
 
 Your CLI predates `kumoba shell`. Install the current version with the installer or `npm install -g kumoba@latest`.
 
+## `secret has no destination permitted by sandbox policy`
+
+The new network doesn't reach any host of one of the sandbox's secrets, so kumobad kept the old network. To narrow it anyway, add `--drop-unreachable-secrets` to `kumoba update` (`"dropUnreachableSecrets": true` in the API, `dropUnreachableSecrets: true` in the TypeScript SDK): those secrets are removed and the new network applies in one step. See [Narrow the network and drop secrets in one call](/http-api#narrow-the-network-and-drop-secrets-in-one-call).
+
 ## `pip install` fails with `externally-managed-environment`
 
 Your image predates kumoba 0.2.2. Upgrade (see [Upgrade or uninstall](/guide/upgrade)) to get an image where `pip install` works directly.

@@ -1088,6 +1088,32 @@ describe("Sandbox.update", () => {
     });
     await offline.update({ network: "blocked" });
   });
+
+  it("narrows the network and drops the secrets it no longer reaches in one call", async () => {
+    const sandbox = await kumoba.create({ network: { allow: ["api.example.com", "pypi.org"] } });
+    await sandbox.setSecrets([
+      { name: "api", value: "api-secret-value", hosts: ["api.example.com"], envVars: ["API"] },
+      { name: "pypi", value: "pypi-secret-value", hosts: ["pypi.org"], envVars: ["PYPI"] },
+    ]);
+    await expect(sandbox.update({ network: { allow: ["pypi.org"] } })).rejects.toMatchObject({
+      status: 400,
+      code: "invalid_request",
+    });
+    expect(sandbox.info.network.hosts).toEqual(["api.example.com", "pypi.org"]);
+    const updated = await sandbox.update({
+      network: { allow: ["pypi.org"] },
+      dropUnreachableSecrets: true,
+    });
+    expect(updated.droppedSecrets).toEqual(["api"]);
+    expect(updated.network).toEqual({ mode: "allowlist", hosts: ["pypi.org"] });
+    expect(sandbox.info).not.toHaveProperty("droppedSecrets");
+    expect(fake.sandboxes.get(sandbox.id)?.secrets.map((secret) => secret.name)).toEqual(["pypi"]);
+    const labelled = await sandbox.update({ labels: { a: "b" } });
+    expect(labelled).not.toHaveProperty("droppedSecrets");
+    await expect(sandbox.update({ dropUnreachableSecrets: true })).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+  });
 });
 
 describe("idle sandboxes", () => {
@@ -1243,6 +1269,7 @@ describe("Kumoba.events", () => {
       },
       { type: "resized", sandboxId: "sbx-1", labels: {}, atMs: 35 },
       { type: "dropped", sandboxId: "sbx-2", labels: {}, atMs: 40, dropped: 3 },
+      { type: "secrets_dropped", sandboxId: "sbx-1", labels: {}, atMs: 50, secrets: ["api"] },
     ];
     const first = await kumoba.events({ limit: 2 });
     expect(first.events.map((event) => [event.type, event.at])).toEqual([
@@ -1256,7 +1283,10 @@ describe("Kumoba.events", () => {
       ["stopped", "auto_stop", undefined],
       ["resized", undefined, undefined],
       ["dropped", undefined, 3],
+      ["secrets_dropped", undefined, undefined],
     ]);
+    expect(rest.events[3]?.secrets).toEqual(["api"]);
+    expect(rest.events[0]).not.toHaveProperty("secrets");
     expect(rest.truncated).toBe(false);
     const idle = await kumoba.events({ cursor: rest.nextCursor ?? "" });
     expect(idle).toEqual({

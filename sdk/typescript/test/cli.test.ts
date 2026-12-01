@@ -112,6 +112,21 @@ describe("argument parsing", () => {
     expect(() => parseArgs(spec("create"), ["--nope", "1"])).toThrow(/unknown option/);
   });
 
+  it("takes a boolean flag without a value", () => {
+    const parsed = parseArgs(spec("update"), [
+      "sbx-1",
+      "--network.mode",
+      "allowlist",
+      "--network.hosts",
+      "pypi.org",
+      "--drop-unreachable-secrets",
+    ]);
+    expect(parsed.values).toMatchObject({
+      network: { mode: "allowlist", hosts: ["pypi.org"] },
+      dropUnreachableSecrets: true,
+    });
+  });
+
   it("checks strings against the schema's pattern and lists against minItems", () => {
     const parsed = parseArgs(spec("list"), ["--label", "task:fix-tests", "label=url:http://x:1"]);
     expect(parsed.values).toEqual({ label: ["task:fix-tests", "url:http://x:1"] });

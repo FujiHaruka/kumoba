@@ -39,6 +39,14 @@ On a started sandbox the new policy applies without a restart: new connections f
 
 A stopped sandbox with secrets can't switch to `blocked`, because secrets are injected by the HTTPS proxy; remove its secrets first with `kumoba set-secrets "$id" secrets='[]'`. A started one can, to cut its network at once, but it won't start again until its network is opened or its secrets are removed.
 
+A new policy must still reach a host of each of the sandbox's secrets. To take away a host that a secret is for, drop the secrets it no longer reaches in the same call:
+
+```sh
+kumoba update "$id" --network.mode allowlist --network.hosts pypi.org --drop-unreachable-secrets
+```
+
+The answer lists the removed secrets in `droppedSecrets`. Either the new policy and the removal both apply, or nothing changes. See [Narrow the network and drop secrets in one call](/http-api#narrow-the-network-and-drop-secrets-in-one-call).
+
 ## See what a sandbox connected to
 
 ```sh

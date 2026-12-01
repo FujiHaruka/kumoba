@@ -947,12 +947,94 @@ impl Default for Egress {
 
 type Policies = watch::Receiver<Option<Arc<HttpConnectPolicy>>>;
 
+type Keep = Box<dyn Fn(Option<&HttpConnectPolicy>) -> bool + Send + Sync>;
+
+struct Open {
+    keep: Keep,
+    doom: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct Tunnels {
+    open: std::sync::Mutex<std::collections::BTreeMap<u64, Open>>,
+    next: AtomicU64,
+    closed: tokio::sync::Notify,
+}
+
+impl Tunnels {
+    fn open(self: &Arc<Self>, keep: Keep) -> Tunnel {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (doom, doomed) = watch::channel(false);
+        self.registry().insert(id, Open { keep, doom });
+        Tunnel {
+            tunnels: self.clone(),
+            id,
+            doomed,
+        }
+    }
+
+    fn registry(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, Open>> {
+        self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn doomed_open(&self) -> bool {
+        self.registry().values().any(|open| *open.doom.borrow())
+    }
+}
+
+struct Tunnel {
+    tunnels: Arc<Tunnels>,
+    id: u64,
+    doomed: watch::Receiver<bool>,
+}
+
+impl Tunnel {
+    async fn revoked(&mut self, revocation: Arc<std::sync::atomic::AtomicBool>) {
+        let _ = self.doomed.wait_for(|doomed| *doomed).await;
+        revocation.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        self.tunnels.registry().remove(&self.id);
+        self.tunnels.closed.notify_waiters();
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct PolicySwitch(Arc<watch::Sender<Option<Arc<HttpConnectPolicy>>>>);
+pub(crate) struct PolicySwitch {
+    policies: Arc<watch::Sender<Option<Arc<HttpConnectPolicy>>>>,
+    tunnels: Arc<Tunnels>,
+}
 
 impl PolicySwitch {
     pub(crate) fn set(&self, policy: Option<HttpConnectPolicy>) {
-        self.0.send_replace(policy.map(Arc::new));
+        let policy = policy.map(Arc::new);
+        let registry = self.tunnels.registry();
+        for open in registry.values() {
+            if !(open.keep)(policy.as_deref()) {
+                open.doom.send_replace(true);
+            }
+        }
+        self.policies.send_replace(policy);
+    }
+
+    pub(crate) fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
+        let tunnels = self.tunnels.clone();
+        async move {
+            loop {
+                let closed = tunnels.closed.notified();
+                tokio::pin!(closed);
+                closed.as_mut().enable();
+                if !tunnels.doomed_open() {
+                    return;
+                }
+                closed.await;
+            }
+        }
     }
 }
 
@@ -973,9 +1055,11 @@ impl Broker {
         let listener = UnixListener::bind(path)?;
         let (stop, stopped) = oneshot::channel();
         let (policy, policies) = watch::channel(Some(Arc::new(policy)));
+        let tunnels = Arc::new(Tunnels::default());
         let task = tokio::spawn(serve(
             listener,
             policies,
+            tunnels.clone(),
             inspection,
             sink,
             Egress::new(egress),
@@ -984,7 +1068,10 @@ impl Broker {
         Ok(Self {
             task: Some(task),
             stop: Some(stop),
-            policy: PolicySwitch(Arc::new(policy)),
+            policy: PolicySwitch {
+                policies: Arc::new(policy),
+                tunnels,
+            },
         })
     }
 
@@ -1020,6 +1107,7 @@ impl Drop for Broker {
 async fn serve(
     listener: UnixListener,
     mut policies: Policies,
+    tunnels: Arc<Tunnels>,
     inspection: Option<crate::secret_https::Inspection>,
     sink: Option<AccessSink>,
     egress: Egress,
@@ -1052,10 +1140,11 @@ async fn serve(
                     Err(error) => break Err(error),
                 };
                 let policies = policies.clone();
+                let tunnels = tunnels.clone();
                 let inspection = inspection.clone();
                 let scope = AccessScope::new(sink.clone());
                 let egress = egress.clone();
-                relays.spawn(async move { let _ = connection(stream, policies, inspection, scope, &egress).await; });
+                relays.spawn(async move { let _ = connection(stream, policies, &tunnels, inspection, scope, &egress).await; });
             }
         }
     };
@@ -1197,22 +1286,6 @@ async fn response(stream: &mut UnixStream, status: &'static [u8]) -> io::Result<
     timeout(SETUP_TIMEOUT, stream.write_all(status)).await?
 }
 
-async fn revoked(
-    policies: &mut Policies,
-    revocation: Arc<std::sync::atomic::AtomicBool>,
-    keep: impl Fn(Option<&HttpConnectPolicy>) -> bool,
-) {
-    loop {
-        if policies.changed().await.is_err() {
-            return std::future::pending().await;
-        }
-        if !keep(policies.borrow_and_update().as_deref()) {
-            revocation.store(true, Ordering::SeqCst);
-            return;
-        }
-    }
-}
-
 fn web(policy: Option<&HttpConnectPolicy>) -> bool {
     policy.is_some_and(HttpConnectPolicy::is_public_web)
 }
@@ -1220,6 +1293,7 @@ fn web(policy: Option<&HttpConnectPolicy>) -> bool {
 async fn connection(
     mut client: UnixStream,
     mut policies: Policies,
+    tunnels: &Arc<Tunnels>,
     inspection: Option<crate::secret_https::Inspection>,
     scope: AccessScope,
     egress: &Egress,
@@ -1231,9 +1305,14 @@ async fn connection(
             Ok(target) => (target, pending),
             Err(error) if error.kind() == io::ErrorKind::Unsupported && web(policy.as_deref()) => {
                 let revocation = scope.revocation();
+                let mut opened = tunnels.open(Box::new(web));
+                if !web(policies.borrow().as_deref()) {
+                    revocation.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
                 return tokio::select! {
                     biased;
-                    () = revoked(&mut policies, revocation, web) => Ok(()),
+                    () = opened.revoked(revocation) => Ok(()),
                     result = crate::public_http::serve(client, head, pending, scope, egress) => result,
                 };
             }
@@ -1302,6 +1381,10 @@ async fn connection(
             return Ok(());
         }
     };
+    let open = target.clone();
+    let mut opened = tunnels.open(Box::new(move |policy| {
+        policy.is_some_and(|policy| policy.allows_target(&open))
+    }));
     let policy = if policies.has_changed().unwrap_or(false) {
         policies.borrow_and_update().clone()
     } else {
@@ -1324,7 +1407,7 @@ async fn connection(
     let client = Counted::new(client, scope.counters());
     let result = tokio::select! {
         biased;
-        () = revoked(&mut policies, scope.revocation(), allows) => Ok(()),
+        () = opened.revoked(scope.revocation()) => Ok(()),
         result = tunnel(client, pending, remote, web(policy.as_deref()), inspection) => result,
     };
     scope.record(&host, port, AccessDecision::Allowed);
@@ -3919,6 +4002,52 @@ mod tests {
         }
         assert_eq!(status(&path, "93.184.216.96:443").await, 403);
         broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settled_answers_once_every_tunnel_the_new_policy_refuses_has_closed() {
+        let echo = echo_server().await;
+        let _dial = TestDial::new(&["93.184.216.100:443", "93.184.216.101:443"], echo);
+        let kept = HttpConnectPolicy::allowlist(["93.184.216.100"]).unwrap();
+        let both = HttpConnectPolicy::allowlist(["93.184.216.100", "93.184.216.101"]).unwrap();
+        let revoked = |records: &std::sync::Mutex<Vec<AccessRecord>>, host: &str| {
+            records
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|record| record.host == host && record.decision == AccessDecision::Revoked)
+                .count()
+        };
+        for _ in 0..20 {
+            let (mut broker, directory, records) =
+                broker_with(both.clone(), EgressConfig::default()).await;
+            let switch = broker.policy();
+            let path = directory.path().join("egress.sock");
+            let mut refused = Vec::new();
+            let mut allowed = Vec::new();
+            for _ in 0..MAX_CONNECTIONS / 2 {
+                refused.push(open_tunnel(&path, "93.184.216.101:443").await.unwrap());
+                allowed.push(open_tunnel(&path, "93.184.216.100:443").await.unwrap());
+            }
+            timeout(Duration::from_secs(5), switch.settled())
+                .await
+                .unwrap();
+            switch.set(Some(kept.clone()));
+            timeout(Duration::from_secs(5), switch.settled())
+                .await
+                .unwrap();
+            assert_eq!(revoked(&records, "93.184.216.101"), refused.len());
+            assert_eq!(revoked(&records, "93.184.216.100"), 0);
+            for client in &mut allowed {
+                assert!(echoes(client).await);
+            }
+            switch.set(None);
+            timeout(Duration::from_secs(5), switch.settled())
+                .await
+                .unwrap();
+            assert_eq!(revoked(&records, "93.184.216.100"), allowed.len());
+            broker.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

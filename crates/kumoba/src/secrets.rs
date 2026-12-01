@@ -258,13 +258,7 @@ impl SecretStore {
             let record = records
                 .get(id)
                 .ok_or_else(|| invalid("secret binding refers to a missing secret"))?;
-            if !record
-                .metadata
-                .scope
-                .endpoints()
-                .iter()
-                .any(|endpoint| policy.allows(endpoint))
-            {
+            if !reaches(record, policy) {
                 return Err(invalid(
                     "secret has no destination permitted by sandbox policy",
                 ));
@@ -272,6 +266,30 @@ impl SecretStore {
         }
         Ok(())
     }
+
+    pub fn unreachable(
+        &self,
+        ids: impl IntoIterator<Item = SecretId>,
+        network: &crate::Network,
+    ) -> Result<BTreeSet<SecretId>> {
+        let records = self.records.read().map_err(|_| poisoned())?;
+        Ok(ids
+            .into_iter()
+            .filter(|id| match (records.get(id), network) {
+                (Some(record), crate::Network::HttpConnect(policy)) => !reaches(record, policy),
+                _ => true,
+            })
+            .collect())
+    }
+}
+
+fn reaches(record: &StoredSecret, policy: &HttpConnectPolicy) -> bool {
+    record
+        .metadata
+        .scope
+        .endpoints()
+        .iter()
+        .any(|endpoint| policy.allows(endpoint))
 }
 
 #[derive(Clone)]

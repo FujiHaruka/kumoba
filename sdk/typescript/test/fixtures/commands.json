@@ -453,6 +453,7 @@
       "in": {
         "autoDeleteMinutes": "body",
         "autoStopMinutes": "body",
+        "dropUnreachableSecrets": "body",
         "id": "path",
         "labels": "body",
         "network": "body"
@@ -473,6 +474,11 @@
             "format": "uint32",
             "minimum": 0,
             "type": ["integer", "null"]
+          },
+          "dropUnreachableSecrets": {
+            "default": false,
+            "description": "With network, remove in the same step every secret the new policy no longer reaches; the answer lists them in droppedSecrets",
+            "type": "boolean"
           },
           "id": {
             "description": "Sandbox id",

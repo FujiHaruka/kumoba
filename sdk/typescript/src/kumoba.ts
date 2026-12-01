@@ -412,11 +412,12 @@ export class Kumoba {
       this.api.events({ cursor: options.cursor, limit: options.limit }, signal)
     );
     return {
-      events: page.events.map(({ atMs, reason, dropped, ...rest }) => ({
+      events: page.events.map(({ atMs, reason, dropped, secrets, ...rest }) => ({
         ...rest,
         at: new Date(atMs),
         ...(reason === undefined ? {} : { reason }),
         ...(dropped === undefined ? {} : { dropped }),
+        ...(secrets === undefined ? {} : { secrets }),
       })),
       truncated: page.truncated,
       nextCursor: page.nextCursor,
