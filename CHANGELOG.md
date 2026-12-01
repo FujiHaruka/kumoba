@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-01
+
 Upgrade notes: a sandbox started with network `blocked` now has the egress proxy too, which refuses every connection. Programs in it that use the proxy, such as Chromium, interactive shells of the default image and now every command kumoba runs (which get `HTTPS_PROXY` and `http_proxy` in every mode), get `403 Forbidden` from `127.0.0.1:3128` instead of a refused connection. The access log records none of these refusals, also for a sandbox switched to `blocked`, which used to log them as `denied`. Every Linux guest now listens on `127.0.0.1:3128`, so a `blocked` workload that binds port 3128 itself gets `EADDRINUSE`. Such a sandbox also gets the secrets CA installed at start, like the other modes, and while it is `blocked` its commands get `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` pointing at a bundle of the system CAs plus that CA, unless the command sets them itself. `NO_PROXY` for commands and the default image's shells now also lists `::1`, `0.0.0.0` and `sandbox`, the guest's own name. In the Rust crate, `Error::NetworkOff` is gone, since a started sandbox can always change its network. Under 0.12 a network change on a sandbox whose saved settings could not be written still applied, which could leave the saved network older than the one in force; kumobad now applies the saved network when it starts and logs `network_reconciled` (`warn`, with `from` and `to` modes) when it changes one, so check for that line after upgrading. A network change now fails with nothing changed when the settings can't be written, and answers 500 with an error that says restoring them failed when kumobad can't tell which settings are saved. A kumobad from 0.12 or earlier can't read a `deleted` event with `"reason": "disk_pressure"`, so after going back its `GET /v1/events` skips those events. Rust crate: `Sandbox::set_network` and `Sandbox::set_network_and_secrets` now return the number of connections the change closed, so code that matches `Ok(())` must change. Images built with `scripts/build-image.sh` now keep the base image's own `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` instead of the empty files Docker added, and need Docker with buildx. A create without `start` whose client hangs up now deletes the sandbox it made.
 
 ### Added
@@ -377,7 +379,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/Parassharmaa/kumoba/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Parassharmaa/kumoba/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Parassharmaa/kumoba/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Parassharmaa/kumoba/compare/v0.9.0...v0.10.0
