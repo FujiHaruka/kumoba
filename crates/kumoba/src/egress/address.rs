@@ -241,13 +241,20 @@ pub(crate) fn public_v4(ip: u32) -> (r: bool)
         || in_prefix_v4(ip, 0xf000_0000, 4))
 }
 
+pub(crate) proof fn ipv4_mapped_by_its_top_bits(ip: u128)
+    ensures
+        (ip >> 32u128 == 0xffffu128) == (0xffff_0000_0000u128 <= ip && ip <= 0xffff_ffff_ffffu128),
+{
+    assert((ip >> 32u128 == 0xffffu128) == (0xffff_0000_0000u128 <= ip && ip <= 0xffff_ffff_ffffu128)) by (bit_vector);
+}
+
 pub(crate) fn canonical(address: Address) -> (r: Address)
     ensures
         r == canonical_spec(address),
 {
     proof {
         if let Address::V6(ip) = address {
-            assert((ip >> 32u128 == 0xffffu128) == (0xffff_0000_0000u128 <= ip && ip <= 0xffff_ffff_ffffu128)) by (bit_vector);
+            ipv4_mapped_by_its_top_bits(ip);
         }
     }
     match address {
