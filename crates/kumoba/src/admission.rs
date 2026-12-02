@@ -1,38 +1,13 @@
+mod limits;
+
 use crate::{Error, Result};
+use limits::{Limits, Short};
+pub(crate) use limits::{Need, Usage};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::{sync::oneshot, time::Instant};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Need {
-    pub memory_mib: u64,
-    pub macos: bool,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct Short {
-    count: bool,
-    memory: bool,
-    macos: bool,
-}
-
-impl Short {
-    fn any(self) -> bool {
-        self.count || self.memory || self.macos
-    }
-
-    fn hits(self, need: Need) -> bool {
-        self.count || self.memory || (self.macos && need.macos)
-    }
-
-    fn add(&mut self, other: Short) {
-        self.count |= other.count;
-        self.memory |= other.memory;
-        self.macos |= other.macos;
-    }
-}
 
 struct Waiter {
     id: u64,
@@ -42,24 +17,13 @@ struct Waiter {
 
 #[derive(Default)]
 struct Ledger {
-    running: usize,
-    macos: usize,
-    memory_mib: u64,
+    usage: Usage,
     next_id: u64,
     queue: VecDeque<Waiter>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Usage {
-    pub running: usize,
-    pub macos: usize,
-    pub memory_mib: u64,
-}
-
 pub(crate) struct Admission {
-    max_running: usize,
-    macos_max: usize,
-    budget_mib: Option<u64>,
+    limits: Limits,
     ledger: Mutex<Ledger>,
 }
 
@@ -104,28 +68,25 @@ impl Drop for Queued {
 impl Admission {
     pub fn new(max_running: usize, macos_max: usize, budget_mib: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
-            max_running,
-            macos_max,
-            budget_mib,
+            limits: Limits {
+                max_running,
+                macos_max,
+                budget_mib,
+            },
             ledger: Mutex::default(),
         })
     }
 
     pub fn budget_mib(&self) -> Option<u64> {
-        self.budget_mib
+        self.limits.budget_mib
     }
 
     pub fn usage(&self) -> Usage {
-        let ledger = self.ledger();
-        Usage {
-            running: ledger.running,
-            macos: ledger.macos,
-            memory_mib: ledger.memory_mib,
-        }
+        self.ledger().usage
     }
 
     pub fn check(&self, memory_mib: u64) -> Result<()> {
-        match self.budget_mib {
+        match self.limits.budget_mib {
             Some(budget_mib) if memory_mib > budget_mib => Err(Error::ExceedsHostMemory {
                 memory_mib,
                 budget_mib,
@@ -137,19 +98,15 @@ impl Admission {
     pub fn try_admit(self: &Arc<Self>, need: Need) -> Result<Slot> {
         self.check(need.memory_mib)?;
         let mut ledger = self.ledger();
-        if self.fits(&ledger, need) {
-            Ok(self.take(&mut ledger, need))
-        } else {
-            Err(Error::Capacity)
-        }
+        self.take(&mut ledger, need).ok_or(Error::Capacity)
     }
 
     pub async fn admit(self: &Arc<Self>, need: Need, deadline: Instant) -> Result<Slot> {
         self.check(need.memory_mib)?;
         let mut queued = {
             let mut ledger = self.ledger();
-            if self.fits(&ledger, need) {
-                return Ok(self.take(&mut ledger, need));
+            if let Some(slot) = self.take(&mut ledger, need) {
+                return Ok(slot);
             }
             if deadline <= Instant::now() {
                 return Err(Error::Capacity);
@@ -174,34 +131,16 @@ impl Admission {
         self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn short(&self, ledger: &Ledger, need: Need) -> Short {
-        Short {
-            count: ledger.running >= self.max_running,
-            memory: self
-                .budget_mib
-                .is_some_and(|budget| ledger.memory_mib.saturating_add(need.memory_mib) > budget),
-            macos: need.macos && ledger.macos >= self.macos_max,
-        }
-    }
-
-    fn fits(&self, ledger: &Ledger, need: Need) -> bool {
+    fn take(self: &Arc<Self>, ledger: &mut Ledger, need: Need) -> Option<Slot> {
         let mut blocked = Short::default();
         for waiter in &ledger.queue {
-            blocked.add(self.short(ledger, waiter.need));
+            blocked.add(limits::short(self.limits, ledger.usage, waiter.need));
         }
-        !blocked.hits(need) && !self.short(ledger, need).any()
-    }
-
-    fn take(self: &Arc<Self>, ledger: &mut Ledger, need: Need) -> Slot {
-        ledger.running += 1;
-        ledger.memory_mib += need.memory_mib;
-        if need.macos {
-            ledger.macos += 1;
-        }
-        Slot {
+        ledger.usage = limits::admit(self.limits, ledger.usage, blocked, need)?;
+        Some(Slot {
             admission: self.clone(),
             need,
-        }
+        })
     }
 
     fn grant(self: &Arc<Self>, ledger: &mut Ledger) -> Vec<Slot> {
@@ -210,16 +149,19 @@ impl Admission {
         let mut index = 0;
         while index < ledger.queue.len() {
             let need = ledger.queue[index].need;
-            let short = self.short(ledger, need);
-            if blocked.hits(need) || short.any() {
-                blocked.add(short);
+            let Some(usage) = limits::admit(self.limits, ledger.usage, blocked, need) else {
+                blocked.add(limits::short(self.limits, ledger.usage, need));
                 index += 1;
                 continue;
-            }
+            };
             let Some(waiter) = ledger.queue.remove(index) else {
                 break;
             };
-            let slot = self.take(ledger, need);
+            ledger.usage = usage;
+            let slot = Slot {
+                admission: self.clone(),
+                need,
+            };
             if let Err(slot) = waiter.grant.send(slot) {
                 undelivered.push(slot);
             }
@@ -230,10 +172,10 @@ impl Admission {
     fn release(self: &Arc<Self>, need: Need) {
         let undelivered = {
             let mut ledger = self.ledger();
-            ledger.running -= 1;
-            ledger.memory_mib -= need.memory_mib;
+            ledger.usage.running -= 1;
+            ledger.usage.memory_mib -= need.memory_mib;
             if need.macos {
-                ledger.macos -= 1;
+                ledger.usage.macos -= 1;
             }
             self.grant(&mut ledger)
         };

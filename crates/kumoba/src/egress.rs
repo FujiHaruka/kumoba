@@ -1,4 +1,6 @@
 mod address;
+mod name;
+mod network;
 
 use crate::{Error, Result};
 use address::Reach;
@@ -126,71 +128,28 @@ pub(crate) struct IpNetwork {
     prefix: u8,
 }
 
-fn ip_bits(ip: IpAddr) -> (u128, u32) {
-    match ip {
-        IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32),
-        IpAddr::V6(v6) => (u128::from(v6), 128),
-    }
-}
-
-fn high_bits(bits: u128, width: u32, prefix: u8) -> u128 {
-    let shift = width - u32::from(prefix);
-    if shift >= 128 { 0 } else { bits >> shift }
-}
-
 impl IpNetwork {
-    fn masked(address: IpAddr, prefix: u8) -> Result<(Self, IpAddr)> {
-        let (address, prefix) = match address {
-            IpAddr::V6(v6) if prefix >= 96 && v6.to_ipv4_mapped().is_some() => {
-                (canonical_ip(address), prefix - 96)
-            }
-            _ => (address, prefix),
-        };
-        let (bits, width) = ip_bits(address);
-        if u32::from(prefix) > width {
-            return Err(Error::InvalidInput(format!(
-                "an IPv{} prefix length is at most {width}",
-                if width == 32 { 4 } else { 6 }
-            )));
-        }
-        let shift = width - u32::from(prefix);
-        let network = if shift >= 128 {
-            0
-        } else {
-            (bits >> shift) << shift
-        };
-        let network = match address {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from(
-                u32::try_from(network).map_err(|_| Error::InvalidInput("invalid IPv4".into()))?,
-            )),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(network)),
-        };
-        Ok((
-            Self {
-                address: network,
-                prefix,
-            },
-            address,
-        ))
-    }
-
     pub(crate) fn new(address: IpAddr, prefix: u8) -> Result<Self> {
-        let (network, address) = Self::masked(address, prefix)?;
-        if network.address != address {
-            return Err(Error::InvalidInput(format!(
-                "{address}/{} has bits set past its prefix length",
-                network.prefix
-            )));
+        match network::exact(address.into(), prefix) {
+            Ok((address, prefix)) => Ok(Self {
+                address: address.into(),
+                prefix,
+            }),
+            Err(network::Malformed::TooLong { limit }) => Err(Error::InvalidInput(format!(
+                "an IPv{} prefix length is at most {limit}",
+                if limit == 32 { 4 } else { 6 }
+            ))),
+            Err(network::Malformed::HostBits { address, prefix }) => {
+                Err(Error::InvalidInput(format!(
+                    "{}/{prefix} has bits set past its prefix length",
+                    IpAddr::from(address)
+                )))
+            }
         }
-        Ok(network)
     }
 
     pub(crate) fn contains(&self, ip: IpAddr) -> bool {
-        let (network, width) = ip_bits(self.address);
-        let (ip, ip_width) = ip_bits(canonical_ip(ip));
-        width == ip_width
-            && u32::from(self.prefix) <= width
-            && high_bits(network, width, self.prefix) == high_bits(ip, width, self.prefix)
+        network::contains(self.address.into(), self.prefix, ip.into())
     }
 }
 
@@ -435,12 +394,6 @@ fn capped<T: Ord>(items: impl IntoIterator<Item = T>, what: &str) -> Result<Vec<
     Ok(unique.into_iter().collect())
 }
 
-fn domain_matches(domain: &str, host: &str) -> bool {
-    host.len() > domain.len() + 1
-        && host.ends_with(domain)
-        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
-}
-
 impl HttpConnectPolicy {
     pub fn new(endpoints: impl IntoIterator<Item = EgressEndpoint>) -> Result<Self> {
         Self::with_domains(endpoints, Vec::new())
@@ -552,9 +505,10 @@ impl HttpConnectPolicy {
                 && self
                     .domains
                     .iter()
-                    .any(|domain| domain_matches(domain, &endpoint.host)))
+                    .any(|domain| name::below(domain.as_bytes(), endpoint.host.as_bytes())))
             || self.domain_endpoints.iter().any(|domain| {
-                domain.port == endpoint.port && domain_matches(&domain.host, &endpoint.host)
+                domain.port == endpoint.port
+                    && name::below(domain.host.as_bytes(), endpoint.host.as_bytes())
             })
     }
 
@@ -665,10 +619,11 @@ fn parse_private_allow(item: &str) -> Result<PrivateAllow> {
             }
             Some(_) => return Err(invalid()),
         };
-        let (network, _) = IpNetwork::masked(address, prefix).map_err(|_| invalid())?;
+        let (network, _, prefix) =
+            network::masked(address.into(), prefix).map_err(|_| invalid())?;
         return Ok(PrivateAllow::Cidr {
-            network: network.address,
-            prefix: network.prefix,
+            network: network.into(),
+            prefix,
             ports,
         });
     }
@@ -737,9 +692,13 @@ pub struct EgressConfig {
 }
 
 fn host_matches(pattern: &str, host: &str) -> bool {
-    let pattern = pattern.trim_start_matches('.').to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
-    !pattern.is_empty() && (host == pattern || host.ends_with(&format!(".{pattern}")))
+    let pattern = pattern.trim_start_matches('.');
+    let pattern = pattern
+        .strip_suffix('.')
+        .unwrap_or(pattern)
+        .to_ascii_lowercase();
+    !pattern.is_empty()
+        && name::at_or_below(pattern.as_bytes(), host.to_ascii_lowercase().as_bytes())
 }
 
 impl EgressConfig {
@@ -2829,6 +2788,17 @@ mod tests {
         assert!(config.proxy_for("intranet.local").is_none());
         assert!(config.proxy_for("notintranet.local").is_some());
         assert!(EgressConfig::default().proxy_for("pypi.org").is_none());
+
+        let dotted = EgressConfig::parse(
+            "gitlab.corp.example.",
+            Some("http://proxy.corp.example:8080"),
+            "intranet.local.",
+        )
+        .unwrap();
+        assert!(dotted.proxy_for("gitlab.corp.example").is_none());
+        assert!(dotted.proxy_for("wiki.intranet.local").is_none());
+        assert!(dotted.proxy_for("intranet.local").is_none());
+        assert!(dotted.proxy_for("pypi.org").is_some());
     }
 
     #[test]
@@ -2853,6 +2823,20 @@ mod tests {
         assert!(!check("anything.example", "10.20.0.1"));
         assert!(check("anything.example", "93.184.216.34"));
         assert!(!check("anything.example", "0.0.0.0"));
+
+        let dotted = EgressConfig::parse("GitLab.Corp.Example.", None, "").unwrap();
+        for (host, allowed) in [
+            ("gitlab.corp.example", true),
+            ("ci.gitlab.corp.example", true),
+            ("corp.example", false),
+            ("evilgitlab.corp.example", false),
+        ] {
+            assert_eq!(
+                dotted.private_allowed(Some(host), "192.168.5.5".parse().unwrap(), 443),
+                allowed,
+                "{host}"
+            );
+        }
     }
 
     #[tokio::test]
