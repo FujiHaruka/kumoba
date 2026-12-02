@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-02
+
 Upgrade notes: `KUMOBAD_MAX_RUNNING=auto` now also caps the limit by CPUs, at the host's CPUs divided by `KUMOBAD_SANDBOX_CPUS` (default 2), so a host with fewer than two CPUs per memory-sized slot runs fewer sandboxes than before: with the defaults, an 8-CPU, 64 GiB host goes from 15 to 4. To keep the old count, put a number in `KUMOBAD_MAX_RUNNING`; `KUMOBAD_SANDBOX_CPUS=1` allows one sandbox per CPU (8 on that host). A number in `KUMOBAD_MAX_RUNNING`, and the default of 4, are unchanged.
 
 ### Added
@@ -395,7 +397,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/Parassharmaa/kumoba/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/Parassharmaa/kumoba/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Parassharmaa/kumoba/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Parassharmaa/kumoba/compare/v0.10.0...v0.11.0
