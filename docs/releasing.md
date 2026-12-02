@@ -1,6 +1,6 @@
 # Releasing
 
-kumoba ships as four crates on crates.io (`kumoba-protocol`, `kumoba-guest`, `kumoba`, `kumobad`), one npm package (`kumoba`) and a GitHub release with host tarballs. They share one version and go out together from one tag.
+kumoba ships as four crates on crates.io (`kumoba-protocol`, `kumoba-guest`, `kumoba`, `kumobad`), one npm package (`kumoba`) and a GitHub release with host tarballs. They share one version and go out together from one tag, when the release pull request is merged.
 
 ## Versioning
 
@@ -11,17 +11,15 @@ kumoba ships as four crates on crates.io (`kumoba-protocol`, `kumoba-guest`, `ku
 
 ## Cutting a release
 
-On a clean `main` checkout that CI has passed. CI can't boot macOS guests, so when a change touches macOS sandboxes, first run `scripts/macos-smoke.sh` on an Apple silicon Mac with `kumobad` running and the `macos` image built. When it touches the live view, also open `kumoba desktop <id> --open` on a macOS sandbox and check the picture, typing, a click and the scroll wheel; CI covers the Linux live view only:
+Releases go out through a release pull request. Every push to `main` runs `.github/workflows/release-pr.yml`, which keeps one open pull request, `Release vX.Y.Z`, from the branch `release/next`:
 
-```sh
-scripts/release.sh 0.2.0
-git show --stat HEAD
-git push origin main v0.2.0
-```
+1. Merge pull requests into `main` as usual, each with its changelog line.
+2. `scripts/release-pr.sh` works out the version with `scripts/next-version.sh`: a minor bump when Unreleased has an entry under Added, Changed, Deprecated or Removed, text outside a heading, or when `VERSION` in `crates/kumoba-protocol/src/lib.rs` changed since the last tag; a patch bump when it has only Fixed and Security entries. It then runs `scripts/prepare-release.sh`, which writes the version into `Cargo.toml`, `Cargo.lock`, `package.json` and `package-lock.json`, rebuilds the live view client, turns the Unreleased section into `## [X.Y.Z] - <date>` with compare links and runs `scripts/release-check.sh`. It commits that as `Release vX.Y.Z` on top of `main`, force-pushes `release/next`, and creates or updates the pull request with the release notes and the pull requests merged since the last release. Pushes made with the workflow's token start no workflows, so it starts `ci.yml` on `release/next` itself. When Unreleased is empty it closes the pull request.
+3. To release another version, such as a major bump or a patch release with a minor entry, run the `release-pr` workflow from the Actions tab on `main` with that version. The pull request keeps it until the release or until you close the pull request. The `dry_run` input prints the pull request without pushing anything.
+4. Review the pull request: the version, the notes and CI. CI can't boot macOS guests, so when a change touches macOS sandboxes, first run `scripts/macos-smoke.sh` on an Apple silicon Mac with `kumobad` running and the `macos` image built. When it touches the live view, also open `kumoba desktop <id> --open` on a macOS sandbox and check the picture, typing, a click and the scroll wheel; CI covers the Linux live view only.
+5. Merge it. That push to `main` runs `.github/workflows/release.yml`, which releases and then tags the merge commit `vX.Y.Z`.
 
-`release.sh` writes the version into `Cargo.toml`, `Cargo.lock`, `package.json` and `package-lock.json`, turns the Unreleased section into `## [0.2.0] - <date>` with compare links, runs `scripts/release-check.sh`, commits `Release v0.2.0` and tags `v0.2.0`. It pushes nothing.
-
-Pushing the tag runs `.github/workflows/release.yml`:
+`release.yml` runs on every push to `main`, but its first job, `scripts/release-decision.sh`, releases only when the push changed the workspace version and `v<version>` is not tagged yet, which is the merge of the release pull request. Other pushes end there. Pull requests merged while a release runs wait for the next release pull request, which the release opens when it finishes.
 
 1. **check**: `scripts/ci-release.sh` confirms the tag, manifests and changelog agree, runs the Rust lints and unit tests, `cargo publish --workspace --dry-run` and the SDK typecheck, build, tests and `npm pack --dry-run`.
 2. **assets**: builds `kumoba-<version>-linux-x86_64.tar.zst`, `-linux-arm64.tar.zst` and `-macos-arm64.tar.zst` with `scripts/release-assets.sh`. Linux tarballs carry the patched libkrun and libkrunfw; the macOS tarball expects Homebrew's.
@@ -29,14 +27,27 @@ Pushing the tag runs `.github/workflows/release.yml`:
 4. **smoke**: `scripts/release-smoke.sh` installs the x86_64 tarball and both images with `scripts/install.sh`, starts `kumobad` with an empty environment and boots each image through the SDK with no options. Nothing is published unless this passes.
 5. **publish-crates**: `scripts/publish-crates.sh` publishes the crates in dependency order with a short-lived token from crates.io trusted publishing.
 6. **publish-npm**: `scripts/publish-npm.sh` publishes `kumoba` to npm through trusted publishing, which also attaches a provenance attestation.
-7. **release**: `scripts/publish-release.sh` creates the GitHub release with the changelog section, an install section, the generated contributor notes, the tarballs, the images and `SHA256SUMS`. `scripts/install.sh` downloads from the latest release, so users get it from this moment.
+7. **release**: `scripts/release-tag.sh` tags the released commit `vX.Y.Z`, `scripts/publish-release.sh` creates the GitHub release with the changelog section, an install section, the generated contributor notes, the tarballs, the images and `SHA256SUMS`, and the job starts `release-pr.yml` for the changes merged meanwhile. `scripts/install.sh` downloads from the latest release, so users get it from this moment.
 
-Every publish step skips a version the registry already has, so rerunning a failed workflow is safe. Running the workflow by hand from the Actions tab does steps 1 to 4 only, which is the way to test the pipeline, including the installer, without a tag.
+Every publish step skips a version the registry already has, so rerunning a failed workflow is safe. Running the workflow by hand from the Actions tab does steps 1 to 4 only, which is the way to test the pipeline, including the installer, without releasing.
+
+### Without the release pull request
+
+`scripts/release.sh` still cuts a release by hand, on a clean `main` checkout that CI has passed, after the macOS checks above:
+
+```sh
+scripts/release.sh 0.2.0
+git show --stat HEAD
+git push origin main v0.2.0
+```
+
+It runs `scripts/prepare-release.sh`, commits `Release v0.2.0` and tags `v0.2.0`, and pushes nothing. Pushing the tag runs `release.yml` as above; the run for the push to `main` sees the tag and ends.
 
 ## When something goes wrong
 
 - A release that must not be used: `cargo yank --version X.Y.Z <crate>` for each crate and `npm deprecate kumoba@X.Y.Z "<reason>"`, then ship a fixed patch release. Nothing is ever unpublished or re-tagged.
 - A broken tarball with good packages: fix the script, rerun the workflow. `publish-release.sh` replaces assets on an existing release.
+- A release run that fails before the tag and needs a code change: the version stays untagged, so `release.yml` and `release-pr.yml` skip every push to `main` with a warning until it is released. Merge the fix, then tag the fixed `main` commit and push the tag (`git tag -a vX.Y.Z -m "kumoba vX.Y.Z" && git push origin vX.Y.Z`); the tag run releases it.
 - A tag on the wrong commit that has not been pushed: `git tag -d vX.Y.Z` and `git reset --hard HEAD~1`, then start again.
 
 ## Pinned tools
@@ -45,6 +56,6 @@ Actions, npm and the image base are pinned, so a new upstream release does not c
 
 ## Registry setup
 
-Done for kumoba 0.1.0: the four crates and the npm package trust `release.yml` in this repository through OIDC, so releases publish without stored tokens, npm attaches provenance, and nothing needs a manual publish. Repository rulesets stop `v*` tags from being moved or deleted and stop force pushes to or deletion of `main`.
+Done for kumoba 0.1.0: the four crates and the npm package trust `release.yml` in this repository through OIDC, so releases publish without stored tokens, npm attaches provenance, and nothing needs a manual publish. Repository rulesets stop `v*` tags from being moved or deleted and stop force pushes to or deletion of `main`; `release.yml` creates the tag with the workflow's token. `release-pr.yml` needs "Allow GitHub Actions to create and approve pull requests" on in the repository's Actions settings to open the release pull request.
 
 A new crate or npm package added to the release needs the same setup once: publish its first version by hand from the tagged commit, then add the trusted publisher (crates.io: the crate's Settings, Trusted Publishing, GitHub, owner `Parassharmaa`, repository `kumoba`, workflow `release.yml`; npm: `npm trust github <package> --file release.yml --repo Parassharmaa/kumoba --allow-publish`). npm drops a trusted publisher that has not published within two days of being added, so add it right before a release.

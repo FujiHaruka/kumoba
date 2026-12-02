@@ -2,18 +2,33 @@ name: release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-env:
-  TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-
 jobs:
+  decide:
+    name: decide whether this run releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      build: ${{ steps.decide.outputs.build }}
+      tag: ${{ steps.decide.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: decide
+        run: bash scripts/release-decision.sh >> "$GITHUB_OUTPUT"
+        env:
+          BEFORE: ${{ github.event.before }}
+
   check:
     name: verify version, tests and registry dry runs
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -29,6 +44,8 @@ jobs:
       - id: version
         run: echo "version=$(bash scripts/version.sh)" >> "$GITHUB_OUTPUT"
       - run: bash scripts/ci-release.sh "$TAG"
+        env:
+          TAG: ${{ needs.decide.outputs.tag }}
 
   assets:
     name: tarball (${{ matrix.os }})
@@ -104,8 +121,8 @@ jobs:
 
   publish-crates:
     name: publish to crates.io
-    needs: [check, smoke]
-    if: github.ref_type == 'tag'
+    needs: [decide, check, smoke]
+    if: needs.decide.outputs.release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -124,8 +141,8 @@ jobs:
 
   publish-npm:
     name: publish to npm
-    needs: publish-crates
-    if: github.ref_type == 'tag'
+    needs: [decide, publish-crates]
+    if: needs.decide.outputs.release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -141,25 +158,29 @@ jobs:
 
   release:
     name: GitHub release
-    needs: [check, publish-npm]
-    if: github.ref_type == 'tag'
+    needs: [decide, check, publish-npm]
+    if: needs.decide.outputs.release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: write
+    env:
+      TAG: ${{ needs.decide.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
+      - run: bash scripts/release-tag.sh "$TAG"
       - run: bash scripts/publish-release.sh "$TAG" dist
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - run: gh workflow run release-pr.yml --ref main
 
   walkthrough:
     name: README walkthrough of the published release (linux x86_64, KVM)
-    needs: [check, release]
-    if: github.ref_type == 'tag'
+    needs: [decide, check, release]
+    if: needs.decide.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
