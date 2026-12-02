@@ -3,8 +3,9 @@
 # request: formatting, that the committed browser client matches scripts/build-view.sh,
 # clippy with warnings denied (host crates and the musl guest), rustdoc, the cargo-deny
 # supply-chain checks, that the qcow2 library the layer tests use is the one libkrun
-# links, shellcheck, actionlint, the SDK's Biome checks and a build of the docs site,
-# which fails on dead links, and the default image's desktop helper tests.
+# links, shellcheck, the release scripts' tests, actionlint, the SDK's Biome checks and a
+# build of the docs site, which fails on dead links, and the default image's desktop helper
+# tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/host-env.sh
@@ -21,6 +22,7 @@ cargo deny --log-level error check
 imago=$(awk '/^name = "imago"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
 [[ "$imago" == "$(<patches/libkrun-1.19.8/imago-version)" ]] || { echo "the imago dev-dependency ($imago) must match the imago libkrun links (patches/libkrun-1.19.8/imago-version)" >&2; exit 1; }
 shellcheck -x -S warning scripts/*.sh
+bash scripts/release-test.sh
 python3 -I images/default/kumoba-desktop-test.py
 actionlint
 cd sdk/typescript

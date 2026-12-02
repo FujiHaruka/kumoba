@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Called by .github/workflows/release.yml: prints the changelog section for one version,
-# which becomes the body of the GitHub release.
+# Called by scripts/publish-release.sh, scripts/ci-release.sh, scripts/prepare-release.sh and
+# scripts/release-pr.sh: prints the changelog section for one version, which becomes the body
+# of the GitHub release.
 #   scripts/release-notes.sh <version>      e.g. scripts/release-notes.sh 0.1.0
 set -euo pipefail
 cd "$(dirname "$0")/.."
