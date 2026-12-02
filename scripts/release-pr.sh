@@ -36,10 +36,6 @@ release_pr() {
 
 plan() {
   local requested=${1:-} current lookup=0 pr status=0 next picked=false version
-  if [[ -n "$requested" && ! "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "the release pull request takes X.Y.Z versions, not $requested; release a prerelease with scripts/release.sh" >&2
-    exit 2
-  fi
   current=$(bash scripts/version.sh)
   git ls-remote --exit-code --tags origin "refs/tags/v$current" >/dev/null || lookup=$?
   if (( lookup == 2 )); then
@@ -57,6 +53,10 @@ plan() {
   (( status == 0 )) || exit "$status"
   if [[ -z "$requested" && -n "$pr" ]]; then
     requested=$(gh pr view "$pr" --json title,body --jq "select(.body | contains(\"$picked_note\")) | .title" | sed -n 's/^Release v//p')
+  fi
+  if [[ -n "$requested" && ! "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "the release pull request takes X.Y.Z versions, not $requested: release a prerelease with scripts/release.sh, and fix or close a pull request whose title names another version" >&2
+    exit 2
   fi
   [[ -z "$requested" ]] || picked=true
   version=${requested:-$next}
