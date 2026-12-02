@@ -14,6 +14,9 @@ jobs:
     name: decide whether this run releases
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       release: ${{ steps.decide.outputs.release }}
       build: ${{ steps.decide.outputs.build }}
@@ -24,6 +27,7 @@ jobs:
         run: bash scripts/release-decision.sh >> "$GITHUB_OUTPUT"
         env:
           BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
 
   check:
     name: verify version, tests and registry dry runs
@@ -94,7 +98,9 @@ jobs:
             .local/downloads
           key: libkrun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh') }}
       - run: bash scripts/ci-free-disk.sh --android
-      - run: bash scripts/release-images.sh "${{ needs.check.outputs.version }}" dist
+      - run: bash scripts/release-images.sh "$VERSION" dist
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: images-${{ matrix.os }}
@@ -117,12 +123,17 @@ jobs:
           pattern: "*-ubuntu-24.04"
           path: dist
           merge-multiple: true
-      - run: bash scripts/release-smoke.sh "${{ needs.check.outputs.version }}" dist
+      - run: bash scripts/release-smoke.sh "$VERSION" dist
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
 
   publish-crates:
     name: publish to crates.io
     needs: [decide, check, smoke]
-    if: needs.decide.outputs.release == 'true'
+    if: github.event_name == 'push' && needs.decide.outputs.release == 'true'
+    concurrency:
+      group: publish-crates-${{ needs.decide.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -142,7 +153,10 @@ jobs:
   publish-npm:
     name: publish to npm
     needs: [decide, publish-crates]
-    if: needs.decide.outputs.release == 'true'
+    if: github.event_name == 'push' && needs.decide.outputs.release == 'true'
+    concurrency:
+      group: publish-npm-${{ needs.decide.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -159,7 +173,10 @@ jobs:
   release:
     name: GitHub release
     needs: [decide, check, publish-npm]
-    if: needs.decide.outputs.release == 'true'
+    if: github.event_name == 'push' && needs.decide.outputs.release == 'true'
+    concurrency:
+      group: github-release-${{ needs.decide.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -175,7 +192,7 @@ jobs:
           merge-multiple: true
       - run: bash scripts/release-tag.sh "$TAG"
       - run: bash scripts/publish-release.sh "$TAG" dist
-      - run: gh workflow run release-pr.yml --ref main
+      - run: bash scripts/release-pr.sh start
 
   walkthrough:
     name: README walkthrough of the published release (linux x86_64, KVM)
@@ -188,4 +205,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      - run: bash scripts/ci-walkthrough.sh "${{ needs.check.outputs.version }}"
+      - run: bash scripts/ci-walkthrough.sh "$VERSION"
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
