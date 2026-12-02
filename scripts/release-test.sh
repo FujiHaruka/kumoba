@@ -18,7 +18,8 @@ set -euo pipefail
 input='[]'
 if [[ "$1" == api ]]; then
   case "$2" in
-    */pulls) input=$(<"$STUB_DIR/pulls.json") ;;
+    */commits/*/pulls) input=$(<"$STUB_DIR/pulls.json") ;;
+    *pulls\?*) input=$(<"$STUB_DIR/closed.json") ;;
     *) input=$(<"$STUB_DIR/commit.json") ;;
   esac
 fi
@@ -30,7 +31,8 @@ done
 jq -r "$filter" <<<"$input"
 STUB
 chmod +x "$work/bin/gh"
-export PATH="$work/bin:$PATH" STUB_DIR=$work/stub
+export PATH="$work/bin:$PATH" STUB_DIR=$work/stub RELEASE_LOOKUP_DELAYS=''
+printf '[]' > "$work/stub/closed.json"
 expect() {
   if [[ "$2" == "$3" ]]; then
     printf 'ok   %s\n' "$1"
@@ -99,6 +101,13 @@ git -C "$main" commit -q --allow-empty -m 'merged during the release'
 printf '[workspace]\nmembers = []\n' > "$main/Cargo.toml"
 git -C "$main" commit -qam 'lose the version'
 { read -r tagged; read -r unrelated; read -r release; read -r later; read -r broken; } < <(git -C "$main" rev-list --reverse HEAD)
+git -C "$main" checkout -q -b more "$unrelated"
+set_version "$main" 0.14.0
+printf 'more\n' > "$main/notes.txt"
+git -C "$main" add -A
+git -C "$main" commit -qm 'Release v0.14.0 and more'
+more=$(git -C "$main" rev-parse HEAD)
+git -C "$main" checkout -q main
 git clone -q --bare "$main" "$work/origin.git"
 git -C "$work/origin.git" config uploadpack.allowAnySHA1InWant true
 git clone -q --depth 1 "file://$work/origin.git" "$work/ci"
@@ -136,6 +145,13 @@ merged_pr release/next Parassharmaa/kumoba someone
 decision 'release/next opened by a person' "$no" "$release" push branch main "$unrelated"
 merged_pr release/next Parassharmaa/kumoba 'github-actions[bot]' null
 decision 'release pull request not merged' "$no" "$release" push branch main "$unrelated"
+merged_pr
+decision 'version change with other files' "$no" "$more" push branch main "$unrelated"
+printf '[]' > "$work/stub/pulls.json"
+printf '[{"number":7,"merge_commit_sha":"%s","merged_at":"2026-12-02T00:00:00Z","base":{"ref":"main","repo":{"full_name":"Parassharmaa/kumoba"}},"head":{"ref":"release/next","sha":"0123abc","repo":{"full_name":"Parassharmaa/kumoba"}},"user":{"login":"github-actions[bot]"}}]' "$release" > "$work/stub/closed.json"
+decision 'merge found among closed release pull requests' 'release=true build=true tag=v0.14.0 exit 0' "$release" push branch main "$unrelated"
+decision 'closed release pull request of another merge' "$no" "$later" push branch main "$unrelated"
+printf '[]' > "$work/stub/closed.json"
 merged_pr
 git -C "$work/origin.git" tag -a v0.14.0 -m v0.14.0 "$release"
 decision 'main push next to a pushed tag' "$no" "$release" push branch main "$unrelated"
