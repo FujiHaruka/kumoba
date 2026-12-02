@@ -74,7 +74,7 @@ jobs:
             .local/libkrun-closefix
             .local/libkrunfw
             .local/downloads
-          key: libkrun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh') }}
+          key: libkrun-linux-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-libkrun.sh', 'images/linux-build/Dockerfile') }}
       - run: bash scripts/release-assets.sh "$VERSION" dist
         env:
           VERSION: ${{ needs.check.outputs.version }}
@@ -103,7 +103,7 @@ jobs:
             .local/libkrun-closefix
             .local/libkrunfw
             .local/downloads
-          key: libkrun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh') }}
+          key: libkrun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh', 'scripts/prepare-libkrun.sh') }}
       - run: bash scripts/ci-free-disk.sh --android
       - run: bash scripts/release-images.sh "$VERSION" dist
         env:

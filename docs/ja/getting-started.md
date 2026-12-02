@@ -11,7 +11,7 @@ kumobaはアルファ版です。HTTP API、CLI、SDK、イメージ形式はリ
 | ホスト | 必要なもの |
 | --- | --- |
 | macOS 14以降(Apple silicon) | Homebrew。下の手順でlibkrunを入れます |
-| Linux(x86_64またはarm64) | `/dev/kvm`への書き込み権限と`zstd` |
+| Linux(x86_64またはarm64、glibc 2.28以降。RHEL 8、Ubuntu 20.04以降) | `/dev/kvm`への書き込み権限と`zstd` |
 
 空きディスク容量が約2GB必要です。
 
