@@ -1,4 +1,7 @@
+mod address;
+
 use crate::{Error, Result};
+use address::Reach;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -114,10 +117,7 @@ impl Target {
 }
 
 pub(crate) fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    }
+    address::canonical(ip.into()).into()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1844,44 +1844,6 @@ pub(crate) fn local_addresses() -> io::Result<BTreeSet<IpAddr>> {
     Ok(result)
 }
 
-fn never_allowed_ipv4(ip: Ipv4Addr) -> bool {
-    const DENIED: &[(u32, u32)] = &[
-        (0x00000000, 8),
-        (0x7f000000, 8),
-        (0xa9fe0000, 16),
-        (0xc0000000, 24),
-        (0xe0000000, 4),
-        (0xf0000000, 4),
-        (0xa83f8110, 32),
-        (0x646464c8, 32),
-    ];
-    let ip = u32::from(ip);
-    DENIED
-        .iter()
-        .any(|(network, prefix)| ip & (u32::MAX << (32 - prefix)) == *network)
-}
-
-fn never_allowed_ipv6(ip: Ipv6Addr) -> bool {
-    const DENIED: &[(u128, u8)] = &[
-        (0, 96),
-        (0xffff << 32, 96),
-        (0xffff << 48, 96),
-        (0x0064_ff9b << 96, 96),
-        (0x0064_ff9b_0001 << 80, 48),
-        (0x2001_0000 << 96, 32),
-        (0x2002 << 112, 16),
-        (0xfe80 << 112, 10),
-        (0xfec0 << 112, 10),
-        (0xff00 << 112, 8),
-        (0xfd00_0ec2 << 96, 32),
-        (0xfd20_00ce_0000_0000_0000_0000_0000_0254, 128),
-    ];
-    let bits = u128::from(ip);
-    DENIED
-        .iter()
-        .any(|(network, prefix)| high_bits(bits, 128, *prefix) == high_bits(*network, 128, *prefix))
-}
-
 fn address_permitted(
     ip: IpAddr,
     host: Option<&str>,
@@ -1891,12 +1853,10 @@ fn address_permitted(
 ) -> bool {
     let ip = canonical_ip(ip);
     !local.contains(&ip)
-        && match ip {
-            IpAddr::V4(v4) => {
-                !never_allowed_ipv4(v4)
-                    && (public_ipv4(v4) || egress.private_allowed(host, ip, port))
-            }
-            IpAddr::V6(v6) => !never_allowed_ipv6(v6) && egress.private_allowed(None, ip, port),
+        && match address::reach(ip.into()) {
+            Reach::Never => false,
+            Reach::Public => true,
+            Reach::Private => egress.private_allowed(host.filter(|_| ip.is_ipv4()), ip, port),
         }
 }
 
@@ -1924,33 +1884,6 @@ fn checked_addresses(
         .filter(|ip| seen.insert(*ip))
         .map(|ip| SocketAddrV4::new(ip, port))
         .collect())
-}
-
-fn public_ipv4(ip: Ipv4Addr) -> bool {
-    const DENIED: &[(u32, u32)] = &[
-        (0x00000000, 8),
-        (0x0a000000, 8),
-        (0x64400000, 10),
-        (0x7f000000, 8),
-        (0xa9fe0000, 16),
-        (0xac100000, 12),
-        (0xc0000000, 24),
-        (0xc0000200, 24),
-        (0xc01fc400, 24),
-        (0xc034c100, 24),
-        (0xc0586300, 24),
-        (0xc0a80000, 16),
-        (0xc0af3000, 24),
-        (0xc6120000, 15),
-        (0xc6336400, 24),
-        (0xcb007100, 24),
-        (0xe0000000, 4),
-        (0xf0000000, 4),
-    ];
-    let ip = u32::from(ip);
-    !DENIED
-        .iter()
-        .any(|(network, prefix)| ip & (u32::MAX << (32 - prefix)) == *network)
 }
 
 async fn copy_active<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -2537,10 +2470,13 @@ mod tests {
             "224.0.0.1",
             "255.255.255.255",
         ] {
-            assert!(!public_ipv4(address.parse().unwrap()), "{address}");
+            assert!(
+                !address::public_v4(u32::from(address.parse::<Ipv4Addr>().unwrap())),
+                "{address}"
+            );
         }
         let public: Ipv4Addr = "93.184.216.34".parse().unwrap();
-        assert!(public_ipv4(public));
+        assert!(address::public_v4(u32::from(public)));
         assert!(
             checked_addresses(
                 vec![public, Ipv4Addr::LOCALHOST],

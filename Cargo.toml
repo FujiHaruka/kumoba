@@ -37,6 +37,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 webpki-roots = "1.0.10"
 aho-corasick = "1"
 schemars = "1.2.3"
+vstd = "=0.0.0-2026-11-29-0413"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

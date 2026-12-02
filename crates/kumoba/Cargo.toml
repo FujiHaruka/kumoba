@@ -33,10 +33,14 @@ tokio-rustls.workspace = true
 rcgen.workspace = true
 webpki-roots.workspace = true
 aho-corasick.workspace = true
+vstd.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["signal", "io-std", "test-util"] }
 imago = { version = "=0.2.6", features = ["sync-wrappers"] }
+
+[package.metadata.verus]
+verify = true
 
 [lints]
 workspace = true
