@@ -114,6 +114,17 @@ fn mib(
         })
 }
 
+pub fn short_of_cpus_for_one_sandbox(source: &Source) -> bool {
+    match source {
+        Source::Fixed => false,
+        Source::Auto {
+            host_cpus,
+            sandbox_cpus,
+            ..
+        } => host_cpus < sandbox_cpus,
+    }
+}
+
 pub fn short_of_one_sandbox(source: &Source) -> bool {
     match source {
         Source::Fixed => false,
@@ -881,6 +892,13 @@ mod tests {
         assert_eq!(cgroup_cpu_limit(cgroup, root.path()), Some(3));
         write(root.path(), "system.slice/cpu.max", "garbage\n");
         assert_eq!(cgroup_cpu_limit(cgroup, root.path()), Some(6));
+        write(
+            root.path(),
+            "system.slice/kumobad.service/cpu.max",
+            "max 100000\n",
+        );
+        write(root.path(), "system.slice/cpu.max", "200000 100000\n");
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), Some(2));
     }
 
     #[test]
@@ -895,6 +913,30 @@ mod tests {
         write(root.path(), "cpu/kumobad/cpu.cfs_period_us", "0\n");
         assert_eq!(cgroup_cpu_limit(cgroup, root.path()), None);
         assert_eq!(cgroup_memory_limit(cgroup, root.path()), None);
+    }
+
+    #[test]
+    fn a_tighter_parent_cgroup_v1_quota_wins() {
+        let root = tempfile::tempdir().unwrap();
+        let cgroup = "3:cpu,cpuacct:/system.slice/kumobad.service\n";
+        write(
+            root.path(),
+            "cpu/system.slice/kumobad.service/cpu.cfs_quota_us",
+            "800000\n",
+        );
+        write(
+            root.path(),
+            "cpu/system.slice/kumobad.service/cpu.cfs_period_us",
+            "100000\n",
+        );
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), Some(8));
+        write(root.path(), "cpu/system.slice/cpu.cfs_quota_us", "250000\n");
+        write(
+            root.path(),
+            "cpu/system.slice/cpu.cfs_period_us",
+            "100000\n",
+        );
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), Some(2));
     }
 
     #[test]
@@ -967,6 +1009,25 @@ mod tests {
         assert!(short_of_one_sandbox(&auto(6143)));
         assert!(!short_of_one_sandbox(&auto(6144)));
         assert!(!short_of_one_sandbox(&Source::Fixed));
+    }
+
+    #[test]
+    fn a_host_with_fewer_cpus_than_one_sandbox_is_flagged() {
+        let auto = |host_cpus, sandbox_cpus| Source::Auto {
+            host_memory_mib: 64 * GIB,
+            memory_from: CountedFrom::Host,
+            reserved_mib: 2048,
+            sandbox_mib: 4096,
+            host_cpus,
+            cpus_from: CountedFrom::Cgroup,
+            sandbox_cpus,
+        };
+        assert!(short_of_cpus_for_one_sandbox(&auto(1, 2)));
+        assert!(short_of_cpus_for_one_sandbox(&auto(7, 8)));
+        assert!(!short_of_cpus_for_one_sandbox(&auto(2, 2)));
+        assert!(!short_of_cpus_for_one_sandbox(&auto(1, 1)));
+        assert!(!short_of_cpus_for_one_sandbox(&Source::Fixed));
+        assert!(!short_of_one_sandbox(&auto(1, 2)));
     }
 
     #[test]

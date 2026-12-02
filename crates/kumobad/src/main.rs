@@ -636,6 +636,16 @@ async fn run() -> Result<(), String> {
             }),
         );
     }
+    if max_running::short_of_cpus_for_one_sandbox(&options.max_running.source) {
+        stderr::event(
+            Level::Warn,
+            "max_running_short_of_cpus",
+            serde_json::json!({
+                "maxRunning": options.max_running.value,
+                "maxRunningSource": options.max_running.source,
+            }),
+        );
+    }
     let socket = listening.socket.clone();
 
     let reaper = service.clone();
