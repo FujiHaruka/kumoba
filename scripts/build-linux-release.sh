@@ -12,11 +12,11 @@ source scripts/host-env.sh
 [[ "$host_os" == linux ]] || { echo 'Linux only' >&2; exit 2; }
 rustup toolchain install 1.99.0 --profile minimal >/dev/null
 rustup target add --toolchain 1.99.0 "$guest_target" >/dev/null
-docker build -q -t kumoba-image:linux-build images/linux-build >/dev/null
+docker build -q -t "$linux_build_image" images/linux-build >/dev/null
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME="$HOME" -e CARGO_HOME="$cargo_home" -e RUSTUP_HOME="$rustup_home" \
   -e CARGO_TARGET_DIR="$PWD/target/glibc-2.28" \
   -v "$cargo_home:$cargo_home" -v "$rustup_home:$rustup_home" -v "$PWD:$PWD" -w "$PWD" \
-  kumoba-image:linux-build bash -c 'bash scripts/prepare-libkrun.sh && bash scripts/build.sh'
+  "$linux_build_image" bash -c 'bash scripts/prepare-libkrun.sh && bash scripts/build.sh'

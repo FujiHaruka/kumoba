@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 [[ $(uname -s) == Linux ]] || { echo 'Run this builder inside the Linux test host.' >&2; exit 2; }
 mode=${1:-patched}
 [[ "$mode" == stock || "$mode" == patched ]] || { echo 'usage: build-libkrun-closefix.sh [stock|patched]' >&2; exit 2; }
-export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 export CC_LINUX=gcc
 for tool in cargo curl tar patch flock sha256sum readelf gcc getconf; do

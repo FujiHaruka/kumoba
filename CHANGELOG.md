@@ -6,7 +6,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
-- The Linux release tarballs run on glibc 2.28 or later, such as RHEL 8 and Ubuntu 20.04. `kumobad`, the `kumoba` CLI, `kumoba-worker` and the bundled libkrun used to need glibc 2.34, and on arm64 `kumobad` and the CLI needed 2.39. They are now built in an AlmaLinux 8 container, and the release fails when a binary in a tarball needs a newer glibc (`scripts/check-glibc.sh`).
+- The Linux release tarballs run on glibc 2.28 or later, such as RHEL 8 and Ubuntu 20.04. `kumobad`, the `kumoba` CLI, `kumoba-worker` and the bundled libkrun used to need glibc 2.34, and on arm64 `kumobad` and the CLI needed 2.39. They are now built in an AlmaLinux 8 container, and the release fails when a binary in a tarball needs a newer glibc (`scripts/check-glibc.sh`) or when `kumobad` or the CLI does not start in that container.
+- `scripts/build-libkrun-closefix.sh` builds into `.local/libkrun-closefix/target-<mode>-glibc-<version>`, one directory per glibc, so a checkout that built libkrun before rebuilds it once and can delete the old `.local/libkrun-closefix/target-patched` and `target-stock` directories.
 
 ## [0.13.0] - 2026-12-01
 
