@@ -1,5 +1,8 @@
+mod record;
+
 use crate::{Error, Result};
 use bytes::Bytes;
+use record::Record;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -332,23 +335,31 @@ impl<R: AsyncRead + Unpin> Reading<R> {
             self.hash.update(record);
             let offset = u64::from_be_bytes(record[..8].try_into().expect("eight bytes"));
             let length = u64::from_be_bytes(record[8..].try_into().expect("eight bytes"));
-            if length == 0 {
-                if offset != self.info.disk_bytes {
-                    return Err(damaged("its last record is malformed"));
+            let end = match record::verdict(
+                self.info.disk_bytes,
+                self.info.data_bytes,
+                next,
+                data,
+                offset,
+                length,
+            ) {
+                Record::Last => break,
+                Record::Data { end, data: total } => {
+                    data = total;
+                    end
                 }
-                break;
-            }
-            let end = offset
-                .checked_add(length)
-                .filter(|end| *end <= self.info.disk_bytes)
-                .ok_or_else(|| damaged("a record lies beyond the disk"))?;
-            if offset < next {
-                return Err(damaged("records overlap or are out of order"));
-            }
-            data = data
-                .checked_add(length)
-                .filter(|data| *data <= self.info.data_bytes)
-                .ok_or_else(|| damaged("it holds more data than its manifest says"))?;
+                Record::MalformedLast => return Err(damaged("its last record is malformed")),
+                Record::TooLittleData => {
+                    return Err(damaged("it holds less data than its manifest says"));
+                }
+                Record::BeyondDisk => return Err(damaged("a record lies beyond the disk")),
+                Record::Overlapping => {
+                    return Err(damaged("records overlap or are out of order"));
+                }
+                Record::TooMuchData => {
+                    return Err(damaged("it holds more data than its manifest says"));
+                }
+            };
             file.seek(io::SeekFrom::Start(offset)).await?;
             let mut at = offset;
             while at < end {
@@ -362,9 +373,6 @@ impl<R: AsyncRead + Unpin> Reading<R> {
                 at += size as u64;
             }
             next = end;
-        }
-        if data != self.info.data_bytes {
-            return Err(damaged("it holds less data than its manifest says"));
         }
         let mut digest = [0u8; DIGEST_BYTES];
         self.reader
