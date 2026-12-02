@@ -5,8 +5,10 @@
 # files. Cargo.toml, crates/kumobad/Cargo.toml, sdk/typescript/package.json and CHANGELOG.md
 # must be exactly what scripts/release-edits.sh makes of the base's files; Cargo.lock may
 # change only the versions of the workspace crates, and package-lock.json only its own
-# version. The live view client (codec.ts, view.js) is not checked here: CI on the release
-# branch rebuilds it and fails when it differs. Uses git, perl and jq only, never cargo or npm.
+# version. The live view client (codec.ts, view.js) is not checked here, as that needs a
+# build: the check job of .github/workflows/release.yml, which every publish job needs,
+# rebuilds it from the released commit (scripts/ci-lint.sh) and fails when it differs. Uses
+# git, perl and jq only, never cargo or npm.
 #   scripts/check-release-commit.sh <base> <commit> <version>
 set -euo pipefail
 cd "$(dirname "$0")/.."
