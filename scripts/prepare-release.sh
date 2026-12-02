@@ -3,10 +3,14 @@
 # workspace and the npm package, rebuilds the browser client (its decoder changes with the
 # version), turns the Unreleased changelog section into the release section with compare
 # links, runs scripts/release-check.sh and stages the changed files. It commits nothing.
+# --files lists the files it may change.
 #   scripts/prepare-release.sh <version>      e.g. scripts/prepare-release.sh 0.2.0
+#   scripts/prepare-release.sh --files
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
+files=(Cargo.toml Cargo.lock crates/kumobad/Cargo.toml CHANGELOG.md sdk/typescript/package.json sdk/typescript/package-lock.json sdk/typescript/src/view/codec.ts crates/kumoba-view/viewer/view.js)
+if [[ "${1:-}" == --files ]]; then printf '%s\n' "${files[@]}"; exit 0; fi
 version=${1:?usage: prepare-release.sh <version>}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "not a semver version: $version" >&2; exit 2; }
 git tag -l "v$version" | grep -q . && { echo "tag v$version already exists" >&2; exit 2; }
@@ -32,4 +36,4 @@ perl -pi -e "s{^\[Unreleased\]: .*\$}{[Unreleased]: https://github.com/Parasshar
 
 bash scripts/release-check.sh "v$version"
 bash scripts/release-notes.sh "$version" >/dev/null
-git add Cargo.toml Cargo.lock crates/kumobad/Cargo.toml CHANGELOG.md sdk/typescript/package.json sdk/typescript/package-lock.json sdk/typescript/src/view/codec.ts crates/kumoba-view/viewer/view.js
+git add "${files[@]}"

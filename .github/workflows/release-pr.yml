@@ -22,11 +22,61 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release-pr:
-    name: open or update the release pull request
+  plan:
+    name: plan the release pull request
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      pr: ${{ steps.plan.outputs.pr }}
+      version: ${{ steps.plan.outputs.version }}
+      picked: ${{ steps.plan.outputs.picked }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        run: bash scripts/release-pr.sh plan "$VERSION" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+
+  build:
+    name: build the release commit
+    needs: plan
+    if: needs.plan.outputs.action == 'build'
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: bash scripts/release-pr.sh build "$VERSION" "$RUNNER_TEMP/release.bundle"
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/release.bundle
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: push release/next and update the pull request
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
@@ -35,10 +85,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          node-version: 22
-      - run: bash scripts/release-pr.sh ${{ inputs.dry_run && '--dry-run' || '' }} "$VERSION"
+          name: release-bundle
+          path: ${{ runner.temp }}/bundle
+      - run: bash scripts/release-pr.sh publish "$VERSION" "$RUNNER_TEMP/bundle/release.bundle" "$PR" "$PICKED"
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PR: ${{ needs.plan.outputs.pr }}
+          PICKED: ${{ needs.plan.outputs.picked }}
+
+  close:
+    name: close the release pull request
+    needs: plan
+    if: needs.plan.outputs.action == 'close' && needs.plan.outputs.pr != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/release-pr.sh close "$PR"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          PR: ${{ needs.plan.outputs.pr }}
