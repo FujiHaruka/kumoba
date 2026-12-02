@@ -93,7 +93,7 @@ pub struct Platform {
     pub arch: &'static str,
     pub hypervisor: &'static str,
     pub hypervisor_available: bool,
-    pub cpus: usize,
+    pub cpus: u64,
     pub memory_mib: u64,
 }
 
@@ -135,7 +135,7 @@ pub fn platform() -> Platform {
         arch: std::env::consts::ARCH,
         hypervisor,
         hypervisor_available,
-        cpus: std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
+        cpus: crate::max_running::host_cpus().map_or(0, |cpus| cpus.count),
         memory_mib: crate::max_running::host_memory().map_or(0, |memory| memory.mib),
     }
 }

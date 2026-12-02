@@ -305,7 +305,11 @@ fn options() -> Result<Options, String> {
         tokens,
         token_file: token_file_or_default,
         token_file_next,
-        max_running: max_running::resolve(|name| std::env::var_os(name), max_running::host_memory)?,
+        max_running: max_running::resolve(
+            |name| std::env::var_os(name),
+            max_running::host_memory,
+            max_running::host_cpus,
+        )?,
         memory_budget: max_running::memory_budget(
             |name| std::env::var_os(name),
             max_running::host_memory,
@@ -393,12 +397,16 @@ Environment, all optional:
                         still required. Previews take no client certificate
   KUMOBAD_MAX_RUNNING   concurrently running sandboxes (default 4), or auto: the memory
                         left after KUMOBAD_RESERVED_MEMORY_MIB divided by
-                        KUMOBAD_SANDBOX_MEMORY_MIB, at least 1. On Linux a cgroup memory
-                        limit on kumobad (systemd MemoryMax) counts as the host's memory
+                        KUMOBAD_SANDBOX_MEMORY_MIB, or the CPUs divided by
+                        KUMOBAD_SANDBOX_CPUS when that is fewer, at least 1. On Linux a
+                        cgroup memory limit or CPU quota on kumobad (systemd MemoryMax,
+                        CPUQuota) counts as the host's memory or CPUs
   KUMOBAD_RESERVED_MEMORY_MIB  memory auto and KUMOBAD_ADMIT_BY_MEMORY leave to the host,
                         in MiB (default 2048)
   KUMOBAD_SANDBOX_MEMORY_MIB   sandbox size auto divides by, in MiB (default 4096, the
                         size a create gets when it names none)
+  KUMOBAD_SANDBOX_CPUS  vCPUs per sandbox auto divides the CPUs by, 1 to 8 (default 2, what
+                        a create gets when it names none)
   KUMOBAD_MIN_FREE_DISK_MIB  free disk in MiB a create must leave in the state directory's
                         filesystem, or it answers 507 disk_full before copying (default 1024)
   KUMOBAD_PRUNE_STOPPED_ON_DISK_PRESSURE_MS  a create short of that free disk first deletes

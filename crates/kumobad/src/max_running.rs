@@ -16,15 +16,18 @@ pub enum Source {
     Fixed,
     Auto {
         host_memory_mib: u64,
-        memory_from: MemoryFrom,
+        memory_from: CountedFrom,
         reserved_mib: u64,
         sandbox_mib: u64,
+        host_cpus: u64,
+        cpus_from: CountedFrom,
+        sandbox_cpus: u64,
     },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub enum MemoryFrom {
+pub enum CountedFrom {
     Host,
     Cgroup,
 }
@@ -32,7 +35,13 @@ pub enum MemoryFrom {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMemory {
     pub mib: u64,
-    pub from: MemoryFrom,
+    pub from: CountedFrom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostCpus {
+    pub count: u64,
+    pub from: CountedFrom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -40,7 +49,7 @@ pub struct HostMemory {
 pub struct MemoryBudget {
     pub budget_mib: u64,
     pub host_memory_mib: u64,
-    pub memory_from: MemoryFrom,
+    pub memory_from: CountedFrom,
     pub reserved_mib: u64,
 }
 
@@ -50,12 +59,19 @@ pub struct MaxRunning {
     pub source: Source,
 }
 
-pub fn auto_limit(host_memory_mib: u64, reserved_mib: u64, sandbox_mib: u64) -> usize {
-    let slots = host_memory_mib
+pub fn auto_limit(
+    host_memory_mib: u64,
+    reserved_mib: u64,
+    sandbox_mib: u64,
+    host_cpus: u64,
+    sandbox_cpus: u64,
+) -> usize {
+    let by_memory = host_memory_mib
         .saturating_sub(reserved_mib)
         .checked_div(sandbox_mib)
         .unwrap_or(0);
-    usize::try_from(slots)
+    let by_cpus = host_cpus.checked_div(sandbox_cpus).unwrap_or(0);
+    usize::try_from(by_memory.min(by_cpus))
         .unwrap_or(usize::MAX)
         .clamp(1, kumoba::MAX_RUNNING_LIMIT)
 }
@@ -119,6 +135,25 @@ fn reserved_mib(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<u64, Strin
     )
 }
 
+fn sandbox_cpus(lookup: &impl Fn(&str) -> Option<OsString>) -> Result<u64, String> {
+    let name = "KUMOBAD_SANDBOX_CPUS";
+    let Some(value) = setting(lookup, name)? else {
+        return Ok(u64::from(crate::model::DEFAULT_CPU));
+    };
+    value
+        .parse::<u8>()
+        .ok()
+        .filter(|cpus| kumoba::SANDBOX_VCPUS.contains(cpus))
+        .map(u64::from)
+        .ok_or_else(|| {
+            format!(
+                "{name} must be a whole number of vCPUs from {} to {}, not {value}",
+                kumoba::SANDBOX_VCPUS.start(),
+                kumoba::SANDBOX_VCPUS.end()
+            )
+        })
+}
+
 pub fn min_free_disk_bytes(lookup: impl Fn(&str) -> Option<OsString>) -> Result<u64, String> {
     let mib = mib(
         &lookup,
@@ -176,6 +211,7 @@ pub fn memory_budget(
 pub fn resolve(
     lookup: impl Fn(&str) -> Option<OsString>,
     host_memory: impl FnOnce() -> Result<HostMemory, String>,
+    host_cpus: impl FnOnce() -> Result<HostCpus, String>,
 ) -> Result<MaxRunning, String> {
     let reserved_mib = reserved_mib(&lookup)?;
     let sandbox_mib = mib(
@@ -185,6 +221,7 @@ pub fn resolve(
         u64::from(*kumoba::SANDBOX_MEMORY_MIB.start())
             ..=u64::from(*kumoba::SANDBOX_MEMORY_MIB.end()),
     )?;
+    let sandbox_cpus = sandbox_cpus(&lookup)?;
     let fixed = |value: usize| MaxRunning {
         value,
         source: Source::Fixed,
@@ -194,13 +231,23 @@ pub fn resolve(
     };
     if value.eq_ignore_ascii_case("auto") {
         let memory = host_memory()?;
+        let cpus = host_cpus()?;
         return Ok(MaxRunning {
-            value: auto_limit(memory.mib, reserved_mib, sandbox_mib),
+            value: auto_limit(
+                memory.mib,
+                reserved_mib,
+                sandbox_mib,
+                cpus.count,
+                sandbox_cpus,
+            ),
             source: Source::Auto {
                 host_memory_mib: memory.mib,
                 memory_from: memory.from,
                 reserved_mib,
                 sandbox_mib,
+                host_cpus: cpus.count,
+                cpus_from: cpus.from,
+                sandbox_cpus,
             },
         });
     }
@@ -221,37 +268,100 @@ fn cgroup_file_limit(path: &Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-pub fn cgroup_memory_limit(proc_self_cgroup: &str, root: &Path) -> Option<u64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hierarchy {
+    Unified,
+    Legacy,
+}
+
+fn cgroup_limit(
+    proc_self_cgroup: &str,
+    root: &Path,
+    controller: &str,
+    read: impl Fn(Hierarchy, &Path) -> Option<u64>,
+) -> Option<u64> {
     proc_self_cgroup
         .lines()
         .filter_map(|line| {
             let mut fields = line.splitn(3, ':');
             let (_, controllers, path) = (fields.next()?, fields.next()?, fields.next()?);
-            let (hierarchy, file) = if controllers.is_empty() {
-                (root.to_path_buf(), "memory.max")
-            } else if controllers.split(',').any(|name| name == "memory") {
-                (root.join("memory"), "memory.limit_in_bytes")
+            let (mount, hierarchy) = if controllers.is_empty() {
+                (root.to_path_buf(), Hierarchy::Unified)
+            } else if controllers.split(',').any(|name| name == controller) {
+                (root.join(controller), Hierarchy::Legacy)
             } else {
                 return None;
             };
             Path::new(path)
                 .ancestors()
                 .filter_map(|cgroup| cgroup.strip_prefix("/").ok())
-                .filter_map(|cgroup| cgroup_file_limit(&hierarchy.join(cgroup).join(file)))
+                .filter_map(|cgroup| read(hierarchy, &mount.join(cgroup)))
                 .min()
         })
         .min()
+}
+
+pub fn cgroup_memory_limit(proc_self_cgroup: &str, root: &Path) -> Option<u64> {
+    cgroup_limit(proc_self_cgroup, root, "memory", |hierarchy, cgroup| {
+        cgroup_file_limit(&cgroup.join(match hierarchy {
+            Hierarchy::Unified => "memory.max",
+            Hierarchy::Legacy => "memory.limit_in_bytes",
+        }))
+    })
+}
+
+pub fn cpus_in_quota(quota: u64, period: u64) -> Option<u64> {
+    (period > 0).then(|| (quota / period).max(1))
+}
+
+pub fn cpu_max_cpus(cpu_max: &str) -> Option<u64> {
+    let mut fields = cpu_max.split_whitespace();
+    let (quota, period) = (fields.next()?, fields.next()?);
+    if fields.next().is_some() {
+        return None;
+    }
+    cpus_in_quota(quota.parse().ok()?, period.parse().ok()?)
+}
+
+pub fn cgroup_cpu_limit(proc_self_cgroup: &str, root: &Path) -> Option<u64> {
+    cgroup_limit(
+        proc_self_cgroup,
+        root,
+        "cpu",
+        |hierarchy, cgroup| match hierarchy {
+            Hierarchy::Unified => {
+                cpu_max_cpus(&std::fs::read_to_string(cgroup.join("cpu.max")).ok()?)
+            }
+            Hierarchy::Legacy => cpus_in_quota(
+                cgroup_file_limit(&cgroup.join("cpu.cfs_quota_us"))?,
+                cgroup_file_limit(&cgroup.join("cpu.cfs_period_us"))?,
+            ),
+        },
+    )
 }
 
 pub fn effective_memory(total_bytes: u64, cgroup_bytes: Option<u64>) -> HostMemory {
     match cgroup_bytes {
         Some(limit) if limit < total_bytes => HostMemory {
             mib: limit / MIB,
-            from: MemoryFrom::Cgroup,
+            from: CountedFrom::Cgroup,
         },
         _ => HostMemory {
             mib: total_bytes / MIB,
-            from: MemoryFrom::Host,
+            from: CountedFrom::Host,
+        },
+    }
+}
+
+pub fn effective_cpus(available: u64, cgroup_cpus: Option<u64>) -> HostCpus {
+    match cgroup_cpus {
+        Some(limit) if limit < available => HostCpus {
+            count: limit,
+            from: CountedFrom::Cgroup,
+        },
+        _ => HostCpus {
+            count: available,
+            from: CountedFrom::Host,
         },
     }
 }
@@ -301,6 +411,39 @@ pub fn host_memory() -> Result<HostMemory, String> {
     Ok(effective_memory(physical_memory()?, cgroup))
 }
 
+#[cfg(target_os = "linux")]
+fn available_cpus() -> Result<u64, String> {
+    let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    let status = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut set) };
+    if status == 0
+        && let Ok(count) = u64::try_from(unsafe { libc::CPU_COUNT(&set) })
+        && count > 0
+    {
+        return Ok(count);
+    }
+    match u64::try_from(unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }) {
+        Ok(count) if count > 0 => Ok(count),
+        _ => Err(format!(
+            "kumobad cannot count the host CPUs: {}",
+            std::io::Error::last_os_error()
+        )),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn available_cpus() -> Result<u64, String> {
+    std::thread::available_parallelism()
+        .map(|count| u64::try_from(count.get()).unwrap_or(u64::MAX))
+        .map_err(|error| format!("kumobad cannot count the host CPUs: {error}"))
+}
+
+pub fn host_cpus() -> Result<HostCpus, String> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|text| cgroup_cpu_limit(&text, Path::new("/sys/fs/cgroup")));
+    Ok(effective_cpus(available_cpus()?, cgroup))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,7 +463,7 @@ mod tests {
         move || {
             Ok(HostMemory {
                 mib,
-                from: MemoryFrom::Host,
+                from: CountedFrom::Host,
             })
         }
     }
@@ -329,35 +472,52 @@ mod tests {
         panic!("host memory read for a fixed limit")
     }
 
+    fn cpus(count: u64) -> impl FnOnce() -> Result<HostCpus, String> {
+        move || {
+            Ok(HostCpus {
+                count,
+                from: CountedFrom::Host,
+            })
+        }
+    }
+
+    fn no_cpus() -> Result<HostCpus, String> {
+        panic!("host CPUs read for a fixed limit")
+    }
+
     #[test]
     fn auto_divides_what_is_left_after_the_reserve() {
-        assert_eq!(auto_limit(16 * GIB, 2048, 8192), 1);
-        assert_eq!(auto_limit(64 * GIB, 2048, 8192), 7);
-        assert_eq!(auto_limit(16 * GIB, 2048, 4096), 3);
-        assert_eq!(auto_limit(15_872, 2048, 4096), 3);
-        assert_eq!(auto_limit(15_872, 2048, 8192), 1);
-        assert_eq!(auto_limit(64 * GIB, 0, 4096), 16);
+        assert_eq!(auto_limit(16 * GIB, 2048, 8192, 1024, 1), 1);
+        assert_eq!(auto_limit(64 * GIB, 2048, 8192, 1024, 1), 7);
+        assert_eq!(auto_limit(16 * GIB, 2048, 4096, 1024, 1), 3);
+        assert_eq!(auto_limit(15_872, 2048, 4096, 1024, 1), 3);
+        assert_eq!(auto_limit(15_872, 2048, 8192, 1024, 1), 1);
+        assert_eq!(auto_limit(64 * GIB, 0, 4096, 1024, 1), 16);
     }
 
     #[test]
     fn auto_runs_at_least_one_and_at_most_the_runtime_limit() {
-        assert_eq!(auto_limit(1024, 2048, 4096), 1);
-        assert_eq!(auto_limit(0, 0, 4096), 1);
-        assert_eq!(auto_limit(u64::MAX, 0, 1), kumoba::MAX_RUNNING_LIMIT);
-        assert_eq!(auto_limit(4096, 0, 0), 1);
+        assert_eq!(auto_limit(1024, 2048, 4096, 1024, 1), 1);
+        assert_eq!(auto_limit(0, 0, 4096, 1024, 1), 1);
+        assert_eq!(
+            auto_limit(u64::MAX, 0, 1, u64::MAX, 1),
+            kumoba::MAX_RUNNING_LIMIT
+        );
+        assert_eq!(auto_limit(4096, 0, 0, 1024, 1), 1);
     }
 
     #[test]
     fn defaults_to_four_fixed_slots() {
         assert_eq!(
-            resolve(env(&[]), no_memory),
+            resolve(env(&[]), no_memory, no_cpus),
             Ok(MaxRunning {
                 value: 4,
                 source: Source::Fixed
             })
         );
         assert_eq!(
-            resolve(env(&[("KUMOBAD_MAX_RUNNING", " ")]), no_memory).map(|limit| limit.value),
+            resolve(env(&[("KUMOBAD_MAX_RUNNING", " ")]), no_memory, no_cpus)
+                .map(|limit| limit.value),
             Ok(4)
         );
     }
@@ -365,7 +525,7 @@ mod tests {
     #[test]
     fn takes_a_fixed_count() {
         assert_eq!(
-            resolve(env(&[("KUMOBAD_MAX_RUNNING", "12")]), no_memory),
+            resolve(env(&[("KUMOBAD_MAX_RUNNING", "12")]), no_memory, no_cpus),
             Ok(MaxRunning {
                 value: 12,
                 source: Source::Fixed
@@ -381,6 +541,7 @@ mod tests {
                 ("KUMOBAD_SANDBOX_MEMORY_MIB", "8192"),
             ]),
             memory(64 * GIB),
+            cpus(64),
         )
         .unwrap();
         assert_eq!(
@@ -389,16 +550,23 @@ mod tests {
                 value: 7,
                 source: Source::Auto {
                     host_memory_mib: 64 * GIB,
-                    memory_from: MemoryFrom::Host,
+                    memory_from: CountedFrom::Host,
                     reserved_mib: 2048,
                     sandbox_mib: 8192,
+                    host_cpus: 64,
+                    cpus_from: CountedFrom::Host,
+                    sandbox_cpus: 2,
                 },
             }
         );
         assert_eq!(
-            resolve(env(&[("KUMOBAD_MAX_RUNNING", "AUTO")]), memory(16 * GIB))
-                .unwrap()
-                .value,
+            resolve(
+                env(&[("KUMOBAD_MAX_RUNNING", "AUTO")]),
+                memory(16 * GIB),
+                cpus(64)
+            )
+            .unwrap()
+            .value,
             3
         );
         assert_eq!(
@@ -407,11 +575,75 @@ mod tests {
                     ("KUMOBAD_MAX_RUNNING", "auto"),
                     ("KUMOBAD_RESERVED_MEMORY_MIB", "0"),
                 ]),
-                memory(16 * GIB)
+                memory(16 * GIB),
+                cpus(64),
             )
             .unwrap()
             .value,
             4
+        );
+    }
+
+    #[test]
+    fn auto_caps_the_limit_by_the_cpus_sandboxes_get() {
+        let limit = resolve(
+            env(&[
+                ("KUMOBAD_MAX_RUNNING", "auto"),
+                ("KUMOBAD_SANDBOX_MEMORY_MIB", "8192"),
+            ]),
+            memory(64 * GIB),
+            cpus(4),
+        )
+        .unwrap();
+        assert_eq!(
+            limit,
+            MaxRunning {
+                value: 2,
+                source: Source::Auto {
+                    host_memory_mib: 64 * GIB,
+                    memory_from: CountedFrom::Host,
+                    reserved_mib: 2048,
+                    sandbox_mib: 8192,
+                    host_cpus: 4,
+                    cpus_from: CountedFrom::Host,
+                    sandbox_cpus: 2,
+                },
+            }
+        );
+        for (host_cpus, sandbox_cpus, slots) in [
+            (4, "1", 4),
+            (4, "4", 1),
+            (5, "2", 2),
+            (1, "2", 1),
+            (2, "8", 1),
+            (128, "1", 7),
+        ] {
+            let limit = resolve(
+                env(&[
+                    ("KUMOBAD_MAX_RUNNING", "auto"),
+                    ("KUMOBAD_SANDBOX_MEMORY_MIB", "8192"),
+                    ("KUMOBAD_SANDBOX_CPUS", sandbox_cpus),
+                ]),
+                memory(64 * GIB),
+                cpus(host_cpus),
+            )
+            .unwrap();
+            assert_eq!(limit.value, slots, "{host_cpus} CPUs, {sandbox_cpus} each");
+        }
+    }
+
+    #[test]
+    fn a_fixed_limit_ignores_the_cpus() {
+        assert_eq!(
+            resolve(
+                env(&[("KUMOBAD_MAX_RUNNING", "12"), ("KUMOBAD_SANDBOX_CPUS", "8"),]),
+                no_memory,
+                no_cpus
+            ),
+            Ok(MaxRunning {
+                value: 12,
+                source: Source::Fixed
+            })
         );
     }
 
@@ -422,8 +654,10 @@ mod tests {
                 env(&[
                     ("KUMOBAD_MAX_RUNNING", "auto"),
                     ("KUMOBAD_SANDBOX_MEMORY_MIB", sandbox),
+                    ("KUMOBAD_SANDBOX_CPUS", "1"),
                 ]),
                 memory(64 * GIB),
+                cpus(1024),
             )
             .unwrap();
             assert_eq!(limit.value, slots, "{sandbox}");
@@ -431,24 +665,33 @@ mod tests {
     }
 
     #[test]
-    fn auto_reports_a_host_memory_failure() {
-        let failed = resolve(env(&[("KUMOBAD_MAX_RUNNING", "auto")]), || {
-            Err("no memory".to_string())
-        });
+    fn auto_reports_a_host_memory_or_cpu_failure() {
+        let failed = resolve(
+            env(&[("KUMOBAD_MAX_RUNNING", "auto")]),
+            || Err("no memory".to_string()),
+            no_cpus,
+        );
         assert_eq!(failed, Err("no memory".to_string()));
+        let failed = resolve(
+            env(&[("KUMOBAD_MAX_RUNNING", "auto")]),
+            memory(16 * GIB),
+            || Err("no cpus".to_string()),
+        );
+        assert_eq!(failed, Err("no cpus".to_string()));
     }
 
     #[test]
     fn refuses_a_limit_that_is_neither_a_count_nor_auto() {
         for value in ["abc", "0", "-1", "2.5", "1025", "four"] {
-            let error = resolve(env(&[("KUMOBAD_MAX_RUNNING", value)]), no_memory).unwrap_err();
+            let error =
+                resolve(env(&[("KUMOBAD_MAX_RUNNING", value)]), no_memory, no_cpus).unwrap_err();
             assert!(error.contains("KUMOBAD_MAX_RUNNING"), "{value}: {error}");
             assert!(error.contains(value), "{value}: {error}");
         }
     }
 
     #[test]
-    fn refuses_memory_settings_that_are_not_sizes() {
+    fn refuses_sizes_that_a_create_could_not_ask_for() {
         for (name, value) in [
             ("KUMOBAD_RESERVED_MEMORY_MIB", "lots"),
             ("KUMOBAD_RESERVED_MEMORY_MIB", "-1"),
@@ -457,16 +700,25 @@ mod tests {
             ("KUMOBAD_SANDBOX_MEMORY_MIB", "255"),
             ("KUMOBAD_SANDBOX_MEMORY_MIB", "16385"),
             ("KUMOBAD_SANDBOX_MEMORY_MIB", "4G"),
+            ("KUMOBAD_SANDBOX_CPUS", "0"),
+            ("KUMOBAD_SANDBOX_CPUS", "9"),
+            ("KUMOBAD_SANDBOX_CPUS", "-1"),
+            ("KUMOBAD_SANDBOX_CPUS", "1.5"),
+            ("KUMOBAD_SANDBOX_CPUS", "two"),
+            ("KUMOBAD_SANDBOX_CPUS", "256"),
         ] {
             let error = resolve(
                 env(&[("KUMOBAD_MAX_RUNNING", "auto"), (name, value)]),
                 memory(16 * GIB),
+                cpus(8),
             )
             .unwrap_err();
             assert!(error.contains(name), "{name}={value}: {error}");
+            assert!(error.contains(value), "{name}={value}: {error}");
             let fixed = resolve(
                 env(&[("KUMOBAD_MAX_RUNNING", "4"), (name, value)]),
                 no_memory,
+                no_cpus,
             );
             assert!(fixed.is_err(), "{name}={value} with a fixed limit");
         }
@@ -517,7 +769,7 @@ mod tests {
             effective_memory(16 << 30, Some(9_223_372_036_854_771_712)),
             HostMemory {
                 mib: 16 * GIB,
-                from: MemoryFrom::Host
+                from: CountedFrom::Host
             }
         );
         write(
@@ -560,19 +812,113 @@ mod tests {
             effective_memory(64 << 30, Some(16 << 30)),
             HostMemory {
                 mib: 16 * GIB,
-                from: MemoryFrom::Cgroup
+                from: CountedFrom::Cgroup
             }
         );
         assert_eq!(
             effective_memory(64 << 30, None),
             HostMemory {
                 mib: 64 * GIB,
-                from: MemoryFrom::Host
+                from: CountedFrom::Host
             }
         );
         assert_eq!(
-            auto_limit(effective_memory(64 << 30, Some(16 << 30)).mib, 2048, 8192),
+            auto_limit(
+                effective_memory(64 << 30, Some(16 << 30)).mib,
+                2048,
+                8192,
+                64,
+                2
+            ),
             1
+        );
+    }
+
+    #[test]
+    fn a_cpu_max_quota_counts_whole_cpus() {
+        assert_eq!(cpu_max_cpus("max 100000\n"), None);
+        assert_eq!(cpu_max_cpus("200000 100000\n"), Some(2));
+        assert_eq!(cpu_max_cpus("250000 100000"), Some(2));
+        assert_eq!(cpu_max_cpus("50000 100000\n"), Some(1));
+        assert_eq!(cpu_max_cpus("1000 100000"), Some(1));
+        assert_eq!(cpu_max_cpus("400000 50000"), Some(8));
+        for malformed in [
+            "",
+            "max",
+            "200000",
+            "200000 0",
+            "-1 100000",
+            "2.5 1",
+            "200000 100000 1",
+            "two 100000",
+        ] {
+            assert_eq!(cpu_max_cpus(malformed), None, "{malformed:?}");
+        }
+        assert_eq!(cpus_in_quota(150_000, 100_000), Some(1));
+        assert_eq!(cpus_in_quota(0, 100_000), Some(1));
+        assert_eq!(cpus_in_quota(100_000, 0), None);
+    }
+
+    #[test]
+    fn reads_the_cgroup_v2_cpu_quota_of_the_daemon_or_its_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let cgroup = "0::/system.slice/kumobad.service\n";
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), None);
+        write(
+            root.path(),
+            "system.slice/kumobad.service/cpu.max",
+            "max 100000\n",
+        );
+        write(root.path(), "system.slice/cpu.max", "max 100000\n");
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), None);
+        write(
+            root.path(),
+            "system.slice/kumobad.service/cpu.max",
+            "600000 100000\n",
+        );
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), Some(6));
+        write(root.path(), "system.slice/cpu.max", "350000 100000\n");
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), Some(3));
+        write(root.path(), "system.slice/cpu.max", "garbage\n");
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), Some(6));
+    }
+
+    #[test]
+    fn reads_the_cgroup_v1_cpu_controller() {
+        let root = tempfile::tempdir().unwrap();
+        let cgroup = "12:cpu,cpuacct:/kumobad\n4:memory:/kumobad\n";
+        write(root.path(), "cpu/kumobad/cpu.cfs_quota_us", "-1\n");
+        write(root.path(), "cpu/kumobad/cpu.cfs_period_us", "100000\n");
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), None);
+        write(root.path(), "cpu/kumobad/cpu.cfs_quota_us", "300000\n");
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), Some(3));
+        write(root.path(), "cpu/kumobad/cpu.cfs_period_us", "0\n");
+        assert_eq!(cgroup_cpu_limit(cgroup, root.path()), None);
+        assert_eq!(cgroup_memory_limit(cgroup, root.path()), None);
+    }
+
+    #[test]
+    fn a_lower_cgroup_cpu_quota_caps_the_host_cpus() {
+        assert_eq!(
+            effective_cpus(16, Some(4)),
+            HostCpus {
+                count: 4,
+                from: CountedFrom::Cgroup
+            }
+        );
+        for cgroup in [None, Some(16), Some(64)] {
+            assert_eq!(
+                effective_cpus(16, cgroup),
+                HostCpus {
+                    count: 16,
+                    from: CountedFrom::Host
+                },
+                "{cgroup:?}"
+            );
+        }
+        assert_eq!(
+            auto_limit(64 * GIB, 2048, 8192, effective_cpus(64, Some(4)).count, 2),
+            2
         );
     }
 
@@ -585,9 +931,12 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Source::Auto {
                 host_memory_mib: 65536,
-                memory_from: MemoryFrom::Cgroup,
+                memory_from: CountedFrom::Cgroup,
                 reserved_mib: 2048,
                 sandbox_mib: 8192,
+                host_cpus: 4,
+                cpus_from: CountedFrom::Host,
+                sandbox_cpus: 2,
             })
             .unwrap(),
             serde_json::json!({
@@ -596,6 +945,9 @@ mod tests {
                 "memoryFrom": "cgroup",
                 "reservedMib": 2048,
                 "sandboxMib": 8192,
+                "hostCpus": 4,
+                "cpusFrom": "host",
+                "sandboxCpus": 2,
             })
         );
     }
@@ -604,9 +956,12 @@ mod tests {
     fn a_host_smaller_than_one_sandbox_is_flagged() {
         let auto = |host| Source::Auto {
             host_memory_mib: host,
-            memory_from: MemoryFrom::Host,
+            memory_from: CountedFrom::Host,
             reserved_mib: 2048,
             sandbox_mib: 4096,
+            host_cpus: 1,
+            cpus_from: CountedFrom::Host,
+            sandbox_cpus: 2,
         };
         assert!(short_of_one_sandbox(&auto(4096)));
         assert!(short_of_one_sandbox(&auto(6143)));
@@ -640,7 +995,7 @@ mod tests {
             Ok(Some(MemoryBudget {
                 budget_mib: 14 * GIB,
                 host_memory_mib: 16 * GIB,
-                memory_from: MemoryFrom::Host,
+                memory_from: CountedFrom::Host,
                 reserved_mib: 2048,
             }))
         );
@@ -652,7 +1007,7 @@ mod tests {
             || {
                 Ok(HostMemory {
                     mib: 8 * GIB,
-                    from: MemoryFrom::Cgroup,
+                    from: CountedFrom::Cgroup,
                 })
             },
         )
@@ -660,7 +1015,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             (budget.budget_mib, budget.memory_from),
-            (8 * GIB, MemoryFrom::Cgroup)
+            (8 * GIB, CountedFrom::Cgroup)
         );
     }
 
@@ -745,5 +1100,10 @@ mod tests {
     fn this_host_reports_its_memory() {
         let memory = host_memory().unwrap();
         assert!(memory.mib > 0);
+    }
+
+    #[test]
+    fn this_host_counts_its_cpus() {
+        assert!(host_cpus().unwrap().count > 0);
     }
 }
