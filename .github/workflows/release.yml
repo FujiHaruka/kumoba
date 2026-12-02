@@ -142,6 +142,7 @@ jobs:
       group: publish-crates-${{ needs.decide.outputs.tag }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: read
       id-token: write
@@ -165,6 +166,7 @@ jobs:
       group: publish-npm-${{ needs.decide.outputs.tag }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: read
       id-token: write
@@ -191,6 +193,7 @@ jobs:
       group: github-release-${{ needs.decide.outputs.tag }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
       actions: write
