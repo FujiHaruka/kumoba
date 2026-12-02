@@ -1,4 +1,5 @@
 mod address;
+mod network;
 
 use crate::{Error, Result};
 use address::Reach;
@@ -126,71 +127,41 @@ pub(crate) struct IpNetwork {
     prefix: u8,
 }
 
-fn ip_bits(ip: IpAddr) -> (u128, u32) {
-    match ip {
-        IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32),
-        IpAddr::V6(v6) => (u128::from(v6), 128),
-    }
-}
-
-fn high_bits(bits: u128, width: u32, prefix: u8) -> u128 {
-    let shift = width - u32::from(prefix);
-    if shift >= 128 { 0 } else { bits >> shift }
+fn prefix_too_long(width: u32) -> Error {
+    Error::InvalidInput(format!(
+        "an IPv{} prefix length is at most {width}",
+        if width == 32 { 4 } else { 6 }
+    ))
 }
 
 impl IpNetwork {
-    fn masked(address: IpAddr, prefix: u8) -> Result<(Self, IpAddr)> {
-        let (address, prefix) = match address {
-            IpAddr::V6(v6) if prefix >= 96 && v6.to_ipv4_mapped().is_some() => {
-                (canonical_ip(address), prefix - 96)
-            }
-            _ => (address, prefix),
-        };
-        let (bits, width) = ip_bits(address);
-        if u32::from(prefix) > width {
-            return Err(Error::InvalidInput(format!(
-                "an IPv{} prefix length is at most {width}",
-                if width == 32 { 4 } else { 6 }
-            )));
-        }
-        let shift = width - u32::from(prefix);
-        let network = if shift >= 128 {
-            0
-        } else {
-            (bits >> shift) << shift
-        };
-        let network = match address {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from(
-                u32::try_from(network).map_err(|_| Error::InvalidInput("invalid IPv4".into()))?,
-            )),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(network)),
-        };
-        Ok((
-            Self {
-                address: network,
-                prefix,
-            },
-            address,
-        ))
+    fn masked(address: IpAddr, prefix: u8) -> Result<Self> {
+        let (network, _, prefix) =
+            network::masked(address.into(), prefix).map_err(prefix_too_long)?;
+        Ok(Self {
+            address: network.into(),
+            prefix,
+        })
     }
 
     pub(crate) fn new(address: IpAddr, prefix: u8) -> Result<Self> {
-        let (network, address) = Self::masked(address, prefix)?;
-        if network.address != address {
-            return Err(Error::InvalidInput(format!(
-                "{address}/{} has bits set past its prefix length",
-                network.prefix
-            )));
+        match network::exact(address.into(), prefix) {
+            Ok((address, prefix)) => Ok(Self {
+                address: address.into(),
+                prefix,
+            }),
+            Err(network::Malformed::TooLong { limit }) => Err(prefix_too_long(limit)),
+            Err(network::Malformed::HostBits { address, prefix }) => {
+                Err(Error::InvalidInput(format!(
+                    "{}/{prefix} has bits set past its prefix length",
+                    IpAddr::from(address)
+                )))
+            }
         }
-        Ok(network)
     }
 
     pub(crate) fn contains(&self, ip: IpAddr) -> bool {
-        let (network, width) = ip_bits(self.address);
-        let (ip, ip_width) = ip_bits(canonical_ip(ip));
-        width == ip_width
-            && u32::from(self.prefix) <= width
-            && high_bits(network, width, self.prefix) == high_bits(ip, width, self.prefix)
+        network::contains(self.address.into(), self.prefix, ip.into())
     }
 }
 
@@ -665,7 +636,7 @@ fn parse_private_allow(item: &str) -> Result<PrivateAllow> {
             }
             Some(_) => return Err(invalid()),
         };
-        let (network, _) = IpNetwork::masked(address, prefix).map_err(|_| invalid())?;
+        let network = IpNetwork::masked(address, prefix).map_err(|_| invalid())?;
         return Ok(PrivateAllow::Cidr {
             network: network.address,
             prefix: network.prefix,
