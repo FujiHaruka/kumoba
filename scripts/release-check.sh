@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Called by scripts/release.sh and .github/workflows/release.yml: confirms the tag, the
+# Called by scripts/prepare-release.sh and scripts/ci-release.sh: confirms the tag, the
 # Cargo workspace, the npm package and the changelog all name the same version.
 #   scripts/release-check.sh <tag>      e.g. scripts/release-check.sh v0.1.0
 set -euo pipefail

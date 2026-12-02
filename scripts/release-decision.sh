@@ -20,11 +20,14 @@ case "${GITHUB_EVENT_NAME:?}/${GITHUB_REF_TYPE:?}" in
     ;;
   push/branch)
     version=$(bash scripts/version.sh)
-    if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+    lookup=0
+    git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null || lookup=$?
+    if (( lookup == 0 )); then
       echo "v$version is already tagged: nothing to release" >&2
       decide false
       exit 0
     fi
+    (( lookup == 2 )) || { echo "could not look up the tag v$version" >&2; exit "$lookup"; }
     before=${BEFORE:-}
     if [[ -z "$before" || "$before" =~ ^0+$ ]]; then
       echo 'no previous commit to compare with: nothing to release' >&2

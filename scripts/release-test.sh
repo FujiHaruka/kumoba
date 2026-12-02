@@ -18,7 +18,10 @@ expect() {
   fi
 }
 set_version() { printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "%s"\n' "$2" > "$1/Cargo.toml"; }
-set_protocol() { printf 'pub const VERSION: u32 = %s;\n' "$2" > "$1/crates/kumoba-protocol/src/lib.rs"; }
+set_protocol() {
+  printf 'pub const VERSION: u32 = %s;\n' "$2" > "$1/crates/kumoba-protocol/src/lib.rs"
+  [[ -z "${3:-}" ]] || seq -f 'pub const LINE_%g: u32 = 0;' "$3" >> "$1/crates/kumoba-protocol/src/lib.rs"
+}
 set_unreleased() {
   printf '# Changelog\n\n## [Unreleased]\n%b\n## [0.13.0] - 2026-12-01\n\n### Added\n\n- An older entry.\n\n[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.13.0...HEAD\n[0.13.0]: https://github.com/Parassharmaa/kumoba/compare/v0.12.0...v0.13.0\n' "$2" > "$1/CHANGELOG.md"
 }
@@ -39,7 +42,7 @@ next_version() {
   local dir=$work/next out status=0
   new_repo next "${5:-0.13.0}"
   set_unreleased "$dir" "$3"
-  [[ -z "${4:-}" ]] || set_protocol "$dir" "$4"
+  [[ -z "${4:-}" ]] || set_protocol "$dir" "$4" "${6:-}"
   git -C "$dir" commit -qam change --allow-empty
   out=$(bash "$dir/scripts/next-version.sh" 2>/dev/null) || status=$?
   expect "next-version: $1" "$2" "$out exit $status"
@@ -59,6 +62,7 @@ next_version 'unknown heading' '0.14.0 exit 0' '\n### Performance\n\n- Faster.\n
 next_version 'empty Added heading with a fix' '0.13.1 exit 0' '\n### Added\n\n### Fixed\n\n- A fix.\n'
 next_version 'new protocol version with a fix' '0.14.0 exit 0' '\n### Fixed\n\n- A fix.\n' 4
 next_version 'new protocol version, empty Unreleased' ' exit 3' '' 4
+next_version 'new protocol version in a large diff' '0.14.0 exit 0' '\n### Fixed\n\n- A fix.\n' 4 0.13.0 50000
 next_version 'patch after 1.2.3' '1.2.4 exit 0' '\n### Fixed\n\n- A fix.\n' '' 1.2.3
 next_version 'minor after 1.2.3' '1.3.0 exit 0' '\n### Added\n\n- A feature.\n' '' 1.2.3
 

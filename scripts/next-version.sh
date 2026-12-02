@@ -20,7 +20,7 @@ bump=$(awk '
   END { print level }
 ' CHANGELOG.md)
 protocol=false
-git diff "$last" HEAD -- crates/kumoba-protocol/src/lib.rs | grep -q '^+pub const VERSION' && protocol=true
+if git diff "$last" HEAD -- crates/kumoba-protocol/src/lib.rs | grep '^+pub const VERSION' >/dev/null; then protocol=true; fi
 if [[ -z "$bump" ]]; then
   [[ "$protocol" == true ]] && echo "the guest protocol VERSION changed since $last, but Unreleased has no entry for it" >&2
   echo "nothing to release: the Unreleased section of CHANGELOG.md is empty" >&2

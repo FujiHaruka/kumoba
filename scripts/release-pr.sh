@@ -21,10 +21,13 @@ newer() { [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 
 write() { if [[ "$dry_run" == true ]]; then printf 'dry run, skipped: %s\n' "$*"; else "$@"; fi; }
 
 current=$(bash scripts/version.sh)
-if ! git ls-remote --exit-code --tags origin "refs/tags/v$current" >/dev/null; then
+lookup=0
+git ls-remote --exit-code --tags origin "refs/tags/v$current" >/dev/null || lookup=$?
+if (( lookup == 2 )); then
   echo "v$current is not tagged yet: its release is still running and calls this again when it finishes"
   exit 0
 fi
+(( lookup == 0 )) || { echo "could not look up the tag v$current" >&2; exit "$lookup"; }
 open_pr=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
 status=0
 next=$(bash scripts/next-version.sh) || status=$?
@@ -58,7 +61,7 @@ git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bo
   printf '## Pull requests\n\n%s\n\n' "${prs:-None found.}"
   printf '## Release notes\n\n'
   bash scripts/release-notes.sh "$version"
-} | awk -v max=60000 '{ size += length($0) + 1 } size > max { print "\nThe notes go on in CHANGELOG.md on this branch."; exit } { print }' > "$body"
+} | awk -v max=60000 'cut { next } { size += length($0) + 1 } size > max { print "\nThe notes go on in CHANGELOG.md on this branch."; cut = 1; next } { print }' > "$body"
 
 if [[ "$dry_run" == true ]]; then
   printf '\n--- title: Release v%s (branch %s, commit %s)\n' "$version" "$branch" "$(git rev-parse --short HEAD)"

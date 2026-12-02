@@ -29,7 +29,7 @@ Releases go out through a release pull request. Every push to `main` runs `.gith
 6. **publish-npm**: `scripts/publish-npm.sh` publishes `kumoba` to npm through trusted publishing, which also attaches a provenance attestation.
 7. **release**: `scripts/release-tag.sh` tags the released commit `vX.Y.Z`, `scripts/publish-release.sh` creates the GitHub release with the changelog section, an install section, the generated contributor notes, the tarballs, the images and `SHA256SUMS`, and the job starts `release-pr.yml` for the changes merged meanwhile. `scripts/install.sh` downloads from the latest release, so users get it from this moment.
 
-Every publish step skips a version the registry already has, so rerunning a failed workflow is safe. Running the workflow by hand from the Actions tab does steps 1 to 4 only, which is the way to test the pipeline, including the installer, without releasing.
+Every publish step skips a version the registry already has, so rerunning a failed workflow with "Re-run failed jobs" is safe. "Re-run all jobs" of a run that already pushed the tag decides again, finds the tag and publishes nothing. Running the workflow by hand from the Actions tab does steps 1 to 4 only, which is the way to test the pipeline, including the installer, without releasing.
 
 ### Without the release pull request
 
