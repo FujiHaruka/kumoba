@@ -50,6 +50,11 @@ jobs:
       - run: bash scripts/ci-release.sh "$TAG"
         env:
           TAG: ${{ needs.decide.outputs.tag }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: dist/npm/kumoba-*.tgz
+          if-no-files-found: error
 
   assets:
     name: tarball (${{ matrix.os }})
@@ -152,7 +157,7 @@ jobs:
 
   publish-npm:
     name: publish to npm
-    needs: [decide, publish-crates]
+    needs: [decide, check, publish-crates]
     if: github.event_name == 'push' && needs.decide.outputs.release == 'true'
     concurrency:
       group: publish-npm-${{ needs.decide.outputs.tag }}
@@ -168,7 +173,13 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
       - run: npm install -g npm@11.21.3
-      - run: bash scripts/publish-npm.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: dist/npm
+      - run: bash scripts/publish-npm.sh "dist/npm/kumoba-$VERSION.tgz"
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
 
   release:
     name: GitHub release
