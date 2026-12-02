@@ -83,19 +83,15 @@ publish() {
   bash scripts/check-release-commit.sh "$base" "$commit" "$version"
 
   last=$(git describe --tags --abbrev=0 --match 'v*' "$base")
-  prs=$(gh pr list --base main --state merged --search "merged:>=$(git log -1 --format=%cI "$last")" --limit 500 --json number,title,mergeCommit \
-    --jq '.[] | [.mergeCommit.oid, "- #\(.number) \(.title | gsub("(?<m>@[A-Za-z0-9][A-Za-z0-9/_-]*)"; "`\(.m)`"))"] | @tsv' |
+  prs=$(gh pr list --base main --state merged --search "merged:>=$(git log -1 --format=%cI "$last")" --limit 500 --json number,title,author,mergeCommit \
+    --jq '.[] | [.mergeCommit.oid, "- #\(.number) \(.title | gsub("(?<m>@[A-Za-z0-9][A-Za-z0-9/_-]*)"; "`\(.m)`")) by @\(.author.login | sub("^app/"; ""))"] | @tsv' |
     awk -F '\t' 'NR == FNR { ours[$1] = 1; next } ($1 in ours) { print $2 }' <(git rev-list "$last..$base") - | sort -t '#' -k 2 -n)
   body=$(mktemp)
-  git checkout --quiet "$commit" -- CHANGELOG.md
   {
-    printf 'Merging this releases v%s: `.github/workflows/release.yml` builds, smoke tests and publishes it, then tags the merge commit. To release another version, run the release-pr workflow with that version. When a change touches macOS sandboxes or the macOS live view, run the macOS checks in docs/releasing.md first.\n\n' "$version"
+    printf 'Merging this releases v%s.\n\n' "$version"
     [[ "$picked" != true ]] || printf '%s\n\n' "$picked_note"
-    printf '## Pull requests\n\n%s\n\n' "${prs:-None found.}"
-    printf '## Release notes\n\n'
-    bash scripts/release-notes.sh "$version"
-  } | awk -v max=60000 'cut { next } { size += length($0) + 1 } size > max { print "\nThe notes go on in CHANGELOG.md on this branch."; cut = 1; next } { print }' > "$body"
-  git checkout --quiet HEAD -- CHANGELOG.md
+    printf '%s\n' "${prs:-No pull requests found.}"
+  } > "$body"
 
   if [[ "${DRY_RUN:-false}" == true ]]; then
     printf -- '--- title: Release v%s (branch %s, commit %s)\n' "$version" "$branch" "$(git rev-parse --short "$commit")"
