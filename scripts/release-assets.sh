@@ -27,7 +27,7 @@ if [[ "$host_os" == linux ]]; then
   zstd -dc "$bundle" | tar -xf - -C "$unpacked"
   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/$unpacked:/kumoba:ro" "$linux_build_image" bash -c '
     set -euo pipefail
-    ldd --version | head -1
+    getconf GNU_LIBC_VERSION
     /kumoba/bin/kumobad --version
     /kumoba/bin/kumoba --version
     for file in /kumoba/bin/kumobad /kumoba/bin/kumoba /kumoba/bin/kumoba-worker /kumoba/lib/libkrun.so.1; do
