@@ -704,7 +704,11 @@ pub struct EgressConfig {
 }
 
 fn host_matches(pattern: &str, host: &str) -> bool {
-    let pattern = pattern.trim_start_matches('.').to_ascii_lowercase();
+    let pattern = pattern.trim_start_matches('.');
+    let pattern = pattern
+        .strip_suffix('.')
+        .unwrap_or(pattern)
+        .to_ascii_lowercase();
     !pattern.is_empty()
         && name::at_or_below(pattern.as_bytes(), host.to_ascii_lowercase().as_bytes())
 }
@@ -2796,6 +2800,17 @@ mod tests {
         assert!(config.proxy_for("intranet.local").is_none());
         assert!(config.proxy_for("notintranet.local").is_some());
         assert!(EgressConfig::default().proxy_for("pypi.org").is_none());
+
+        let dotted = EgressConfig::parse(
+            "gitlab.corp.example.",
+            Some("http://proxy.corp.example:8080"),
+            "intranet.local.",
+        )
+        .unwrap();
+        assert!(dotted.proxy_for("gitlab.corp.example").is_none());
+        assert!(dotted.proxy_for("wiki.intranet.local").is_none());
+        assert!(dotted.proxy_for("intranet.local").is_none());
+        assert!(dotted.proxy_for("pypi.org").is_some());
     }
 
     #[test]
@@ -2820,6 +2835,20 @@ mod tests {
         assert!(!check("anything.example", "10.20.0.1"));
         assert!(check("anything.example", "93.184.216.34"));
         assert!(!check("anything.example", "0.0.0.0"));
+
+        let dotted = EgressConfig::parse("GitLab.Corp.Example.", None, "").unwrap();
+        for (host, allowed) in [
+            ("gitlab.corp.example", true),
+            ("ci.gitlab.corp.example", true),
+            ("corp.example", false),
+            ("evilgitlab.corp.example", false),
+        ] {
+            assert_eq!(
+                dotted.private_allowed(Some(host), "192.168.5.5".parse().unwrap(), 443),
+                allowed,
+                "{host}"
+            );
+        }
     }
 
     #[tokio::test]
