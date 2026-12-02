@@ -41,8 +41,12 @@ fits=$(( (total_gib - 2) / 4 ))
 if (( fits < 1 )); then
   fail "memory: ${total_gib} GiB is not enough for one 4 GiB sandbox plus the host"
 else
-  pass "memory: ${total_gib} GiB, room for ${fits} sandboxes of 4 GiB (KUMOBAD_MAX_RUNNING=auto sizes the limit from memory)"
+  pass "memory: ${total_gib} GiB, room for ${fits} sandboxes of 4 GiB"
 fi
+
+cpus=$(getconf _NPROCESSORS_ONLN)
+auto=$(( cpus / 2 < fits ? cpus / 2 : fits ))
+pass "cpus: ${cpus}, KUMOBAD_MAX_RUNNING=auto runs $(( auto < 1 ? 1 : auto )) sandboxes of 4 GiB and 2 vCPUs"
 
 free_gib=$(df -Pk . | awk 'NR==2 {print int($4/1024/1024)}')
 if (( free_gib < 20 )); then

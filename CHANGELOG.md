@@ -4,7 +4,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
-Upgrade notes: `KUMOBAD_MAX_RUNNING=auto` now also caps the limit by CPUs, at the host's CPUs divided by `KUMOBAD_SANDBOX_CPUS` (default 2), so a host with fewer than two CPUs per memory-sized slot runs fewer sandboxes than before: with the defaults, an 8-core, 64 GiB host goes from 15 to 4. To keep the old count, set `KUMOBAD_SANDBOX_CPUS=1` or put a number in `KUMOBAD_MAX_RUNNING`. A number there, and the default of 4, are unchanged.
+Upgrade notes: `KUMOBAD_MAX_RUNNING=auto` now also caps the limit by CPUs, at the host's CPUs divided by `KUMOBAD_SANDBOX_CPUS` (default 2), so a host with fewer than two CPUs per memory-sized slot runs fewer sandboxes than before: with the defaults, an 8-core, 64 GiB host goes from 15 to 4. To keep the old count, put a number in `KUMOBAD_MAX_RUNNING`; `KUMOBAD_SANDBOX_CPUS=1` allows one sandbox per CPU (8 on that host). A number in `KUMOBAD_MAX_RUNNING`, and the default of 4, are unchanged.
 
 ### Added
 
