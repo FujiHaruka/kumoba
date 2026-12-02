@@ -18,7 +18,7 @@ The [getting started guide](/getting-started) uses the installer. These are all 
 | Host | Needs |
 | --- | --- |
 | macOS 14 or later, Apple silicon | `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd` |
-| Linux, x86_64 or arm64 | Write access to `/dev/kvm`, and `zstd`. The release includes the libkrun build kumoba needs. |
+| Linux, x86_64 or arm64, glibc 2.28 or later (RHEL 8, Ubuntu 20.04 and newer) | Write access to `/dev/kvm`, and `zstd`. The release includes the libkrun build kumoba needs. |
 
 You need about 2 GB of free disk for the `default` image. `scripts/check-host.sh` in the repository checks a machine and estimates how many sandboxes fit in its memory.
 

@@ -48,7 +48,7 @@ jobs:
             .local/libkrun-closefix
             .local/libkrunfw
             .local/downloads
-          key: libkrun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh') }}
+          key: libkrun-linux-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-libkrun.sh', 'images/linux-build/Dockerfile') }}
       - run: bash scripts/release-assets.sh "${{ needs.check.outputs.version }}" dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -75,7 +75,7 @@ jobs:
             .local/libkrun-closefix
             .local/libkrunfw
             .local/downloads
-          key: libkrun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh') }}
+          key: libkrun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh', 'scripts/prepare-libkrun.sh') }}
       - run: bash scripts/ci-free-disk.sh --android
       - run: bash scripts/release-images.sh "${{ needs.check.outputs.version }}" dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

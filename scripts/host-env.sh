@@ -17,7 +17,7 @@ verify_sha256() {
 }
 stage_worker() {
   mkdir -p .local/bin
-  cp target/release/kumoba-worker .local/bin/kumoba-worker.next
+  cp "${CARGO_TARGET_DIR:-target}/release/kumoba-worker" .local/bin/kumoba-worker.next
   if [[ "$host_os" == macos ]]; then
     codesign --force --sign - --entitlements scripts/hvf-entitlements.plist .local/bin/kumoba-worker.next
   fi

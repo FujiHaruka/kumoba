@@ -7,7 +7,7 @@ mode=${1:-patched}
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 export CC_LINUX=gcc
-for tool in cargo curl tar patch flock sha256sum readelf gcc; do
+for tool in cargo curl tar patch flock sha256sum readelf gcc getconf; do
   command -v "$tool" >/dev/null || { printf 'Missing prerequisite: %s\n' "$tool" >&2; exit 2; }
 done
 patches="$PWD/patches/libkrun-1.19.8"
@@ -30,7 +30,8 @@ patch -d "$source_dir" -p1 < "$patches/0001-close-regressions.patch"
 if [[ "$mode" == patched ]]; then
   patch -d "$source_dir" -p1 < "$patches/0002-drain-before-reset.patch"
 fi
-export CARGO_TARGET_DIR="$cache/target-$mode"
+libc=$(getconf GNU_LIBC_VERSION | tr ' ' -)
+export CARGO_TARGET_DIR="$cache/target-$mode-$libc"
 cd "$source_dir"
 cargo +1.99.0 test -p krun-devices --locked --features blk close_regressions -- --nocapture --test-threads=1
 cargo +1.99.0 test -p krun-devices --locked --features blk

@@ -24,7 +24,7 @@
 ## Getting started
 <!-- #region getting-started -->
 
-**1. Install.** On macOS, install libkrun first: `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd`. On Linux you need `/dev/kvm` and `zstd`.
+**1. Install.** On macOS, install libkrun first: `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd`. On Linux (glibc 2.28 or later, such as RHEL 8 or Ubuntu 20.04) you need `/dev/kvm` and `zstd`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Parassharmaa/kumoba/main/scripts/install.sh | bash

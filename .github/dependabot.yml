@@ -36,9 +36,12 @@ updates:
       actions:
         patterns: ["*"]
   - package-ecosystem: docker
-    directories: ["/images/default", "/images/mkfs"]
+    directories: ["/images/default", "/images/mkfs", "/images/linux-build"]
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: almalinux
+        update-types: ["version-update:semver-major"]
     groups:
       images:
         patterns: ["*"]

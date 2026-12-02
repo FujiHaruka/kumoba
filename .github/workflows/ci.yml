@@ -49,7 +49,7 @@ jobs:
             .local/libkrun-closefix
             .local/libkrunfw
             .local/downloads
-          key: libkrun-${{ runner.os }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh') }}
+          key: libkrun-${{ runner.os }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh', 'scripts/prepare-libkrun.sh') }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -68,7 +68,7 @@ jobs:
             .local/libkrun-closefix
             .local/libkrunfw
             .local/downloads
-          key: libkrun-${{ runner.os }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh') }}
+          key: libkrun-${{ runner.os }}-${{ hashFiles('patches/**', 'scripts/build-libkrun-closefix.sh', 'scripts/prepare-linux-host.sh', 'scripts/prepare-libkrun.sh') }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
