@@ -21,9 +21,12 @@ if [[ ! -x "$directory/verus-$platform/cargo-verus" ]]; then
     echo "$sha256  $archive.part" | shasum -a 256 -c -
   fi
   mv "$archive.part" "$archive"
-  rm -rf "$directory"
-  mkdir -p "$directory"
-  unzip -q "$archive" -d "$directory"
+  rm -rf "$directory" "$directory.part"
+  mkdir -p "$directory.part"
+  unzip -q "$archive" -d "$directory.part"
+  mv "$directory.part" "$directory"
 fi
-rustup toolchain install "$toolchain" --profile minimal >/dev/null
+if [[ "$(rustup toolchain list)" != *"$toolchain-"* ]]; then
+  rustup toolchain install "$toolchain" --profile minimal >/dev/null
+fi
 echo "$PWD/$directory/verus-$platform"
