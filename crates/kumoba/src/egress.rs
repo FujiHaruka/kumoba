@@ -1,4 +1,5 @@
 mod address;
+mod name;
 mod network;
 
 use crate::{Error, Result};
@@ -406,12 +407,6 @@ fn capped<T: Ord>(items: impl IntoIterator<Item = T>, what: &str) -> Result<Vec<
     Ok(unique.into_iter().collect())
 }
 
-fn domain_matches(domain: &str, host: &str) -> bool {
-    host.len() > domain.len() + 1
-        && host.ends_with(domain)
-        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
-}
-
 impl HttpConnectPolicy {
     pub fn new(endpoints: impl IntoIterator<Item = EgressEndpoint>) -> Result<Self> {
         Self::with_domains(endpoints, Vec::new())
@@ -523,9 +518,10 @@ impl HttpConnectPolicy {
                 && self
                     .domains
                     .iter()
-                    .any(|domain| domain_matches(domain, &endpoint.host)))
+                    .any(|domain| name::below(domain.as_bytes(), endpoint.host.as_bytes())))
             || self.domain_endpoints.iter().any(|domain| {
-                domain.port == endpoint.port && domain_matches(&domain.host, &endpoint.host)
+                domain.port == endpoint.port
+                    && name::below(domain.host.as_bytes(), endpoint.host.as_bytes())
             })
     }
 
@@ -709,8 +705,8 @@ pub struct EgressConfig {
 
 fn host_matches(pattern: &str, host: &str) -> bool {
     let pattern = pattern.trim_start_matches('.').to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
-    !pattern.is_empty() && (host == pattern || host.ends_with(&format!(".{pattern}")))
+    !pattern.is_empty()
+        && name::at_or_below(pattern.as_bytes(), host.to_ascii_lowercase().as_bytes())
 }
 
 impl EgressConfig {
