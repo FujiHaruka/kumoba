@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Called by scripts/release.sh and scripts/release-pr.sh: sets the shared version in the Cargo
-# workspace and the npm package, rebuilds the browser client (its decoder changes with the
-# version), turns the Unreleased changelog section into the release section with compare
-# links, runs scripts/release-check.sh and stages the changed files. It commits nothing.
-# --files lists the files it may change.
+# workspace and the npm package and turns the Unreleased changelog section into the release
+# section with compare links (scripts/release-edits.sh), updates the lockfiles, rebuilds the
+# browser client (its decoder changes with the version), runs scripts/release-check.sh and
+# stages the changed files. It commits nothing. --files lists the files it may change.
 #   scripts/prepare-release.sh <version>      e.g. scripts/prepare-release.sh 0.2.0
 #   scripts/prepare-release.sh --files
 set -euo pipefail
@@ -18,9 +18,7 @@ grep -q '^## \[Unreleased\]$' CHANGELOG.md || { echo 'CHANGELOG.md needs an Unre
 previous=$(git describe --tags --abbrev=0 --match 'v*') || { echo 'no v* tag is reachable from HEAD; fetch the tags and full history first' >&2; exit 2; }
 today=$(date -u +%Y-%m-%d)
 
-perl -0pi -e "s/^(\[workspace\.package\]\n(?:.*\n)*?)version = \"[^\"]+\"/\$1version = \"$version\"/m" Cargo.toml
-perl -pi -e "s/^(kumoba-protocol = \{ version = )\"[^\"]+\"/\$1\"$version\"/" Cargo.toml
-perl -pi -e "s/^(kumoba = \{ version = )\"[^\"]+\"/\$1\"$version\"/" crates/kumobad/Cargo.toml
+bash scripts/release-edits.sh "$version" "$previous" "$today"
 # --offline needs the registry index in the local cache, which a fresh CI runner does not have.
 cargo update --workspace --offline --quiet 2>/dev/null || cargo update --workspace --quiet
 registry_packages() { perl -0ne 'while (/^\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"\nsource = /mg) { print "$1 $2\n" }'; }
@@ -30,9 +28,6 @@ if ! diff <(git show HEAD:Cargo.lock | registry_packages) <(registry_packages < 
 fi
 (cd sdk/typescript && npm version "$version" --no-git-tag-version --allow-same-version >/dev/null)
 bash scripts/build-view.sh >/dev/null
-
-perl -pi -e "s/^## \[Unreleased\]\$/## [Unreleased]\n\n## [$version] - $today/" CHANGELOG.md
-perl -pi -e "s{^\[Unreleased\]: .*\$}{[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v$version...HEAD\n[$version]: https://github.com/Parassharmaa/kumoba/compare/$previous...v$version}" CHANGELOG.md
 
 bash scripts/release-check.sh "v$version"
 bash scripts/release-notes.sh "$version" >/dev/null

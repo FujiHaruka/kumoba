@@ -11,8 +11,8 @@
 #   build <version> <bundle>
 #                       no token: commits the release on HEAD and writes it as a git bundle.
 #   publish <version> <bundle> <pr> <picked>
-#                       write token, runs no cargo or npm: checks that the bundle holds one
-#                       commit on top of HEAD changing only the release files, force-pushes it
+#                       write token, runs no cargo or npm: checks the bundled commit against
+#                       HEAD with scripts/check-release-commit.sh, force-pushes it
 #                       to release/next, creates or updates the pull request, and starts
 #                       ci.yml on the branch, since pushes made with the workflow's token start
 #                       no workflows.
@@ -74,18 +74,13 @@ build() {
 }
 
 publish() {
-  local version=${1:?} bundle=${2:?} pr=${3:-} picked=${4:-false} base commit last prs body extra
+  local version=${1:?} bundle=${2:?} pr=${3:-} picked=${4:-false} base commit last prs body
   clean
   base=$(git rev-parse HEAD)
   git bundle verify --quiet "$bundle"
   git fetch --quiet "$bundle" HEAD
   commit=$(git rev-parse FETCH_HEAD)
-  [[ "$(git rev-list --count "$base..$commit")" == 1 && "$(git rev-parse "$commit^")" == "$base" ]] ||
-    { echo "the bundle must hold one commit on top of $base" >&2; exit 1; }
-  [[ "$(git log -1 --format=%s "$commit")" == "Release v$version" ]] || { echo "the bundled commit is not \"Release v$version\"" >&2; exit 1; }
-  [[ "$(bash scripts/version.sh "$commit")" == "$version" ]] || { echo "the bundled commit does not set version $version" >&2; exit 1; }
-  extra=$(comm -23 <(git diff --name-only "$base" "$commit" | sort) <(bash scripts/prepare-release.sh --files | sort))
-  [[ -z "$extra" ]] || { printf 'the bundled commit changes files a release does not: %s\n' "$extra" >&2; exit 1; }
+  bash scripts/check-release-commit.sh "$base" "$commit" "$version"
 
   last=$(git describe --tags --abbrev=0 --match 'v*' "$base")
   prs=$(gh pr list --base main --state merged --search "merged:>=$(git log -1 --format=%cI "$last")" --limit 500 --json number,title,mergeCommit \
