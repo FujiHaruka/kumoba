@@ -245,19 +245,14 @@ pub(crate) fn canonical(address: Address) -> (r: Address)
     ensures
         r == canonical_spec(address),
 {
-    match address {
-        Address::V6(ip) if ip >> 32 == 0xffff => {
+    proof {
+        if let Address::V6(ip) = address {
             assert((ip >> 32u128 == 0xffffu128) == (0xffff_0000_0000u128 <= ip && ip <= 0xffff_ffff_ffffu128)) by (bit_vector);
-            Address::V4(u32::try_from(ip - 0xffff_0000_0000).unwrap())
-        },
-        _ => {
-            proof {
-                if let Address::V6(ip) = address {
-                    assert((ip >> 32u128 == 0xffffu128) == (0xffff_0000_0000u128 <= ip && ip <= 0xffff_ffff_ffffu128)) by (bit_vector);
-                }
-            }
-            address
-        },
+        }
+    }
+    match address {
+        Address::V6(ip) if ip >> 32 == 0xffff => Address::V4(u32::try_from(ip - 0xffff_0000_0000).unwrap()),
+        _ => address,
     }
 }
 
