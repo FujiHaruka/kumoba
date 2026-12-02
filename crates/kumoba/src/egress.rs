@@ -128,30 +128,17 @@ pub(crate) struct IpNetwork {
     prefix: u8,
 }
 
-fn prefix_too_long(width: u32) -> Error {
-    Error::InvalidInput(format!(
-        "an IPv{} prefix length is at most {width}",
-        if width == 32 { 4 } else { 6 }
-    ))
-}
-
 impl IpNetwork {
-    fn masked(address: IpAddr, prefix: u8) -> Result<Self> {
-        let (network, _, prefix) =
-            network::masked(address.into(), prefix).map_err(prefix_too_long)?;
-        Ok(Self {
-            address: network.into(),
-            prefix,
-        })
-    }
-
     pub(crate) fn new(address: IpAddr, prefix: u8) -> Result<Self> {
         match network::exact(address.into(), prefix) {
             Ok((address, prefix)) => Ok(Self {
                 address: address.into(),
                 prefix,
             }),
-            Err(network::Malformed::TooLong { limit }) => Err(prefix_too_long(limit)),
+            Err(network::Malformed::TooLong { limit }) => Err(Error::InvalidInput(format!(
+                "an IPv{} prefix length is at most {limit}",
+                if limit == 32 { 4 } else { 6 }
+            ))),
             Err(network::Malformed::HostBits { address, prefix }) => {
                 Err(Error::InvalidInput(format!(
                     "{}/{prefix} has bits set past its prefix length",
@@ -632,10 +619,11 @@ fn parse_private_allow(item: &str) -> Result<PrivateAllow> {
             }
             Some(_) => return Err(invalid()),
         };
-        let network = IpNetwork::masked(address, prefix).map_err(|_| invalid())?;
+        let (network, _, prefix) =
+            network::masked(address.into(), prefix).map_err(|_| invalid())?;
         return Ok(PrivateAllow::Cidr {
-            network: network.address,
-            prefix: network.prefix,
+            network: network.into(),
+            prefix,
             ports,
         });
     }

@@ -3,7 +3,12 @@ use super::address::{Address, canonical};
 use super::address::{canonical_spec, ipv4_mapped_by_its_top_bits, mapped};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
-use vstd::{arithmetic::div_mod::*, arithmetic::power2::*, bits::*};
+use vstd::{
+    arithmetic::div_mod::*,
+    arithmetic::mul::{lemma_mul_basics, lemma_mul_is_commutative},
+    arithmetic::power2::*,
+    bits::*,
+};
 
 verus! {
 
@@ -86,7 +91,7 @@ pub(crate) proof fn a_range_is_named_by_any_address_in_it(network: Address, star
     same_high_bits_is_in_range(value(ip), value(start), host);
     lemma_pow2_pos(host);
     lemma_div_multiples_vanish(value(network) as int / pow2(host) as int, pow2(host) as int);
-    vstd::arithmetic::mul::lemma_mul_is_commutative(value(network) as int / pow2(host) as int, pow2(host) as int);
+    lemma_mul_is_commutative(value(network) as int / pow2(host) as int, pow2(host) as int);
 }
 
 proof fn mapped_addresses_keep_their_ipv4_order(network: u32, prefix: nat, ip: u32)
@@ -203,13 +208,13 @@ fn first_bits(bits: u128, host: u32) -> (r: u128)
         lemma_pow2_pos(host as nat);
         lemma_fundamental_div_mod(bits as int, pow2(host as nat) as int);
         lemma_mod_bound(bits as int, pow2(host as nat) as int);
-        vstd::arithmetic::mul::lemma_mul_is_commutative(high as int, pow2(host as nat) as int);
+        lemma_mul_is_commutative(high as int, pow2(host as nat) as int);
     }
     if host == 128 {
         proof {
             pow2_128();
             lemma_basic_div(bits as int, pow2(128) as int);
-            vstd::arithmetic::mul::lemma_mul_basics(pow2(128) as int);
+            lemma_mul_basics(pow2(128) as int);
         }
         0
     } else {
