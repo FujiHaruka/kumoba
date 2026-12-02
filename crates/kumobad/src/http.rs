@@ -4752,18 +4752,21 @@ mod tests {
     #[tokio::test]
     async fn capacity_says_how_an_auto_limit_was_derived() {
         let daemon = crate::testing::Daemon::new();
-        let runtime = daemon.runtime_with(Duration::from_secs(60), 7).await;
+        let runtime = daemon.runtime_with(Duration::from_secs(60), 2).await;
         let source = crate::max_running::Source::Auto {
             host_memory_mib: 65536,
-            memory_from: crate::max_running::MemoryFrom::Host,
+            memory_from: crate::max_running::CountedFrom::Host,
             reserved_mib: 2048,
             sandbox_mib: 8192,
+            host_cpus: 4,
+            cpus_from: crate::max_running::CountedFrom::Cgroup,
+            sandbox_cpus: 2,
         };
         let service = daemon.service_limited_by(runtime, source).await;
         let (mut sender, _connection) = connect(service).await;
         let (status, _, body) = reply(&mut sender, json_request("GET", "/v1/capacity", "")).await;
         assert_eq!(status, 200);
-        assert_eq!(body["maxRunning"], 7);
+        assert_eq!(body["maxRunning"], 2);
         assert_eq!(
             body["maxRunningSource"],
             serde_json::json!({
@@ -4772,6 +4775,9 @@ mod tests {
                 "memoryFrom": "host",
                 "reservedMib": 2048,
                 "sandboxMib": 8192,
+                "hostCpus": 4,
+                "cpusFrom": "cgroup",
+                "sandboxCpus": 2,
             })
         );
     }

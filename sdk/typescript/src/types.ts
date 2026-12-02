@@ -90,6 +90,9 @@ export type MaxRunningSource =
       memoryFrom: "host" | "cgroup";
       reservedMib: number;
       sandboxMib: number;
+      hostCpus?: number | undefined;
+      cpusFrom?: "host" | "cgroup" | undefined;
+      sandboxCpus?: number | undefined;
     };
 
 export type DiskUsage = {
