@@ -40,6 +40,9 @@ const maxRunningSourceSchema = z.discriminatedUnion("mode", [
     memoryFrom: z.enum(["host", "cgroup"]),
     reservedMib: z.number(),
     sandboxMib: z.number(),
+    hostCpus: z.number().optional(),
+    cpusFrom: z.enum(["host", "cgroup"]).optional(),
+    sandboxCpus: z.number().optional(),
   }),
 ]);
 const diskSchema = z.object({

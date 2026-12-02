@@ -32,16 +32,26 @@ if [[ "$os" == Linux ]]; then
   total_kib=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
   total_gib=$((total_kib / 1024 / 1024))
   fs=$(df --output=fstype . | tail -1)
+  cpus=$(nproc)
 else
   total_gib=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
   fs=apfs
+  cpus=$(sysctl -n hw.logicalcpu)
 fi
 
 fits=$(( (total_gib - 2) / 4 ))
 if (( fits < 1 )); then
   fail "memory: ${total_gib} GiB is not enough for one 4 GiB sandbox plus the host"
 else
-  pass "memory: ${total_gib} GiB, room for ${fits} sandboxes of 4 GiB (KUMOBAD_MAX_RUNNING=auto sizes the limit from memory)"
+  pass "memory: ${total_gib} GiB, room for ${fits} sandboxes of 4 GiB"
+fi
+
+if (( cpus < 2 )); then
+  warn "cpus: ${cpus}, fewer than the 2 vCPUs of one sandbox; KUMOBAD_MAX_RUNNING=auto still runs 1"
+elif (( fits >= 1 )); then
+  pass "cpus: ${cpus}, KUMOBAD_MAX_RUNNING=auto runs $(( cpus / 2 < fits ? cpus / 2 : fits )) sandboxes of 4 GiB and 2 vCPUs"
+else
+  pass "cpus: ${cpus}"
 fi
 
 free_gib=$(df -Pk . | awk 'NR==2 {print int($4/1024/1024)}')

@@ -264,21 +264,37 @@ describe("running capacity", () => {
     const source = {
       mode: "auto",
       hostMemoryMib: 65536,
-      memoryFrom: "cgroup",
+      memoryFrom: "host",
       reservedMib: 2048,
       sandboxMib: 8192,
+      hostCpus: 4,
+      cpusFrom: "cgroup",
+      sandboxCpus: 2,
     } as const;
-    fake.maxRunning = 7;
+    fake.maxRunning = 2;
     fake.maxRunningSource = source;
     expect(await kumoba.capacity()).toEqual({
       running: 0,
-      maxRunning: 7,
+      maxRunning: 2,
       maxRunningSource: source,
       draining: false,
       drainStrict: false,
     });
     fake.maxRunningSource = { mode: "fixed" };
     expect((await kumoba.capacity()).maxRunningSource).toEqual({ mode: "fixed" });
+  });
+
+  it("keeps an automatic limit from a kumobad that does not count CPUs", async () => {
+    const source = {
+      mode: "auto",
+      hostMemoryMib: 65536,
+      memoryFrom: "cgroup",
+      reservedMib: 2048,
+      sandboxMib: 8192,
+    } as const;
+    fake.maxRunning = 7;
+    fake.maxRunningSource = source;
+    expect((await kumoba.capacity()).maxRunningSource).toEqual(source);
   });
 
   it("reads the memory in use and the memory budget", async () => {
