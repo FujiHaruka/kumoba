@@ -25,6 +25,18 @@ jobs:
       - run: bash scripts/install-actionlint.sh
       - run: bash scripts/ci-lint.sh
 
+  verify:
+    name: verus proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .local/verus
+          key: verus-${{ runner.os }}-${{ hashFiles('scripts/install-verus.sh') }}
+      - run: bash scripts/verify.sh
+
   runtime:
     name: runtime and sdk (linux x86_64, KVM)
     runs-on: ubuntu-24.04
