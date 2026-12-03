@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
-# Called by Vercel as the ignoreCommand in site/vercel.json: exits 0 to skip a deploy when nothing
-# the site reads changed since the branch's last deployed commit (or the previous commit on a
-# branch's first deploy), and 1 to build. It builds whenever the diff cannot be computed, as when
-# the shallow clone lacks the base commit.
+# Called by Vercel as the ignoreCommand in site/vercel.json: exits 0 to skip a deploy and 1 to
+# build. It skips only when the range from the branch's last deployed commit to HEAD is real and
+# touches nothing the site reads. Anything else builds: a redeploy (the previous commit is HEAD),
+# a first deploy (no previous commit), a base the shallow clone lacks, or a failed diff, because a
+# skipped deploy cannot tell whether the project settings changed since.
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel 2>/dev/null)" || exit 1
 base=${VERCEL_GIT_PREVIOUS_SHA:-}
-[[ -n "$base" ]] || base=$(git rev-parse --quiet --verify 'HEAD^') || exit 1
-git cat-file -e "$base^{commit}" 2>/dev/null || exit 1
-if git diff --quiet "$base" HEAD -- site docs scripts/install.sh scripts/build-site.sh scripts/check-site-links.mjs README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md Cargo.toml; then
-  echo "nothing the site reads changed since $base"
+head=$(git rev-parse --quiet --verify 'HEAD^{commit}') || exit 1
+[[ -n "$base" ]] || exit 1
+base=$(git rev-parse --quiet --verify "$base^{commit}" 2>/dev/null) || exit 1
+[[ "$base" != "$head" ]] || exit 1
+git diff --quiet "$base" "$head" -- site docs scripts/install.sh scripts/build-site.sh scripts/check-site-links.mjs scripts/vercel-ignore-build.sh README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md Cargo.toml
+status=$?
+if [[ $status -eq 0 ]]; then
+  echo "nothing the site reads changed in $base..$head"
   exit 0
 fi
 exit 1
