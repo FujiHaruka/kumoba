@@ -24,17 +24,70 @@ function home(env: NodeJS.ProcessEnv, userHome: () => string): string {
   return join(found, ".kumoba");
 }
 
-const KNOWN_BLOCKS =
-  /-----BEGIN (CERTIFICATE|PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----([^-]*)-----END \1-----/g;
-const BEGIN_LINES = /-----BEGIN (CERTIFICATE|PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----/g;
-const KEY_BLOCK = /-----BEGIN (?:RSA |EC )?PRIVATE KEY-----/;
-const CERT_BLOCK = "-----BEGIN CERTIFICATE-----";
+const PEM_KINDS = new Set([
+  "CERTIFICATE",
+  "PUBLIC KEY",
+  "RSA PRIVATE KEY",
+  "PRIVATE KEY",
+  "EC PRIVATE KEY",
+  "X509 CRL",
+  "CERTIFICATE REQUEST",
+  "ECHCONFIG",
+]);
+const PRIVATE_KEYS = new Set(["RSA PRIVATE KEY", "PRIVATE KEY", "EC PRIVATE KEY"]);
+
+type PemItem = { kind: string; der: Buffer };
+
+class PemProblem extends Error {}
+
+function base64(body: string): Buffer {
+  const text = body.replace(/[\t\n\v\f\r ]/g, "");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text) || text.length % 4 !== 0) {
+    throw new PemProblem("bad base64 in a PEM block");
+  }
+  return Buffer.from(text, "base64");
+}
+
+function pemItems(text: string, last?: (kind: string) => boolean): PemItem[] {
+  const items: PemItem[] = [];
+  let label: string | undefined;
+  let body = "";
+  for (const line of text.match(/[^\r\n]*[\r\n]|[^\r\n]+$/g) ?? []) {
+    if (line.startsWith("-----BEGIN ")) {
+      let trailer = 0;
+      let at = line.length;
+      for (let index = line.length - 1; index >= 0; index -= 1) {
+        const character = line[index];
+        if (character === "-") {
+          trailer += 1;
+          at = index;
+        } else if (character !== "\n" && character !== "\r" && character !== " ") break;
+      }
+      if (trailer !== 5) throw new PemProblem("a PEM block has a malformed BEGIN line");
+      label = line.slice(11, at);
+      continue;
+    }
+    const end = `-----END ${label ?? ""}`;
+    if (label !== undefined && line.startsWith(end) && line.slice(end.length).startsWith("-----")) {
+      if (PEM_KINDS.has(label)) {
+        items.push({ kind: label, der: base64(body) });
+        if (last?.(label)) return items;
+      }
+      label = undefined;
+      body = "";
+      continue;
+    }
+    if (label !== undefined) body += line;
+  }
+  if (label !== undefined) throw new PemProblem("a PEM block has no END line");
+  return items;
+}
 
 function pem(
   env: NodeJS.ProcessEnv,
   variable: (typeof TLS_FILES)[number],
-  item?: RegExp
-): string | undefined {
+  last?: (kind: string) => boolean
+): { text: string; items: PemItem[] } | undefined {
   const file = env[variable];
   if (file === undefined) return undefined;
   let text: string;
@@ -43,29 +96,20 @@ function pem(
   } catch (error) {
     throw invalid(`cannot read ${variable} ${file}: I/O error: ${(error as Error).message}`);
   }
-  for (const begin of text.matchAll(BEGIN_LINES)) {
-    if (!text.includes(`-----END ${begin[1] ?? ""}-----`, begin.index)) {
-      throw invalid(`cannot read ${variable} ${file}: a PEM block has no END line`);
-    }
+  try {
+    return { text, items: pemItems(text, last) };
+  } catch (error) {
+    if (!(error instanceof PemProblem)) throw error;
+    throw invalid(`cannot read ${variable} ${file}: ${error.message}`);
   }
-  for (const [, , body] of text.matchAll(KNOWN_BLOCKS)) {
-    const base64 = (body ?? "").replace(/\s/g, "");
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(base64) || base64.length % 4 !== 0) {
-      throw invalid(`cannot read ${variable} ${file}: bad base64 in a PEM block`);
-    }
-  }
-  if (item !== undefined && !item.test(text)) {
-    throw invalid(`cannot read ${variable} ${file}: no items found`);
-  }
-  return text;
 }
 
-function certificates(text: string): X509Certificate[] {
+function certificates(items: PemItem[]): X509Certificate[] {
   const found: X509Certificate[] = [];
-  for (const [block, label] of text.matchAll(KNOWN_BLOCKS)) {
-    if (label !== "CERTIFICATE") continue;
+  for (const item of items) {
+    if (item.kind !== "CERTIFICATE") continue;
     try {
-      found.push(new X509Certificate(block));
+      found.push(new X509Certificate(item.der));
     } catch {}
   }
   return found;
@@ -75,38 +119,44 @@ function tlsFiles(url: string, parsed: URL, env: NodeJS.ProcessEnv): TlsOptions 
   if (parsed.hostname === "")
     throw invalid(`KUMOBA_URL ${shownUrl(url)} is not a valid https://host:port URL`);
   const ca = pem(env, "KUMOBA_CA_FILE");
-  if (ca !== undefined && certificates(ca).length === 0) {
+  if (ca !== undefined && certificates(ca.items).length === 0) {
     throw invalid("KUMOBA_CA_FILE holds no PEM certificate");
   }
   const cert = pem(env, "KUMOBA_CERT_FILE");
-  const key = pem(env, "KUMOBA_KEY_FILE", KEY_BLOCK);
+  const key = pem(env, "KUMOBA_KEY_FILE", (kind) => PRIVATE_KEYS.has(kind));
+  if (key !== undefined && !key.items.some((item) => PRIVATE_KEYS.has(item.kind))) {
+    throw invalid(`cannot read KUMOBA_KEY_FILE ${env.KUMOBA_KEY_FILE ?? ""}: no items found`);
+  }
   if ((cert === undefined) !== (key === undefined)) {
     throw invalid("set both KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to present a client certificate");
   }
   if (cert !== undefined && key !== undefined) {
-    if (!cert.includes(CERT_BLOCK)) {
+    if (!cert.items.some((item) => item.kind === "CERTIFICATE")) {
       throw invalid(`cannot read KUMOBA_CERT_FILE ${env.KUMOBA_CERT_FILE ?? ""}: no items found`);
     }
     const unusable = (why: string) =>
       invalid(`KUMOBA_CERT_FILE and KUMOBA_KEY_FILE do not form a usable pair: ${why}`);
-    const leaf = certificates(cert)[0];
+    const leaf = certificates(cert.items)[0];
     let matches = true;
     try {
-      const own = createPublicKey(createPrivateKey(key)).export({ type: "spki", format: "der" });
+      const own = createPublicKey(createPrivateKey(key.text)).export({
+        type: "spki",
+        format: "der",
+      });
       matches =
         leaf === undefined || leaf.publicKey.export({ type: "spki", format: "der" }).equals(own);
     } catch {}
     if (!matches) throw unusable("the key does not match the certificate");
     try {
-      createSecureContext({ cert, key });
+      createSecureContext({ cert: cert.text, key: key.text });
     } catch (error) {
       throw unusable((error as Error).message);
     }
   }
   return {
-    ...(ca === undefined ? {} : { ca }),
-    ...(cert === undefined ? {} : { cert }),
-    ...(key === undefined ? {} : { key }),
+    ...(ca === undefined ? {} : { ca: ca.text }),
+    ...(cert === undefined ? {} : { cert: cert.text }),
+    ...(key === undefined ? {} : { key: key.text }),
   };
 }
 

@@ -306,6 +306,18 @@ describe("kumoba CLI", () => {
     expect(text()).toBe("ECHO HI\n");
   });
 
+  it("says a shell may have run when its connection ends before the shell exits", async () => {
+    const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create({
+      image: "test",
+    });
+    fake.shellDrop = true;
+    stdin = Buffer.from("echo hi\n");
+    expect(await main(["shell", sandbox.id], io())).toBe(1);
+    expect(err.join("")).toContain(
+      "kumoba: the shell connection ended before the shell exited [protocol]\nhint: the command may have run"
+    );
+  });
+
   it("relays a shell over https to a daemon that requires a client certificate", async () => {
     const fixture = (name: string) => new URL(`./fixtures/tls/${name}`, import.meta.url).pathname;
     const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create({

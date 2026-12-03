@@ -102,12 +102,12 @@ pub async fn run(connection: &Connection, path: &str, body: Vec<u8>) -> Result<i
                         .and_then(|()| stdout.flush())
                         .is_err()
                     {
-                        return 141;
+                        return Some(141);
                     }
                 }
-                Ok(Some(Frame::Exit(code))) => return code,
+                Ok(Some(Frame::Exit(code))) => return Some(code),
                 Ok(Some(_)) => {}
-                Ok(None) | Err(_) => return 1,
+                Ok(None) | Err(_) => return None,
             }
         }
     };
@@ -121,8 +121,16 @@ pub async fn run(connection: &Connection, path: &str, body: Vec<u8>) -> Result<i
     };
     let code = tokio::select! {
         code = output => code,
-        () = input => 1,
+        () = input => None,
     };
     raw.restore();
-    Ok(code)
+    code.ok_or_else(|| {
+        crate::client::maybe_ran(
+            "POST",
+            Failure::failed(
+                "protocol",
+                "the shell connection ended before the shell exited",
+            ),
+        )
+    })
 }

@@ -244,7 +244,8 @@ export async function collectRun(
     throw new KumobaError("kumobad output stream ended before the command exited", {
       status: 502,
       code: "protocol",
-      retryable: true,
+      retryable: false,
+      reason: "outcome_unknown",
     });
   }
   const exitCode = exit.exitCode;

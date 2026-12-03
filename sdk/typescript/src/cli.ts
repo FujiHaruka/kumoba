@@ -425,7 +425,7 @@ async function runTerminal(
   closedPipeStatus = CUT_OFF;
   const terminal = io.terminal;
   const parser = new FrameParser();
-  return new Promise<number>((resolve) => {
+  return new Promise<number>((resolve, reject) => {
     let done = false;
     const onInput = (chunk: Buffer | string) => {
       socket.write(encodeFrame({ type: "data", data: Buffer.from(chunk) }));
@@ -437,7 +437,7 @@ async function runTerminal(
       const next = terminal.size();
       if (next) socket.write(encodeFrame({ type: "resize", rows: next.rows, cols: next.cols }));
     });
-    const finish = (code: number) => {
+    const finish = (code: number | undefined) => {
       if (done) return;
       done = true;
       terminal.input.off("data", onInput);
@@ -446,7 +446,17 @@ async function runTerminal(
       if (terminal.isTty) terminal.setRaw(false);
       terminal.release();
       socket.destroy();
-      resolve(code);
+      if (code !== undefined) resolve(code);
+      else {
+        reject(
+          new Exit(
+            1,
+            "protocol",
+            "the shell connection ended before the shell exited",
+            "outcome_unknown"
+          )
+        );
+      }
     };
     const handle = (chunk: Buffer) => {
       try {
@@ -455,12 +465,12 @@ async function runTerminal(
           else if (frame.type === "exit") finish(frame.code);
         }
       } catch {
-        finish(1);
+        finish(undefined);
       }
     };
     socket.on("data", handle);
-    socket.on("close", () => finish(1));
-    socket.on("error", () => finish(1));
+    socket.on("close", () => finish(undefined));
+    socket.on("error", () => finish(undefined));
     if (head.length > 0) handle(head);
     if (terminal.isTty) terminal.setRaw(true);
     terminal.input.on("data", onInput);

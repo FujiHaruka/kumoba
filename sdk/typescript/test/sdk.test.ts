@@ -345,6 +345,22 @@ describe("running capacity", () => {
     expect(fake.sandboxes.size).toBe(0);
   });
 
+  it("never marks a create the connection dropped after sending as retryable", async () => {
+    fake.createDrop = true;
+    const lost = await kumoba.create().catch((error: unknown) => error);
+    expect(lost).toMatchObject({
+      code: "unreachable",
+      reason: "outcome_unknown",
+      retryable: false,
+    });
+    fake.createDrop = false;
+    fake.imagesCut = true;
+    expect(await kumoba.images().catch((error: unknown) => error)).toMatchObject({
+      code: "unreachable",
+      retryable: true,
+    });
+  });
+
   it("never marks a fleet call that may have taken effect as retryable", async () => {
     for (const body of [
       { error: "host_unavailable", message: "lost", mayExist: true },
@@ -811,12 +827,16 @@ describe("run failures", () => {
     });
   });
 
-  it("reports a connection lost mid-run as unreachable and retryable", async () => {
+  it("reports a connection lost mid-run as unreachable, and not retryable since it may have run", async () => {
     fake.onExec = () => ({ stdout: "started\n", cut: "drop" });
     const sandbox = await kumoba.create();
     const seen: string[] = [];
     const lost = await failure(sandbox.run("sleep 99", { onStdout: (text) => seen.push(text) }));
-    expect(lost).toMatchObject({ code: "unreachable", retryable: true });
+    expect(lost).toMatchObject({
+      code: "unreachable",
+      reason: "outcome_unknown",
+      retryable: false,
+    });
     expect(seen).toEqual(["started\n"]);
     expect(await failure(kumoba.run("sleep 99"))).toMatchObject({ code: "unreachable" });
   });
@@ -831,8 +851,9 @@ describe("run failures", () => {
   it("rejects a run whose output ends without an exit status", async () => {
     fake.onExec = () => ({ stdout: "partial", cut: "end" });
     const sandbox = await kumoba.create();
-    expect(await failure(sandbox.run("true"))).toMatchObject({ code: "protocol" });
-    expect(await failure(kumoba.run("true"))).toMatchObject({ code: "protocol" });
+    const ended = { code: "protocol", reason: "outcome_unknown", retryable: false };
+    expect(await failure(sandbox.run("true"))).toMatchObject(ended);
+    expect(await failure(kumoba.run("true"))).toMatchObject(ended);
   });
 
   it("passes an error thrown by an output callback through unchanged", async () => {

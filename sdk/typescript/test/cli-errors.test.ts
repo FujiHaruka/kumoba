@@ -1,11 +1,12 @@
-import { readFileSync } from "node:fs";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { createServer as createHttpsServer } from "node:https";
-import type { AddressInfo, Socket } from "node:net";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { type AddressInfo, createServer as createNetServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { createSecureContext, TLSSocket } from "node:tls";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { type Io, LOCAL_HELP, main } from "../src/cli.js";
 import { type CommandSpec, missing, parseArgs, UsageError } from "../src/cli-args.js";
 import { connection } from "../src/cli-config.js";
@@ -20,7 +21,7 @@ type Case = {
   catalog?: boolean;
   bigCatalog?: boolean;
   unreachable?: boolean;
-  hangup?: boolean | "command" | "reset" | "tls";
+  hangup?: boolean | "command" | "reset" | "tls" | "tls-garbage" | "upload-reset" | "cut";
   response?: { status: number; headers?: Record<string, string>; body: unknown };
   messagePrefix?: string;
   messageSuffix?: string;
@@ -35,13 +36,21 @@ const fixture = (name: string) =>
   readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
 const catalog = JSON.parse(fixture("commands.json")) as { commands: CommandSpec[] };
 const fixtures = fileURLToPath(new URL("./fixtures", import.meta.url));
+const scratch = mkdtempSync(join(tmpdir(), "kumoba-cli-errors-"));
+const bigFile = join(scratch, "big.bin");
+writeFileSync(bigFile, Buffer.alloc(8 << 20, "x"));
 const cases = (
   JSON.parse(
-    fixture("cli-errors.json").replaceAll("<version>", VERSION).replaceAll("<fixtures>", fixtures)
+    fixture("cli-errors.json")
+      .replaceAll("<version>", VERSION)
+      .replaceAll("<fixtures>", fixtures)
+      .replaceAll("<bigfile>", bigFile)
   ) as { cases: Case[] }
 ).cases;
 
-let servers: Server[] = [];
+afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+
+let servers: { close: (done: () => void) => void }[] = [];
 
 afterEach(async () => {
   await Promise.all(
@@ -51,15 +60,35 @@ afterEach(async () => {
 });
 
 async function fakeDaemon(test: Case): Promise<string> {
+  const raw = new WeakMap<object, Socket>();
   const handler = (request: IncomingMessage, response: ServerResponse) => {
-    request.resume();
     const command = request.url !== "/v1/commands";
-    if (test.hangup === true || (command && (test.hangup === "command" || test.hangup === "tls"))) {
+    const mode = test.hangup;
+    if (command && mode === "upload-reset") {
+      request.once("data", () => (request.socket as Socket).resetAndDestroy());
+      return;
+    }
+    request.resume();
+    if (mode === true || (command && (mode === "command" || mode === "tls"))) {
       request.on("end", () => request.socket.destroy());
       return;
     }
-    if (command && test.hangup === "reset") {
+    if (command && mode === "reset") {
       request.on("end", () => (request.socket as Socket).resetAndDestroy());
+      return;
+    }
+    if (command && mode === "tls-garbage") {
+      request.on("end", () =>
+        raw.get(request.socket)?.write("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+      );
+      return;
+    }
+    if (command && mode === "cut") {
+      response.writeHead(test.response?.status ?? 503, {
+        "content-type": "application/json",
+        "content-length": "100",
+      });
+      response.write("{", () => request.socket.destroy());
       return;
     }
     if (request.url === "/v1/commands" && test.catalog !== false) {
@@ -72,16 +101,19 @@ async function fakeDaemon(test: Case): Promise<string> {
     response.writeHead(reply.status, reply.headers ?? {});
     response.end(typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body));
   };
-  const tls = test.hangup === "tls";
+  const http = createServer(handler);
+  const tls = typeof test.hangup === "string" && test.hangup.startsWith("tls");
+  const secureContext = createSecureContext({
+    cert: readFileSync(join(fixtures, "tls/server.pem")),
+    key: readFileSync(join(fixtures, "tls/server-key.pem")),
+  });
   const server = tls
-    ? createHttpsServer(
-        {
-          cert: readFileSync(join(fixtures, "tls/server.pem")),
-          key: readFileSync(join(fixtures, "tls/server-key.pem")),
-        },
-        handler
-      )
-    : createServer(handler);
+    ? createNetServer((socket) => {
+        const secure = new TLSSocket(socket, { isServer: true, secureContext });
+        raw.set(secure, socket);
+        http.emit("connection", secure);
+      })
+    : http;
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = String((server.address() as AddressInfo).port);

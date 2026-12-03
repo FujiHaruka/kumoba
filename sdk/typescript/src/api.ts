@@ -570,10 +570,14 @@ export class Api {
     signal?: AbortSignal
   ): Promise<void> {
     const response = await this.http.open({ method: "POST", path, json: request, signal });
-    for await (const line of this.lines(response, signal)) onEvent(parseEvent(line));
+    for await (const line of this.lines(response, signal, "POST")) onEvent(parseEvent(line));
   }
 
-  private async *lines(response: IncomingMessage, signal?: AbortSignal): AsyncGenerator<string> {
+  private async *lines(
+    response: IncomingMessage,
+    signal: AbortSignal | undefined,
+    method: string
+  ): AsyncGenerator<string> {
     let pending = "";
     const decoder = new TextDecoder();
     try {
@@ -595,7 +599,7 @@ export class Api {
         }
       }
     } catch (cause) {
-      throw this.http.failure(cause, signal, "lost");
+      throw this.http.lostAfter(cause, signal, method);
     }
   }
 
@@ -612,7 +616,7 @@ export class Api {
       body,
       signal,
     });
-    await this.http.body(response, signal);
+    await this.http.body(response, signal, "PUT");
   }
 
   async download(

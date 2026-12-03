@@ -229,12 +229,11 @@ function safeJson(text: string): unknown {
   }
 }
 
-function tracked(outgoing: ClientRequest): (cause: NodeJS.ErrnoException) => boolean {
+const REFUSED_BY_TLS =
+  /^ERR_SSL_(?:SSLV3|TLSV1|TLSV13)_ALERT_(?:BAD_CERTIFICATE|UNSUPPORTED_CERTIFICATE|CERTIFICATE_REVOKED|CERTIFICATE_EXPIRED|CERTIFICATE_UNKNOWN|UNKNOWN_CA|ACCESS_DENIED|CERTIFICATE_REQUIRED|HANDSHAKE_FAILURE)$/;
+
+function connection(outgoing: ClientRequest): () => boolean {
   let connected = false;
-  let sent = false;
-  outgoing.on("finish", () => {
-    sent = true;
-  });
   outgoing.on("socket", (socket) => {
     if (!socket.connecting) connected = true;
     else {
@@ -243,9 +242,10 @@ function tracked(outgoing: ClientRequest): (cause: NodeJS.ErrnoException) => boo
       });
     }
   });
-  return (cause) =>
-    connected && !(outgoing.reusedSocket && !sent) && !(cause.code ?? "").startsWith("ERR_SSL_");
+  return () => connected;
 }
+
+type Stage = "send" | "reply";
 
 export class Http {
   readonly endpoint: Endpoint;
@@ -255,7 +255,7 @@ export class Http {
     url: string,
     private readonly token: string,
     private readonly tls: TlsOptions = {},
-    private readonly reportsLostRequests = false
+    private readonly forCli = false
   ) {
     this.endpoint = parseEndpoint(url);
     this.display = shownUrl(url);
@@ -270,10 +270,11 @@ export class Http {
 
   private request(options: RequestOptions): ClientRequest {
     const endpoint = this.endpoint;
+    const fresh = this.forCli ? { agent: false } : {};
     if ("socketPath" in endpoint) {
-      return httpRequest({ ...options, socketPath: endpoint.socketPath });
+      return httpRequest({ ...options, ...fresh, socketPath: endpoint.socketPath });
     }
-    const target = { ...options, host: endpoint.host, port: endpoint.port };
+    const target = { ...options, ...fresh, host: endpoint.host, port: endpoint.port };
     if (!endpoint.secure) return httpRequest(target);
     const { ca, cert, key } = this.tls;
     return httpsRequest({
@@ -282,6 +283,19 @@ export class Http {
       ...(cert === undefined ? {} : { cert }),
       ...(key === undefined ? {} : { key }),
     });
+  }
+
+  private sendFailure(
+    cause: unknown,
+    connected: boolean,
+    method: string,
+    signal: AbortSignal | undefined
+  ): KumobaError {
+    if (signal?.aborted) return abortedError(signal);
+    if (cause instanceof KumobaError) return cause;
+    const code = (cause as NodeJS.ErrnoException | undefined)?.code ?? "";
+    if (connected && !REFUSED_BY_TLS.test(code)) return this.lost(cause, method, "send");
+    return wrapTransportError(cause, this.display);
   }
 
   async open(init: HttpInit): Promise<IncomingMessage> {
@@ -300,23 +314,18 @@ export class Http {
     };
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
       const outgoing = this.request(options);
-      const reached = tracked(outgoing);
+      const connected = connection(outgoing);
+      const fail = (cause: unknown) =>
+        reject(this.sendFailure(cause, connected(), init.method, init.signal));
       outgoing.on("response", resolve);
-      outgoing.on("error", (cause: NodeJS.ErrnoException) => {
-        const hungUp = this.reportsLostRequests && reached(cause) && !init.signal?.aborted;
-        reject(hungUp ? this.lost(cause, init.method) : this.failure(cause, init.signal));
-      });
-      if (init.body) {
-        pipeline(Readable.from(init.body), outgoing).catch((cause: unknown) => {
-          reject(init.signal?.aborted ? abortedError(init.signal) : cause);
-        });
-      } else {
-        outgoing.end(payload);
-      }
+      outgoing.on("error", fail);
+      if (init.body) pipeline(Readable.from(init.body), outgoing).catch(fail);
+      else outgoing.end(payload);
     });
     const status = response.statusCode ?? 500;
     if (status < 400) return response;
-    throw responseError(status, await this.body(response, init.signal), response.headers);
+    const body = await this.body(response, init.signal, init.method);
+    throw responseError(status, body, response.headers);
   }
 
   failure(cause: unknown, signal: AbortSignal | undefined, stage: "connect" | "lost" = "connect") {
@@ -325,18 +334,38 @@ export class Http {
     return wrapTransportError(cause, this.display, stage);
   }
 
-  private lost(cause: unknown, method: string): KumobaError {
+  lostAfter(cause: unknown, signal: AbortSignal | undefined, method: string): KumobaError {
+    if (signal?.aborted) return abortedError(signal);
+    if (cause instanceof KumobaError) return cause;
+    return this.lost(cause, method, "reply");
+  }
+
+  private lost(cause: unknown, method: string, stage: Stage): KumobaError {
     const safe = method === "GET";
-    return new KumobaError(
-      `kumobad at ${this.display} closed the connection after it received the request`,
-      {
+    const unknown = safe ? {} : { reason: "outcome_unknown" };
+    if (this.forCli) {
+      const detail = (cause instanceof Error ? cause.message : String(cause)).trim();
+      const message =
+        stage === "send"
+          ? `kumobad at ${this.display} closed the connection after it received the request`
+          : `reading the kumobad response failed: ${detail}`;
+      return new KumobaError(message, {
         status: 502,
         code: "protocol",
         retryable: safe,
-        ...(safe ? {} : { reason: "outcome_unknown" }),
+        ...unknown,
         cause,
-      }
-    );
+      });
+    }
+    const error = wrapTransportError(cause, this.display, stage === "send" ? "connect" : "lost");
+    if (safe) return error;
+    return new KumobaError(error.message, {
+      status: error.status,
+      code: error.code,
+      retryable: false,
+      ...unknown,
+      cause,
+    });
   }
 
   async upgrade(
@@ -357,25 +386,24 @@ export class Http {
           upgrade: protocol,
         },
       });
-      const reached = tracked(outgoing);
+      const connected = connection(outgoing);
       outgoing.on("upgrade", (_response, socket, head) => resolve({ socket, head }));
       outgoing.on("response", (response) => {
-        this.body(response).then(
+        this.body(response, undefined, "POST").then(
           (body) => reject(responseError(response.statusCode ?? 500, body, response.headers)),
           reject
         );
       });
-      outgoing.on("error", (cause: NodeJS.ErrnoException) => {
-        const hungUp = this.reportsLostRequests && reached(cause);
-        reject(hungUp ? this.lost(cause, "POST") : wrapTransportError(cause, this.display));
-      });
+      outgoing.on("error", (cause) =>
+        reject(this.sendFailure(cause, connected(), "POST", undefined))
+      );
       outgoing.end(payload);
     });
   }
 
   async json<T>(schema: z.ZodType<T>, init: HttpInit): Promise<T> {
     const response = await this.open(init);
-    const text = (await this.body(response, init.signal)).toString("utf8");
+    const text = (await this.body(response, init.signal, init.method)).toString("utf8");
     const result = schema.safeParse(safeJson(text));
     if (!result.success) {
       throw new KumobaError(`kumobad returned an unexpected ${init.method} ${init.path} response`, {
@@ -387,11 +415,11 @@ export class Http {
     return result.data;
   }
 
-  async body(response: IncomingMessage, signal?: AbortSignal): Promise<Buffer> {
+  async body(response: IncomingMessage, signal?: AbortSignal, method = "GET"): Promise<Buffer> {
     try {
       return await readBody(response);
     } catch (cause) {
-      throw this.failure(cause, signal, "lost");
+      throw this.lostAfter(cause, signal, method);
     }
   }
 }

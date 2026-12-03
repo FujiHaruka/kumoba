@@ -1227,6 +1227,106 @@
         "message": "cannot read KUMOBA_CA_FILE <fixtures>/tls/truncated-ca.pem: a PEM block has no END line",
         "hint": "fix the setting the message names; `kumoba help` lists the variables"
       }
+    },
+    {
+      "name": "a reset in the middle of an upload may have written part of the file",
+      "args": ["write-file", "sbx-1", "--path", "/x", "content=@<bigfile>"],
+      "hangup": "upload-reset",
+      "messagePrefix": "kumobad at http://127.0.0.1:",
+      "messageSuffix": " closed the connection after it received the request",
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "reason": "outcome_unknown",
+        "hint": "the command may have run; check its effect before running it again"
+      }
+    },
+    {
+      "name": "an error reply whose body breaks off after a start may have run it",
+      "args": ["start", "sbx-1"],
+      "hangup": "cut",
+      "response": {
+        "status": 503,
+        "body": ""
+      },
+      "messagePrefix": "reading the kumobad response failed: ",
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "reason": "outcome_unknown",
+        "hint": "the command may have run; check its effect before running it again"
+      }
+    },
+    {
+      "name": "an error reply whose body breaks off after a read is safe to retry",
+      "args": ["get", "sbx-1"],
+      "hangup": "cut",
+      "response": {
+        "status": 503,
+        "body": ""
+      },
+      "messagePrefix": "reading the kumobad response failed: ",
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "hint": "retry; `kumoba version` shows whether this CLI and the daemon differ"
+      }
+    },
+    {
+      "name": "a TLS error that is not a certificate refusal after a start may have run it",
+      "args": ["start", "sbx-1"],
+      "hangup": "tls-garbage",
+      "env": {
+        "KUMOBA_CA_FILE": "<fixtures>/tls/ca.pem"
+      },
+      "messagePrefix": "kumobad at https://localhost:",
+      "messageSuffix": " closed the connection after it received the request",
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "reason": "outcome_unknown",
+        "hint": "the command may have run; check its effect before running it again"
+      }
+    },
+    {
+      "name": "a reset after a read is safe to retry",
+      "args": ["get", "sbx-1"],
+      "hangup": "reset",
+      "messagePrefix": "kumobad at http://127.0.0.1:",
+      "messageSuffix": " closed the connection after it received the request",
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "hint": "retry; `kumoba version` shows whether this CLI and the daemon differ"
+      }
+    },
+    {
+      "name": "a CA file whose first block has no END line before the next BEGIN holds no certificate",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://localhost:7788",
+        "KUMOBA_CA_FILE": "<fixtures>/tls/begin-without-end.pem"
+      },
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_CA_FILE holds no PEM certificate",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "a malformed BEGIN line is refused",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://localhost:7788",
+        "KUMOBA_CA_FILE": "<fixtures>/tls/malformed-begin.pem"
+      },
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "cannot read KUMOBA_CA_FILE <fixtures>/tls/malformed-begin.pem: a PEM block has a malformed BEGIN line",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
     }
   ]
 }

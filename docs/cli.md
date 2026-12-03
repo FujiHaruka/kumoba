@@ -112,6 +112,8 @@ hint: start it with `kumoba start sbx-1`
 
 A message of several lines, such as a boot failure that quotes the worker's log, keeps `[<code>]` on its first line and indents the rest by two spaces, so the `hint:` line is always the last unindented one.
 
+Both CLIs open a fresh connection for every request. Once it is connected (after the TLS handshake), the command may have reached kumobad, so any failure from then on, such as a reset, a close, a TLS error, a reply or an error reply that breaks off, a stream or a shell that ends before the command exits, or a reply that is not JSON, is `protocol`, exit 1, with the reason `outcome_unknown` unless the command only reads. Only a failure before that point, or a TLS refusal of the client certificate, is `unreachable`, exit 3.
+
 With `--json` anywhere before `--`, the error is one JSON object on stderr instead, so a script or an agent can branch on `code` and `reason` and run the hint. `reason` is there when one code covers several cases, and `status` when kumobad answered; fields without a value are left out:
 
 ```

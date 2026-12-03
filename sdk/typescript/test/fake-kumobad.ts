@@ -100,6 +100,7 @@ export type FakeKumobad = {
   downloadCut: { bytes: number; finish: "end" | "abort" | "hang" } | undefined;
   downloadsClosed: number;
   imagesCut: boolean;
+  shellDrop: boolean;
   watchLinks: boolean;
   desktop: "linux" | "linux-vnc-only" | "macos";
   desktopRequests: unknown[];
@@ -110,6 +111,7 @@ export type FakeKumobad = {
   maxRunningSource: unknown;
   capacityExtra: Record<string, unknown>;
   createRefusal: { status: number; body: unknown } | undefined;
+  createDrop: boolean;
   pruneQueries: string[];
   pruneReply: unknown;
   pruneStatus: number;
@@ -207,6 +209,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     downloadCut: undefined,
     downloadsClosed: 0,
     imagesCut: false,
+    shellDrop: false,
     watchLinks: false,
     desktop: "linux",
     desktopRequests: [],
@@ -217,6 +220,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     maxRunningSource: undefined,
     capacityExtra: {},
     createRefusal: undefined,
+    createDrop: false,
     pruneQueries: [],
     pruneReply: { dryRun: false, sandboxes: [], freedBytes: 0 },
     pruneStatus: 200,
@@ -448,6 +452,10 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         }
         if (fake.createRefusal) {
           send(response, fake.createRefusal.status, fake.createRefusal.body);
+          return;
+        }
+        if (fake.createDrop) {
+          response.socket?.destroy();
           return;
         }
         counter += 1;
@@ -747,7 +755,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
             encodeFrame({ type: "data", data: Buffer.from(frame.data.toString().toUpperCase()) })
           );
         } else if (frame.type === "eof") {
-          socket.end(encodeFrame({ type: "exit", code: 3 }));
+          if (fake.shellDrop) socket.destroy();
+          else socket.end(encodeFrame({ type: "exit", code: 3 }));
         }
       }
     };

@@ -529,10 +529,7 @@ async fn invoke(
         Some("events") => stream_events(response).await,
         Some("bytes") => save_bytes(response, parsed.output.as_deref()).await,
         _ => {
-            let unknown = |failure: Failure| Failure {
-                reason: (method != "GET").then(|| "outcome_unknown".to_string()),
-                ..failure
-            };
+            let unknown = |failure: Failure| client::maybe_ran(method, failure);
             let bytes = client::read_all(response, usize::MAX)
                 .await
                 .map_err(unknown)?;
@@ -678,10 +675,10 @@ async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Resu
     let mut stderr = std::io::stderr();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| {
-            outcome_unknown(Failure::failed(
-                "protocol",
-                format!("output stream broke: {error}"),
-            ))
+            client::maybe_ran(
+                "POST",
+                Failure::failed("protocol", format!("output stream broke: {error}")),
+            )
         })?;
         let Ok(data) = frame.into_data() else {
             continue;
@@ -731,17 +728,10 @@ async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Resu
             }
         }
     }
-    Err(outcome_unknown(Failure::failed(
-        "protocol",
-        "output stream ended before the command exited",
-    )))
-}
-
-fn outcome_unknown(failure: Failure) -> Failure {
-    Failure {
-        reason: Some("outcome_unknown".into()),
-        ..failure
-    }
+    Err(client::maybe_ran(
+        "POST",
+        Failure::failed("protocol", "output stream ended before the command exited"),
+    ))
 }
 
 #[cfg(test)]
@@ -763,7 +753,10 @@ mod tests {
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
     }
 
-    async fn read_request(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<String> {
+    async fn read_request(
+        stream: &mut (impl tokio::io::AsyncRead + Unpin),
+        whole: bool,
+    ) -> Option<String> {
         use tokio::io::AsyncReadExt;
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -778,6 +771,11 @@ mod tests {
             }
         };
         let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+        let path = head.split_whitespace().nth(1).map(str::to_string);
+        if !whole && path.as_deref() != Some("/v1/commands") {
+            let _ = stream.read(&mut chunk).await;
+            return path;
+        }
         let length: usize = head
             .lines()
             .find_map(|line| {
@@ -794,7 +792,7 @@ mod tests {
             }
             buffer.extend_from_slice(&chunk[..count]);
         }
-        head.split_whitespace().nth(1).map(str::to_string)
+        path
     }
 
     async fn serve_catalog(stream: &mut (impl tokio::io::AsyncWrite + Unpin), catalog: &Value) {
@@ -810,10 +808,12 @@ mod tests {
         let _ = stream.shutdown().await;
     }
 
-    async fn breaking_daemon(catalog: Value, tls: bool) -> u16 {
+    async fn breaking_daemon(catalog: Value, case: Value) -> u16 {
+        use tokio::io::AsyncWriteExt;
+        let mode = case["hangup"].as_str().unwrap_or("").to_string();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let acceptor = tls.then(|| {
+        let acceptor = mode.starts_with("tls").then(|| {
             use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
             let certs = CertificateDer::pem_file_iter(fixtures().join("tls/server.pem"))
                 .unwrap()
@@ -834,18 +834,36 @@ mod tests {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let catalog = catalog.clone();
                 let acceptor = acceptor.clone();
+                let case = case.clone();
+                let mode = mode.clone();
                 tokio::spawn(async move {
                     if let Some(acceptor) = acceptor {
                         let Ok(mut stream) = acceptor.accept(stream).await else {
                             return;
                         };
-                        if read_request(&mut stream).await.as_deref() == Some("/v1/commands") {
+                        if read_request(&mut stream, true).await.as_deref() == Some("/v1/commands")
+                        {
                             serve_catalog(&mut stream, &catalog).await;
+                        } else if mode == "tls-garbage" {
+                            let _ = stream
+                                .get_mut()
+                                .0
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                                .await;
                         }
                         return;
                     }
-                    if read_request(&mut stream).await.as_deref() == Some("/v1/commands") {
+                    let whole = mode != "upload-reset";
+                    if read_request(&mut stream, whole).await.as_deref() == Some("/v1/commands") {
                         serve_catalog(&mut stream, &catalog).await;
+                        return;
+                    }
+                    if mode == "cut" {
+                        let status = case["response"]["status"].as_u64().unwrap_or(503);
+                        let head = format!(
+                            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{{"
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
                         return;
                     }
                     let _ = stream.set_zero_linger();
@@ -858,8 +876,11 @@ mod tests {
     async fn fake_daemon(catalog: Value, case: Value) -> u16 {
         use http_body_util::{BodyExt, Full};
         use hyper::body::Bytes;
-        if case["hangup"] == "reset" || case["hangup"] == "tls" {
-            return breaking_daemon(catalog, case["hangup"] == "tls").await;
+        if ["reset", "tls", "tls-garbage", "upload-reset", "cut"]
+            .iter()
+            .any(|mode| case["hangup"] == *mode)
+        {
+            return breaking_daemon(catalog, case).await;
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -933,7 +954,10 @@ mod tests {
         let url = if case["unreachable"] == true {
             "unix:///nonexistent/kumobad.sock".to_string()
         } else {
-            let scheme = if case["hangup"] == "tls" {
+            let scheme = if case["hangup"]
+                .as_str()
+                .is_some_and(|mode| mode.starts_with("tls"))
+            {
                 "https://localhost"
             } else {
                 "http://127.0.0.1"
@@ -961,17 +985,21 @@ mod tests {
         }
     }
 
-    fn versioned(value: &Value) -> Value {
+    fn versioned(value: &Value, big: &std::path::Path) -> Value {
         match value {
             Value::String(text) => Value::String(
                 text.replace("<version>", errors::VERSION)
-                    .replace("<fixtures>", &fixtures().display().to_string()),
+                    .replace("<fixtures>", &fixtures().display().to_string())
+                    .replace("<bigfile>", &big.display().to_string()),
             ),
             Value::Object(map) => Value::Object(
                 map.iter()
-                    .map(|(key, value)| (key.clone(), versioned(value)))
+                    .map(|(key, value)| (key.clone(), versioned(value, big)))
                     .collect(),
             ),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| versioned(item, big)).collect())
+            }
             other => other.clone(),
         }
     }
@@ -980,8 +1008,10 @@ mod tests {
     async fn errors_match_the_shared_fixture() {
         let cases: Value = serde_json::from_str(&read_fixture("cli-errors.json")).unwrap();
         let catalog: Value = serde_json::from_str(&read_fixture("commands.json")).unwrap();
+        let big = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(big.path(), vec![b'x'; 8 << 20]).unwrap();
         for case in cases["cases"].as_array().unwrap() {
-            let case = &versioned(case);
+            let case = &versioned(case, big.path());
             let name = case["name"].as_str().unwrap();
             let args: Vec<String> = case["args"]
                 .as_array()

@@ -248,17 +248,17 @@ impl Connection {
     }
 
     fn closed(&self, method: &str, error: &hyper::Error) -> Failure {
-        if rustls_error(error).is_none() {
-            return Failure {
-                reason: (method != "GET").then(|| "outcome_unknown".to_string()),
-                ..Failure::failed(
+        if !crate::dial::refused_by_tls(error) {
+            return maybe_ran(
+                method,
+                Failure::failed(
                     "protocol",
                     format!(
                         "kumobad at {} closed the connection after it received the request",
                         self.display
                     ),
-                )
-            };
+                ),
+            );
         }
         let mut reason = error.to_string();
         let mut source = std::error::Error::source(error);
@@ -348,12 +348,9 @@ impl Connection {
         }
         let status = response.status().as_u16();
         let retry_after = retry_after(response.headers());
-        let bytes = response
-            .into_body()
-            .collect()
+        let bytes = read_all(response, usize::MAX)
             .await
-            .map(http_body_util::Collected::to_bytes)
-            .unwrap_or_default();
+            .map_err(|failure| maybe_ran(method, failure))?;
         Err(Failure::rejected(status, retry_after, &bytes))
     }
 }
@@ -564,13 +561,25 @@ impl Connection {
             .map_err(|error| self.closed("POST", &error))?;
         if response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
             return hyper::upgrade::on(response).await.map_err(|error| {
-                Failure::failed("protocol", format!("the shell connection failed: {error}"))
+                maybe_ran(
+                    "POST",
+                    Failure::failed("protocol", format!("the shell connection failed: {error}")),
+                )
             });
         }
         let status = response.status().as_u16();
         let retry_after = retry_after(response.headers());
-        let bytes = read_all(response, usize::MAX).await.unwrap_or_default();
+        let bytes = read_all(response, usize::MAX)
+            .await
+            .map_err(|failure| maybe_ran("POST", failure))?;
         Err(Failure::rejected(status, retry_after, &bytes))
+    }
+}
+
+pub fn maybe_ran(method: &str, failure: Failure) -> Failure {
+    Failure {
+        reason: (method != "GET").then(|| "outcome_unknown".to_string()),
+        ..failure
     }
 }
 
