@@ -304,3 +304,54 @@ async fn a_full_disk_does_not_stop_the_runtime_from_opening() {
     runtime.collect_bases().unwrap();
     assert!(!bases.join("orphan.raw").exists());
 }
+
+#[tokio::test]
+async fn a_layer_keeps_its_base_when_the_image_is_rewritten_in_place() {
+    let host = host();
+    let runtime = open_runtime(&host, Some(DiskMode::Layer)).await;
+    let mut first = runtime
+        .create(SandboxConfig::new(&host.image))
+        .await
+        .unwrap();
+    let one = sandbox_dir(&host, first.id());
+    let read_at = |path: &Path, offset: u64, length: usize| {
+        let mut bytes = vec![0u8; length];
+        std::fs::File::open(path)
+            .unwrap()
+            .read_exact_at(&mut bytes, offset)
+            .unwrap();
+        bytes
+    };
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&host.image)
+        .unwrap()
+        .write_all_at(b"image again", 0)
+        .unwrap();
+    let mut second = runtime
+        .create(SandboxConfig::new(&host.image))
+        .await
+        .unwrap();
+    let two = sandbox_dir(&host, second.id());
+    runtime.collect_bases().unwrap();
+    let kept = std::fs::metadata(one.join("base.raw")).unwrap();
+    assert_ne!(
+        kept.ino(),
+        std::fs::metadata(two.join("base.raw")).unwrap().ino()
+    );
+    assert_eq!(
+        kept.nlink(),
+        1,
+        "only the older sandbox still holds its base"
+    );
+    assert_eq!(read_at(&one.join("base.raw"), 0, 11), b"image start");
+    assert_eq!(read_at(&two.join("base.raw"), 0, 11), b"image again");
+    assert_eq!(
+        read_at(&one.join("base.raw"), IMAGE_SIZE / 2, 12),
+        b"image middle"
+    );
+    assert_eq!(names(&host.state.join("bases")).len(), 3);
+    first.delete().await.unwrap();
+    assert_eq!(read_at(&two.join("base.raw"), 0, 11), b"image again");
+    second.delete().await.unwrap();
+}
