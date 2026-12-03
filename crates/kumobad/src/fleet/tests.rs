@@ -2545,42 +2545,75 @@ impl Gate {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_whose_tls_handshake_never_finished_never_left_the_fleet() {
-    let authority = crate::tls::testing::Authority::new("kumoba host CA");
-    let host = TlsHost::new(&authority, false).await;
-    let target: std::net::SocketAddr = host.url.trim_start_matches("https://").parse().unwrap();
-    let gate = Gate::new(target).await;
-    let mut entry = host.new_host(Credentials {
-        fingerprint: Some(host.fingerprint()),
-        ..Credentials::default()
-    });
-    entry.url = format!("https://127.0.0.1:{}", gate.port);
-    let fleet = TestFleet::new(&[entry]).await;
-    let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
-    gate.stall.store(true, std::sync::atomic::Ordering::SeqCst);
-    let id = format!("{}.sbx-1", host.id);
-    let starting = tokio::spawn(async move {
-        let request = Request::post(format!("/v1/sandboxes/{id}/start"))
-            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
-            .body(Full::new(Bytes::new()))
+    for (path, body) in [
+        ("/v1/sandboxes/<id>/start", ""),
+        ("/v1/sandboxes", STOPPED),
+        ("/v1/sandboxes/import", "{}"),
+    ] {
+        let authority = crate::tls::testing::Authority::new("kumoba host CA");
+        let host = TlsHost::new(&authority, false).await;
+        let target: std::net::SocketAddr = host.url.trim_start_matches("https://").parse().unwrap();
+        let gate = Gate::new(target).await;
+        let mut entry = host.new_host(Credentials {
+            fingerprint: Some(host.fingerprint()),
+            ..Credentials::default()
+        });
+        entry.url = format!("https://127.0.0.1:{}", gate.port);
+        let fleet = TestFleet::new(&[entry]).await;
+        let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
+        gate.stall.store(true, std::sync::atomic::Ordering::SeqCst);
+        let path = path.replace("<id>", &format!("{}.sbx-1", host.id));
+        let calling = tokio::spawn(async move {
+            let request = Request::post(path)
+                .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+                .header("content-length", body.len())
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            reply(&mut sender, request).await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fleet.poll().await;
+        fleet.poll().await;
+        let (status, _, answer) = tokio::time::timeout(Duration::from_secs(3), calling)
+            .await
+            .expect("the call kept waiting on a stalled handshake")
             .unwrap();
-        reply(&mut sender, request).await
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    fleet.poll().await;
-    fleet.poll().await;
-    let (status, _, body) = tokio::time::timeout(Duration::from_secs(3), starting)
-        .await
-        .expect("the start kept waiting on a stalled handshake")
-        .unwrap();
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (503, Some("host_unavailable")),
-        "{body}"
-    );
-    assert!(
-        body.get("reason").is_none(),
-        "it never reached the host: {body}"
-    );
+        assert_eq!(
+            (status, answer["error"].as_str()),
+            (503, Some("host_unavailable")),
+            "{body}: {answer}"
+        );
+        assert!(
+            answer.get("reason").is_none() && answer.get("mayExist").is_none(),
+            "{body}: it never reached the host: {answer}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_or_import_answered_with_something_other_than_json_may_exist() {
+    for (on, body) in [("/v1/sandboxes", STOPPED), ("/v1/sandboxes/import", "{}")] {
+        let garbled = RawHost::new("garbled", Misbehave::NotJson, on).await;
+        let mut fleet = TestFleet::new(&[garbled.new_host("garbled")]).await;
+        let (status, _, answer) = fleet
+            .call("POST", on, serde_json::from_str(body).unwrap())
+            .await;
+        assert_eq!(
+            (
+                status,
+                answer["error"].as_str(),
+                answer["reason"].as_str(),
+                &answer["mayExist"]
+            ),
+            (
+                503,
+                Some("host_unavailable"),
+                Some("may_exist"),
+                &json!(true)
+            ),
+            "{on}: {answer}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

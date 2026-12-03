@@ -269,9 +269,9 @@ async fn try_host(
 
 fn may_exist(error: ApiError) -> Response<Body> {
     crate::http::json_response(
-        error.status(),
+        503,
         serde_json::json!({
-            "error": error.code(),
+            "error": "host_unavailable",
             "reason": "may_exist",
             "message": format!("{error}; the sandbox may exist on that host, so look for it there before trying again"),
             "mayExist": true,
