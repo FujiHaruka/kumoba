@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { copyFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type DefaultTheme, defineConfigWithTheme, type HeadConfig } from "vitepress";
@@ -11,6 +12,14 @@ const fullVersion = version[1];
 const repo = "https://github.com/Parassharmaa/kumoba";
 const site = "https://kumoba.dev";
 const ogImage = `${site}/og.png`;
+
+function fullGitHistory(): boolean {
+  try {
+    return execFileSync("git", ["rev-parse", "--is-shallow-repository"], { encoding: "utf8" }).trim() === "false";
+  } catch {
+    return false;
+  }
+}
 
 function pagePath(relativePath: string): string {
   return relativePath.replace(/(^|\/)index\.md$/, "$1").replace(/\.md$/, "").replace(/\/$/, "");
@@ -42,7 +51,7 @@ export default defineConfigWithTheme<DefaultTheme.Config & { release: string }>(
   description: "Fast sandboxes for AI agents: real VMs that boot in under a second",
   base: "/",
   cleanUrls: true,
-  lastUpdated: true,
+  lastUpdated: fullGitHistory(),
   metaChunk: true,
   head: [
     ["link", { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" }],
