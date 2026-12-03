@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/kumoba", "crates/kumoba-guest", "crates/kumoba-protocol", "crates/kumoba-view", "crates/kumoba-view-codec", "crates/kumoba-view-wasm", "crates/kumobad"]
 
 [workspace.package]
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -25,7 +25,7 @@ fs2 = "0.4"
 ring = "0.17"
 libloading = "0.9"
 tempfile = "3"
-kumoba-protocol = { version = "0.15.0", path = "crates/kumoba-protocol" }
+kumoba-protocol = { version = "0.16.0", path = "crates/kumoba-protocol" }
 zeroize = "1"
 bytes = "1"
 http-body-util = "0.1"

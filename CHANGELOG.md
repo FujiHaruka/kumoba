@@ -4,6 +4,8 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-03
+
 ### Changed
 
 - On a Mac, a new sandbox's disk is a copy-on-write layer over the shared copy of its image (`diskMode` `layer`), as on ext4, instead of an APFS clone. On APFS the first write into a fresh clone of the `default` image as unpacked until now (4.7 GB on disk, see Fixed) and freeing a clone the guest wrote to took about 0.2 s each and ran one at a time across the volume. On an M3 Pro with the `default` image, `kumoba run -- true` now takes about 0.3 s instead of 0.76 s, a delete about 50 ms instead of 280 ms, and ten `kumoba run` at once finish in about 1 s, as with the 5 MB `test` image, instead of 6.6 s. Guest disk reads and writes are as fast or faster, and the shared copy is still an APFS clone of the image, so it takes no space of its own. Sandboxes created by an earlier kumobad keep their clones and work as before, and kumobad 0.15 starts the new layer sandboxes too, so going back to it needs nothing. On a Mac whose state directory is not on APFS, `auto` now picks layers too instead of a full copy for every sandbox. `KUMOBAD_DISK_MODE=copy` still makes full copies. Linux is unchanged.
@@ -428,7 +430,8 @@ The first release with these changes; the v0.6.4 tag was never published.
 - `scripts/install.sh`: one-line install of the daemon, worker and a prebuilt `default` or `test` image, verified against the release checksums.
 - Releases ship the four crates, the npm package, host tarballs for Linux x86_64, Linux arm64 and macOS arm64, and prebuilt guest images for both architectures. Every release is installed and booted before it is published.
 
-[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/Parassharmaa/kumoba/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/Parassharmaa/kumoba/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/Parassharmaa/kumoba/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/Parassharmaa/kumoba/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/Parassharmaa/kumoba/compare/v0.12.0...v0.13.0
