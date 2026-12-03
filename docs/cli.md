@@ -96,9 +96,9 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 | --- | --- |
 | The guest's own | `run` and `exec` exit with the command's exit code, 124 when it timed out; `shell` with the shell's |
 | 0 | Success |
-| 1 | The daemon rejected the request: unknown sandbox, bad state, invalid value. Also `--open` when the browser opener cannot start |
+| 1 | The daemon rejected the request: unknown sandbox, bad state, invalid value. Also a reply that broke off, or a connection kumobad closed after it took the command (`protocol`, with `reason` `outcome_unknown` unless the command only reads), and `--open` when the browser opener cannot start |
 | 2 | Usage error: unknown command or option, missing argument, wrong type. Also a bad connection setting (`KUMOBA_URL`, a TLS variable or file), and an `-o FILE` that cannot be written |
-| 3 | The daemon cannot be reached or closed the connection before it answered, there is no token yet, or the daemon is too old to describe its commands |
+| 3 | The daemon cannot be reached or closed the connection before it served its command list, so no command was sent; there is no token yet; or the daemon is too old to describe its commands |
 
 ## Errors
 
@@ -119,7 +119,15 @@ $ kumoba get sbx-404 --json
 {"error":{"code":"not_found","reason":"sandbox_not_found","message":"sandbox sbx-404 not found","hint":"`kumoba list` shows the sandboxes on this daemon","status":404}}
 ```
 
-An unknown command or argument names the closest match: `kumoba sandbox list` suggests `kumoba list`, `memory=2048` suggests `memory-mib=2048`, and `kumoba create default` suggests `image=default`. A program given to `exec` or `run` without `--`, as in `kumoba exec sbx-1 ls -la`, suggests `kumoba exec sbx-1 -- ls ...`. Errors and suggestions never repeat a value that may hold a credential: a value for `secrets` or `env` shows as `secrets=...` or `env=...`, an `--args` value and whatever follows the program as `...`, and JSON for them that does not parse is reported as `not valid JSON` without quoting it. `--json`, `-q`, `-o FILE` (or `--output=FILE`) and `--open` work before the command name too.
+An unknown command or argument names the closest match: `kumoba sandbox list` suggests `kumoba list`, `memory=2048` suggests `memory-mib=2048`, and `kumoba create default` suggests `image=default`. A program given to `exec` or `run` without `--`, as in `kumoba exec sbx-1 ls -la`, suggests `kumoba exec sbx-1 -- ls ...`. Errors and suggestions never repeat a value that may hold a credential:
+
+- A value is repeated only when it is a plain word (letters, digits and `_./:-`, at most 64 characters) and not for `secrets` or `env`, however their names are spelled (`Env=`, `--env-`). Anything else shows as `...`, as in `env=...` or `kumoba exec sbx-1 -- ...`, or is described without its text, as in `unexpected positional value`.
+- In the `--` suggestion, every value given before the program shows as `...`, and so do the program's own arguments.
+- JSON that does not parse is reported as `<name>: not valid JSON`, for every argument and for `--args`, with no quote of it.
+- A bare value for a list of objects, as in `secrets=...` without `[`, is refused before anything is sent.
+- A URL in a message shows only its scheme, host and port, never a user name, password, path or query.
+
+The native and the npm CLI print the same message, code, hint and exit status. Only the text that the operating system, the runtime or the TLS library adds after a colon can differ: why a socket or file could not be reached, read or written, why a reply or the command list could not be read, and why TLS refused a certificate and key for a reason other than the ones kumoba checks itself (a file with no PEM item or bad base64 in one, an encrypted key, a key that does not match its certificate). `--json`, `-q`, `-o FILE` (or `--output=FILE`) and `--open` work before the command name too.
 
 `kumoba help errors` prints this table offline, for the installed version:
 
@@ -153,10 +161,12 @@ An unknown command or argument names the closest match: `kumoba sandbox list` su
 | `upgrade_required` | This CLI and the daemon do not speak the same version of the call | `kumoba version` shows both versions; upgrade the older one |
 | `bad_gateway` | The app or live view in the sandbox could not be reached | Retry once the app in the sandbox answers |
 | `gateway_timeout` | The app in the sandbox sent no response in time | Retry once the app in the sandbox answers |
+| `host_unavailable` (`may_exist`) | From a fleet: the host took the create, but its answer was lost, so the sandbox may exist on that host | Look for it with `kumoba list`, by its labels if it has any, before you try again |
 | `host_unavailable` | From a fleet: the sandbox's host, or every host that could take it, is unavailable | Retry later |
 | `unavailable` | kumobad is shutting down | Retry once it is back; `kumobad` starts it |
 | `internal` (`outcome_unknown`) | kumobad lost track of the call partway, so it may or may not have taken effect, as when the sandbox's worker ends during a command | The command may have run; check its effect before running it again |
 | `internal` | kumobad failed | Retry; the daemon's log has the details |
+| `protocol` (`outcome_unknown`) | kumobad took the request, then the connection or its reply broke, so the call may or may not have taken effect | The command may have run; check its effect before running it again |
 | `protocol` | The daemon's reply was cut short or could not be read | Retry; `kumoba version` shows whether this CLI and the daemon differ |
 | `daemon_error` | The daemon answered with an error that has no code | `kumoba version` shows whether this CLI and the daemon differ |
 | `no_preview_url` | `--open` got no browser link, since the daemon has no preview listener | Start kumobad with `KUMOBAD_PREVIEW_LISTEN` or `KUMOBAD_PREVIEW_URL` set |

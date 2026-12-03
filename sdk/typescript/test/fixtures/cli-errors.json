@@ -639,6 +639,338 @@
         "message": "--args: not valid JSON",
         "hint": "`kumoba exec --help` shows the arguments"
       }
+    },
+    {
+      "name": "a JSON value in place of the id is never echoed",
+      "args": ["set-secrets", "sbx-1", "[{\"name\":\"gh\",\"value\":\"S3CRET\"}]"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unexpected positional value: set-secrets takes only <id>",
+        "hint": "`kumoba set-secrets --help` shows the arguments"
+      }
+    },
+    {
+      "name": "a stray program that is not a plain word is described, not echoed",
+      "args": ["exec", "sbx-1", "curl -H \"Authorization: Bearer S3CRET\"", "x"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unexpected positional value: exec takes only <id>",
+        "hint": "did you mean `kumoba exec sbx-1 -- ...`? `kumoba exec --help` shows the arguments"
+      },
+      "jsonHint": "did you mean `kumoba exec --json sbx-1 -- ...`? `kumoba exec --help` shows the arguments"
+    },
+    {
+      "name": "a one-token program line is not echoed",
+      "args": ["run", "echo S3CRET"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "run takes no positional value",
+        "hint": "did you mean `kumoba run -- ...`? `kumoba run --help` shows the arguments"
+      },
+      "jsonHint": "did you mean `kumoba run --json -- ...`? `kumoba run --help` shows the arguments"
+    },
+    {
+      "name": "a one-word program gets the -- line without a tail",
+      "args": ["run", "ls"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "run takes no positional value, got ls",
+        "hint": "did you mean `kumoba run -- ls`? `kumoba run --help` shows the arguments"
+      },
+      "jsonHint": "did you mean `kumoba run --json -- ls`? `kumoba run --help` shows the arguments"
+    },
+    {
+      "name": "another spelling of env never shows its value",
+      "args": ["exec", "sbx-1", "Env=S3CRET", "--", "ls"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown argument Env",
+        "hint": "did you mean `env=...`? `kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "env with a trailing dash never shows its value",
+      "args": ["exec", "sbx-1", "env-=K=S3CRET", "--", "ls"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown argument env-",
+        "hint": "did you mean `env=...`? `kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "--env- is an unknown option and its value is not echoed",
+      "args": ["exec", "sbx-1", "--env-", "K=S3CRET", "--", "ls"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown option --env-",
+        "hint": "did you mean `--env`? `kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "--env. is an unknown option and its value is not echoed",
+      "args": ["exec", "sbx-1", "--env.=S3CRET", "--", "ls"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown option --env.",
+        "hint": "did you mean `--env`? `kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "secrets JSON that does not parse is not echoed",
+      "args": ["set-secrets", "sbx-1", "secrets=[{\"value\": S3CRET}]"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "secrets: not valid JSON",
+        "hint": "`kumoba set-secrets --help` shows the arguments"
+      }
+    },
+    {
+      "name": "a bare value for a list of objects is refused without echoing it",
+      "args": ["set-secrets", "sbx-1", "secrets=S3CRET"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "secrets takes a JSON array",
+        "hint": "`kumoba set-secrets --help` shows the arguments"
+      }
+    },
+    {
+      "name": "argv JSON that does not parse is not echoed",
+      "args": ["exec", "sbx-1", "argv=[\"curl\", S3CRET]"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "argv: not valid JSON",
+        "hint": "`kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "JSON for a field that holds no secret is not echoed either",
+      "args": ["create", "labels={\"team\": S3CRET}"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "labels: not valid JSON",
+        "hint": "`kumoba create --help` shows the arguments"
+      }
+    },
+    {
+      "name": "--args JSON without env or secrets that does not parse is not echoed",
+      "args": ["exec", "sbx-1", "--args", "{\"cwd\": S3CRET}", "--", "ls"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "--args: not valid JSON",
+        "hint": "`kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "a value file that cannot be read is named only when it is a plain word",
+      "args": ["exec", "sbx-1", "env=K=@S3CRET value", "--", "ls"],
+      "neverShows": "S3CRET",
+      "messagePrefix": "cannot read ...: ",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "hint": "`kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "a boolean flag takes the next token only when it is true or false",
+      "args": ["create", "--start", "image=nope"],
+      "response": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "reason": "unknown_image",
+          "message": "unknown image nope; the images here are: default"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "invalid_request",
+        "reason": "unknown_image",
+        "message": "unknown image nope; the images here are: default",
+        "hint": "`kumoba images` lists them",
+        "status": 400
+      }
+    },
+    {
+      "name": "a stream that ends before the command exits may have run it",
+      "args": ["exec", "sbx-1", "--", "ls"],
+      "response": {
+        "status": 200,
+        "body": "{\"type\":\"stdout\",\"data\":\"\"}\n"
+      },
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "reason": "outcome_unknown",
+        "message": "output stream ended before the command exited",
+        "hint": "the command may have run; check its effect before running it again"
+      }
+    },
+    {
+      "name": "a daemon that hangs up after taking a create may have run it",
+      "args": ["create", "image=default"],
+      "hangup": "command",
+      "messagePrefix": "kumobad at http://127.0.0.1:",
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "reason": "outcome_unknown",
+        "hint": "the command may have run; check its effect before running it again"
+      }
+    },
+    {
+      "name": "a daemon that hangs up after taking a read is safe to retry",
+      "args": ["get", "sbx-1"],
+      "hangup": "command",
+      "messagePrefix": "kumobad at http://127.0.0.1:",
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "hint": "retry; `kumoba version` shows whether this CLI and the daemon differ"
+      }
+    },
+    {
+      "name": "a fleet create that may exist on a host says to look for it",
+      "args": ["create", "image=default", "start=true"],
+      "response": {
+        "status": 503,
+        "body": {
+          "error": "host_unavailable",
+          "message": "host h1 did not answer; the sandbox may exist on that host, so look for it there before trying again",
+          "mayExist": true
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "host_unavailable",
+        "reason": "may_exist",
+        "message": "host h1 did not answer; the sandbox may exist on that host, so look for it there before trying again",
+        "hint": "the sandbox may exist on that host; look for it with `kumoba list`, by its labels if it has any, before you try again",
+        "status": 503
+      }
+    },
+    {
+      "name": "a catalog over 16 MiB is refused",
+      "args": ["list"],
+      "bigCatalog": true,
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "message": "kumobad sent a reply over 16 MiB",
+        "hint": "retry; `kumoba version` shows whether this CLI and the daemon differ"
+      }
+    },
+    {
+      "name": "a password in KUMOBA_URL is never shown",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "http://user:S3CRET@192.168.1.20:7788/path?token=S3CRET"
+      },
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_URL http://192.168.1.20:7788 would send the token unencrypted to another machine: use https://host:port (kumobad serves it with KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY), or http:// only to 127.0.0.1 or localhost",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "an unreachable daemon is named without the password in its URL",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "http://user:S3CRET@127.0.0.1:1"
+      },
+      "neverShows": "S3CRET",
+      "messagePrefix": "Cannot reach kumobad at http://127.0.0.1:1: ",
+      "exit": 3,
+      "error": {
+        "code": "unreachable",
+        "hint": "start it with `kumobad`, or point KUMOBA_URL at a running daemon"
+      }
+    },
+    {
+      "name": "an encrypted client key is not a key kumoba can use",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://localhost:7788",
+        "KUMOBA_CERT_FILE": "<fixtures>/tls/client.pem",
+        "KUMOBA_KEY_FILE": "<fixtures>/tls/encrypted-key.pem"
+      },
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "cannot read KUMOBA_KEY_FILE <fixtures>/tls/encrypted-key.pem: no items found",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "a CA file with bad base64 names the file",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://localhost:7788",
+        "KUMOBA_CA_FILE": "<fixtures>/tls/bad-base64.pem"
+      },
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "cannot read KUMOBA_CA_FILE <fixtures>/tls/bad-base64.pem: bad base64 in a PEM block",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "a certificate file without a certificate names the file",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://localhost:7788",
+        "KUMOBA_CERT_FILE": "<fixtures>/tls/client-key.pem",
+        "KUMOBA_KEY_FILE": "<fixtures>/tls/client-key.pem"
+      },
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "cannot read KUMOBA_CERT_FILE <fixtures>/tls/client-key.pem: no items found",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "a key that does not match the certificate is named as such",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://localhost:7788",
+        "KUMOBA_CERT_FILE": "<fixtures>/tls/client.pem",
+        "KUMOBA_KEY_FILE": "<fixtures>/tls/server-key.pem"
+      },
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_CERT_FILE and KUMOBA_KEY_FILE do not form a usable pair: the key does not match the certificate",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
     }
   ]
 }

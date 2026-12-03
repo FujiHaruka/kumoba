@@ -130,11 +130,14 @@ describe("argument parsing", () => {
   it("checks strings against the schema's pattern and lists against minItems", () => {
     const parsed = parseArgs(spec("list"), ["--label", "task:fix-tests", "label=url:http://x:1"]);
     expect(parsed.values).toEqual({ label: ["task:fix-tests", "url:http://x:1"] });
-    for (const malformed of ["task=fix-tests", ":v", "task"]) {
+    for (const malformed of [":v", "task"]) {
       expect(() => parseArgs(spec("list"), ["--label", malformed])).toThrow(
-        new RegExp(`^label .*task:fix-tests.*${malformed}$`)
+        new RegExp(`^label must look like task:fix-tests, got ${malformed}$`)
       );
     }
+    expect(() => parseArgs(spec("list"), ["--label", "task=fix-tests"])).toThrow(
+      /^label must look like task:fix-tests$/
+    );
     for (const tokens of [
       ["--label", ""],
       ["--label", " , "],
@@ -337,7 +340,7 @@ describe("kumoba CLI", () => {
     out = [];
     expect(await main(["list", "--label", "task=fix-tests", "-q"], io())).toBe(2);
     expect(text()).toBe("");
-    expect(err.join("")).toContain("task=fix-tests");
+    expect(err.join("")).toContain("label must look like task:fix-tests");
     for (const tokens of [
       ["--label", ""],
       ["--label", "[]"],

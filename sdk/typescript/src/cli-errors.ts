@@ -199,6 +199,13 @@ export const ERROR_TABLE: ErrorEntry[] = [
   },
   {
     code: "host_unavailable",
+    reason: "may_exist",
+    meaning:
+      "From a fleet: the host took the create, but its answer was lost, so the sandbox may exist on that host.",
+    next: "the sandbox may exist on that host; look for it with `kumoba list`, by its labels if it has any, before you try again",
+  },
+  {
+    code: "host_unavailable",
     reason: undefined,
     meaning: "From a fleet: the sandbox's host, or every host that could take it, is unavailable.",
     next: "retry later",
@@ -221,6 +228,13 @@ export const ERROR_TABLE: ErrorEntry[] = [
     reason: undefined,
     meaning: "kumobad failed.",
     next: "retry; the daemon's log has the details",
+  },
+  {
+    code: "protocol",
+    reason: "outcome_unknown",
+    meaning:
+      "kumobad took the request, then the connection or its reply broke, so the call may or may not have taken effect.",
+    next: "the command may have run; check its effect before running it again",
   },
   {
     code: "protocol",

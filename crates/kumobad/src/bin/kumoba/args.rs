@@ -16,7 +16,8 @@ fn payload(value: &str) -> Result<Payload, String> {
         return Ok(Payload::Bytes(format!("@{literal}").into_bytes()));
     }
     if let Some(path) = value.strip_prefix('@') {
-        std::fs::File::open(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+        std::fs::File::open(path)
+            .map_err(|error| format!("cannot read {}: {error}", said(path)))?;
         return Ok(Payload::File(path.into()));
     }
     Ok(Payload::Bytes(value.as_bytes().to_vec()))
@@ -96,47 +97,64 @@ pub struct Parsed {
 
 pub fn camel(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
-    let mut upper = false;
-    for character in name.chars() {
-        if character == '-' {
-            upper = true;
-        } else if upper {
-            out.extend(character.to_uppercase());
-            upper = false;
-        } else {
-            out.push(character);
+    let mut characters = name.chars().peekable();
+    while let Some(character) = characters.next() {
+        match characters.peek() {
+            Some(next)
+                if character == '-' && (next.is_ascii_lowercase() || next.is_ascii_digit()) =>
+            {
+                out.extend(next.to_uppercase());
+                characters.next();
+            }
+            _ => out.push(character),
         }
     }
     out
 }
 
+const BOOLEAN_WORDS: [&str; 6] = ["true", "1", "yes", "false", "0", "no"];
+
+pub fn plain(token: &str) -> bool {
+    (1..=64).contains(&token.len())
+        && token
+            .chars()
+            .all(|each| each.is_ascii_alphanumeric() || "_./:-".contains(each))
+}
+
+fn said(token: &str) -> &str {
+    if plain(token) { token } else { "..." }
+}
+
 fn secret(name: &str) -> bool {
-    ["secrets", "env"].iter().any(|field| {
-        name == *field
-            || name
-                .strip_prefix(field)
-                .is_some_and(|rest| rest.starts_with('.'))
-    })
-}
-
-fn hidden_json(name: &str, raw: &str) -> bool {
-    secret(name) || (name == "--args" && (raw.contains("secrets") || raw.contains("env")))
-}
-
-fn json_error(name: &str, raw: &str, error: &serde_json::Error) -> String {
-    if hidden_json(name, raw) {
-        format!("{name}: not valid JSON")
-    } else {
-        format!("{name}: {error}")
-    }
+    let head: String = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let head = head.to_ascii_lowercase();
+    head == "env" || head == "secrets"
 }
 
 fn shown(name: &str, value: &str) -> String {
-    if secret(name) {
+    if secret(name) || !plain(value) {
         format!("{name}=...")
     } else {
         format!("{name}={value}")
     }
+}
+
+fn got(name: &str, value: &str) -> String {
+    if secret(name) || !plain(value) {
+        String::new()
+    } else {
+        format!(", got {value}")
+    }
+}
+
+fn not_json(name: &str) -> String {
+    format!("{name}: not valid JSON")
 }
 
 pub fn quote(token: &str) -> String {
@@ -149,32 +167,6 @@ pub fn quote(token: &str) -> String {
     } else {
         format!("'{}'", token.replace('\'', "'\\''"))
     }
-}
-
-fn masked(tokens: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(tokens.len());
-    let mut hide_next = false;
-    for token in tokens {
-        if std::mem::take(&mut hide_next) {
-            out.push("...".to_string());
-            continue;
-        }
-        let shape = match token.strip_prefix("--") {
-            Some(flag) => match flag.split_once('=') {
-                Some((key, value)) => format!("--{}", shown(key, value)),
-                None => {
-                    hide_next = flag == "args" || secret(flag);
-                    token.clone()
-                }
-            },
-            None => match token.split_once('=') {
-                Some((key, value)) => shown(key, value),
-                None => token.clone(),
-            },
-        };
-        out.push(shape);
-    }
-    out
 }
 
 pub fn kebab(name: &str) -> String {
@@ -226,7 +218,7 @@ fn read_source(value: &str) -> Result<Vec<u8>, String> {
         return Ok(format!("@{literal}").into_bytes());
     }
     if let Some(path) = value.strip_prefix('@') {
-        return std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"));
+        return std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", said(path)));
     }
     Ok(value.as_bytes().to_vec())
 }
@@ -239,7 +231,7 @@ fn scalar(schema: &Value, raw: &str, name: &str) -> Result<Value, String> {
     if raw == "null" && types(schema).contains(&"null") {
         return Ok(Value::Null);
     }
-    let invalid = |kind: &str| format!("{name} must be {kind}, got {raw}");
+    let invalid = |kind: &str| format!("{name} must be {kind}{}", got(name, raw));
     match primary(schema) {
         "integer" => raw
             .parse::<i64>()
@@ -267,11 +259,14 @@ fn scalar(schema: &Value, raw: &str, name: &str) -> Result<Value, String> {
 }
 
 fn coerce(schema: &Value, raw: &str, name: &str, current: Option<&Value>) -> Result<Value, String> {
-    if primary(schema) == "object"
-        && !raw.starts_with('@')
-        && !raw.trim_start().starts_with('{')
-        && let Some((key, value)) = raw.split_once('=')
-    {
+    let kind = primary(schema);
+    if kind == "object" && !raw.starts_with('@') && !raw.trim_start().starts_with('{') {
+        let Some((key, value)) = raw.split_once('=') else {
+            return Err(format!(
+                "{name} takes JSON or key=value pairs{}",
+                got(name, raw)
+            ));
+        };
         let mut map = match current {
             Some(Value::Object(existing)) => existing.clone(),
             _ => Map::new(),
@@ -280,12 +275,15 @@ fn coerce(schema: &Value, raw: &str, name: &str, current: Option<&Value>) -> Res
         return Ok(Value::Object(map));
     }
     let raw = text(raw)?;
-    match primary(schema) {
+    match kind {
         "array" => {
             if raw.trim_start().starts_with('[') {
-                return serde_json::from_str(&raw).map_err(|error| json_error(name, &raw, &error));
+                return serde_json::from_str(&raw).map_err(|_| not_json(name));
             }
             let items = schema.get("items").cloned().unwrap_or(Value::Null);
+            if matches!(primary(&items), "object" | "array") {
+                return Err(format!("{name} takes a JSON array"));
+            }
             let mut values = match current {
                 Some(Value::Array(existing)) => existing.clone(),
                 _ => Vec::new(),
@@ -299,23 +297,7 @@ fn coerce(schema: &Value, raw: &str, name: &str, current: Option<&Value>) -> Res
             }
             Ok(Value::Array(values))
         }
-        "object" => {
-            if raw.trim_start().starts_with('{') {
-                return serde_json::from_str(&raw).map_err(|error| json_error(name, &raw, &error));
-            }
-            let Some((key, value)) = raw.split_once('=') else {
-                if secret(name) {
-                    return Err(format!("{name} takes JSON or key=value pairs"));
-                }
-                return Err(format!("{name} takes JSON or key=value pairs, got {raw}"));
-            };
-            let mut map = match current {
-                Some(Value::Object(existing)) => existing.clone(),
-                _ => Map::new(),
-            };
-            map.insert(key.to_string(), Value::String(value.to_string()));
-            Ok(Value::Object(map))
-        }
+        "object" => serde_json::from_str(&raw).map_err(|_| not_json(name)),
         _ => scalar(schema, &raw, name),
     }
 }
@@ -434,20 +416,22 @@ impl<'a> Command<'a> {
         &self,
         tokens: &[String],
         at: usize,
+        echo: &[String],
         positional: &[&str],
         parsed: &Parsed,
     ) -> Mistake {
         let token = &tokens[at];
+        let named = plain(token).then_some(token.as_str());
         let command = self.spec["name"].as_str().unwrap_or("");
         let rest = self.spec["rest"].as_str();
         let trailing = rest
             .filter(|_| !tokens.iter().any(|each| each == "--"))
             .map(|_| {
                 let mut line = vec!["kumoba".to_string(), command.to_string()];
-                line.extend(masked(&tokens[..at]));
+                line.extend_from_slice(echo);
                 line.push("--".into());
-                line.push(token.clone());
-                if at + 1 < tokens.len() {
+                line.push(named.unwrap_or("...").to_string());
+                if named.is_some() && at + 1 < tokens.len() {
                     line.push("...".into());
                 }
                 let line: Vec<String> = line.iter().map(|each| quote(each)).collect();
@@ -455,17 +439,22 @@ impl<'a> Command<'a> {
             });
         if !positional.is_empty() {
             let takes: Vec<String> = positional.iter().map(|name| format!("<{name}>")).collect();
+            let what = named.map_or_else(
+                || "unexpected positional value".to_string(),
+                |token| format!("unexpected argument {token}"),
+            );
             return Mistake {
-                message: format!(
-                    "unexpected argument {token}: {command} takes only {}",
-                    takes.join(" ")
-                ),
+                message: format!("{what}: {command} takes only {}", takes.join(" ")),
                 suggestion: trailing,
             };
         }
+        let message = match named {
+            Some(token) => format!("{command} takes no positional value, got {token}"),
+            None => format!("{command} takes no positional value"),
+        };
         if trailing.is_some() {
             return Mistake {
-                message: format!("{command} takes no positional value, got {token}"),
+                message,
                 suggestion: trailing,
             };
         }
@@ -480,7 +469,7 @@ impl<'a> Command<'a> {
                     && !parsed.values.contains_key(*name)
             });
         Mistake {
-            message: format!("{command} takes no positional value, got {token}"),
+            message,
             suggestion: guess.map(|name| format!("did you mean `{}`?", shown(&kebab(name), token))),
         }
     }
@@ -497,51 +486,55 @@ impl<'a> Command<'a> {
             .unwrap_or_default();
         let mut next_positional = 0;
         let mut index = 0;
+        let mut echo: Vec<String> = Vec::new();
         while index < before.len() {
             let token = &before[index];
             index += 1;
             match token.as_str() {
                 "--help" | "-h" => {
                     parsed.help = true;
+                    echo.push(token.clone());
                     continue;
                 }
                 "--quiet" | "-q" => {
                     parsed.quiet = true;
+                    echo.push(token.clone());
                     continue;
                 }
                 "--json" => {
                     parsed.json = true;
+                    echo.push(token.clone());
                     continue;
                 }
                 "--open" => {
                     parsed.open = true;
+                    echo.push(token.clone());
                     continue;
                 }
                 "--output" | "-o" => {
-                    parsed.output = Some(
-                        before
-                            .get(index)
-                            .ok_or("--output needs a file path")?
-                            .clone(),
-                    );
+                    let file = before.get(index).ok_or("--output needs a file path")?;
+                    parsed.output = Some(file.clone());
+                    echo.extend([token.clone(), said(file).to_string()]);
                     index += 1;
                     continue;
                 }
                 "--args" => {
                     let raw = text(before.get(index).ok_or("--args needs a JSON object")?)?;
                     index += 1;
-                    let Value::Object(object) = serde_json::from_str(&raw)
-                        .map_err(|error| json_error("--args", &raw, &error))?
+                    let Value::Object(object) =
+                        serde_json::from_str(&raw).map_err(|_| not_json("--args"))?
                     else {
                         return Err("--args must be a JSON object".into());
                     };
                     parsed.values.extend(object);
+                    echo.extend([token.clone(), "...".to_string()]);
                     continue;
                 }
                 _ => {}
             }
             if let Some(file) = token.strip_prefix("--output=") {
                 parsed.output = Some(file.to_string());
+                echo.push(format!("--output={}", said(file)));
                 continue;
             }
             if let Some(flag) = token.strip_prefix("--") {
@@ -551,16 +544,26 @@ impl<'a> Command<'a> {
                 };
                 let Some(path) = self.path_of(key) else {
                     return Err(Mistake {
-                        message: format!("unknown option --{key}"),
+                        message: if plain(key) {
+                            format!("unknown option --{key}")
+                        } else {
+                            "unknown option".to_string()
+                        },
                         suggestion: self.unknown_key(key, |name| format!("--{name}")),
                     });
                 };
                 let schema = property(self.schema, &path).expect("known property");
                 let raw = match inline {
-                    Some(value) => value,
+                    Some(value) => {
+                        echo.push(format!("--{key}=..."));
+                        value
+                    }
                     None if primary(schema) == "boolean"
-                        && before.get(index).is_none_or(|next| next.starts_with("--")) =>
+                        && !before
+                            .get(index)
+                            .is_some_and(|next| BOOLEAN_WORDS.contains(&next.as_str())) =>
                     {
+                        echo.push(token.clone());
                         "true".to_string()
                     }
                     None => {
@@ -568,6 +571,7 @@ impl<'a> Command<'a> {
                             .get(index)
                             .ok_or_else(|| format!("--{key} needs a value"))?;
                         index += 1;
+                        echo.extend([token.clone(), "...".to_string()]);
                         value.clone()
                     }
                 };
@@ -578,10 +582,12 @@ impl<'a> Command<'a> {
                 && let Some(path) = self.path_of(key)
             {
                 self.set(&mut parsed, &path, value)?;
+                echo.push(format!("{key}=..."));
                 continue;
             }
             let Some(name) = positional.get(next_positional) else {
                 if let Some((key, value)) = token.split_once('=')
+                    && key.len() <= 64
                     && key.starts_with(|first: char| first.is_ascii_alphabetic())
                     && key
                         .chars()
@@ -594,10 +600,11 @@ impl<'a> Command<'a> {
                         }),
                     });
                 }
-                return Err(self.extra_positional(tokens, index - 1, &positional, &parsed));
+                return Err(self.extra_positional(tokens, index - 1, &echo, &positional, &parsed));
             };
             next_positional += 1;
             self.set(&mut parsed, &[(*name).to_string()], token)?;
+            echo.push(said(token).to_string());
         }
         if let Some(rest) = rest {
             let name = self.spec["rest"]

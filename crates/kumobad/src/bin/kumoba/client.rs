@@ -73,7 +73,10 @@ impl Failure {
             exit: 1,
             status: Some(status),
             code: code.unwrap_or_else(|| "daemon_error".into()),
-            reason: text("reason"),
+            reason: text("reason").or_else(|| {
+                (value.get("mayExist") == Some(&serde_json::Value::Bool(true)))
+                    .then(|| "may_exist".to_string())
+            }),
             message,
             retry_after,
             suggestion: None,
@@ -159,21 +162,39 @@ pub struct Connection {
     pub token_source: String,
 }
 
-fn home(lookup: &impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+fn home(
+    lookup: &impl Fn(&str) -> Option<std::ffi::OsString>,
+    user_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, Failure> {
     if let Some(home) = lookup("KUMOBA_HOME") {
-        return PathBuf::from(home);
+        return Ok(PathBuf::from(home));
     }
-    lookup("HOME").map_or_else(
-        || PathBuf::from(".kumoba"),
-        |home| PathBuf::from(home).join(".kumoba"),
-    )
+    lookup("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(user_home)
+        .map(|home| home.join(".kumoba"))
+        .ok_or_else(|| Failure::config("cannot find the home directory: set KUMOBA_HOME"))
+}
+
+pub fn shown_url(url: &str) -> String {
+    if url.starts_with("unix://") {
+        return url.to_string();
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.rsplit('@').next().unwrap_or_default().to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}")
 }
 
 impl Connection {
     pub fn from_lookup(
         lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+        user_home: impl FnOnce() -> Option<PathBuf>,
     ) -> Result<Self, Failure> {
-        let home = home(&lookup);
+        let home = home(&lookup, user_home)?;
         let text = |name: &str| lookup(name).and_then(|value| value.into_string().ok());
         let url = text("KUMOBA_URL")
             .unwrap_or_else(|| format!("unix://{}", home.join("kumobad.sock").display()));
@@ -201,15 +222,28 @@ impl Connection {
             }
         };
         Ok(Self {
-            display: url,
+            display: shown_url(&url),
             endpoint,
             token,
             token_source,
         })
     }
 
-    fn closed(&self, error: &hyper::Error) -> Failure {
-        if !matches!(self.endpoint, Endpoint::Tls { .. }) {
+    fn closed(&self, method: &str, error: &hyper::Error) -> Failure {
+        let tls = matches!(self.endpoint, Endpoint::Tls { .. });
+        if error.is_incomplete_message() && !(tls && rustls_error(error).is_some()) {
+            return Failure {
+                reason: (method != "GET").then(|| "outcome_unknown".to_string()),
+                ..Failure::failed(
+                    "protocol",
+                    format!(
+                        "kumobad at {} closed the connection after it received the request",
+                        self.display
+                    ),
+                )
+            };
+        }
+        if !tls {
             return Failure::unreachable(format!(
                 "Cannot reach kumobad at {}: {error}",
                 self.display
@@ -297,7 +331,7 @@ impl Connection {
         let response = sender
             .send_request(request)
             .await
-            .map_err(|error| self.closed(&error))?;
+            .map_err(|error| self.closed(method, &error))?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -359,10 +393,11 @@ fn read_pem<T>(
         return Ok(None);
     };
     read(&path).map(Some).map_err(|error| {
-        Failure::config(format!(
-            "cannot read {variable} {}: {error}",
-            path.display()
-        ))
+        let why = match error {
+            rustls::pki_types::pem::Error::Base64Decode(_) => "bad base64 in a PEM block".into(),
+            other => other.to_string(),
+        };
+        Failure::config(format!("cannot read {variable} {}: {why}", path.display()))
     })
 }
 
@@ -378,9 +413,10 @@ fn endpoint(
     url: &str,
     lookup: &impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<Endpoint, Failure> {
+    let shown = shown_url(url);
     let unknown = || {
         Failure::config(format!(
-            "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got {url}"
+            "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got {shown}"
         ))
     };
     let parsed = match url.strip_prefix("unix://") {
@@ -392,7 +428,7 @@ fn endpoint(
     }
     if let Some(variable) = TLS_FILES.into_iter().find(|name| lookup(name).is_some()) {
         return Err(Failure::config(format!(
-            "{variable} is set, but it applies only to an https:// KUMOBA_URL, and KUMOBA_URL is {url}: use https:// or unset {variable}"
+            "{variable} is set, but it applies only to an https:// KUMOBA_URL, and KUMOBA_URL is {shown}: use https:// or unset {variable}"
         )));
     }
     let Some(parsed) = parsed else {
@@ -409,7 +445,7 @@ fn endpoint(
     };
     if !loopback {
         return Err(Failure::config(format!(
-            "KUMOBA_URL {url} would send the token unencrypted to another machine: use https://host:port (kumobad serves it with KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY), or http:// only to 127.0.0.1 or localhost"
+            "KUMOBA_URL {shown} would send the token unencrypted to another machine: use https://host:port (kumobad serves it with KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY), or http:// only to 127.0.0.1 or localhost"
         )));
     }
     Ok(Endpoint::Tcp(format!(
@@ -423,9 +459,10 @@ fn tls_endpoint(
     parsed: &url::Url,
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<Endpoint, Failure> {
+    let shown = shown_url(url);
     let invalid = || {
         Failure::config(format!(
-            "KUMOBA_URL {url} is not a valid https://host:port URL"
+            "KUMOBA_URL {shown} is not a valid https://host:port URL"
         ))
     };
     let host = parsed.host().ok_or_else(invalid)?;
@@ -447,6 +484,15 @@ fn tls_endpoint(
         PrivateKeyDer::from_pem_file(path)
     })?;
     let identity = match (cert, key) {
+        (Some(cert), Some(_)) if cert.is_empty() => {
+            return Err(Failure::config(format!(
+                "cannot read KUMOBA_CERT_FILE {}: no items found",
+                lookup("KUMOBA_CERT_FILE")
+                    .map(PathBuf::from)
+                    .unwrap_or_default()
+                    .display()
+            )));
+        }
         (Some(cert), Some(key)) => Some((cert, key)),
         (None, None) => None,
         _ => {
@@ -501,7 +547,7 @@ impl Connection {
         let response = sender
             .send_request(request)
             .await
-            .map_err(|error| self.closed(&error))?;
+            .map_err(|error| self.closed("POST", &error))?;
         if response.status() == hyper::StatusCode::SWITCHING_PROTOCOLS {
             return hyper::upgrade::on(response).await.map_err(|error| {
                 Failure::failed("protocol", format!("the shell connection failed: {error}"))
@@ -509,21 +555,24 @@ impl Connection {
         }
         let status = response.status().as_u16();
         let retry_after = retry_after(response.headers());
-        let bytes = read_all(response).await.unwrap_or_default();
+        let bytes = read_all(response, usize::MAX).await.unwrap_or_default();
         Err(Failure::rejected(status, retry_after, &bytes))
     }
 }
 
-pub async fn read_all(response: Response<Incoming>) -> Result<Bytes, Failure> {
-    response
-        .into_body()
+pub async fn read_all(response: Response<Incoming>, limit: usize) -> Result<Bytes, Failure> {
+    http_body_util::Limited::new(response.into_body(), limit)
         .collect()
         .await
         .map(http_body_util::Collected::to_bytes)
         .map_err(|error| {
             Failure::failed(
                 "protocol",
-                format!("reading the kumobad response failed: {error}"),
+                if error.is::<http_body_util::LengthLimitError>() {
+                    format!("kumobad sent a reply over {} MiB", limit >> 20)
+                } else {
+                    format!("reading the kumobad response failed: {error}")
+                },
             )
         })
 }
@@ -643,7 +692,7 @@ mod tests {
         Ok(Connection {
             endpoint: endpoint(url, &|name: &str| env.get(name).cloned())?,
             token: "token".into(),
-            display: url.into(),
+            display: super::shown_url(url),
             token_source: "KUMOBA_TOKEN".into(),
         })
     }
@@ -846,6 +895,49 @@ mod tests {
                 .is_some_and(|(_, text)| text.contains("holds no PEM certificate")),
             "{empty:?}"
         );
+    }
+
+    #[test]
+    fn without_home_the_default_paths_come_from_the_user_record() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, OsString> = pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).into()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        let user = || Some(std::path::PathBuf::from("/home/user"));
+        let home = |pairs: &[(&str, &str)]| {
+            super::home(&env(pairs), user).map_err(|failure| failure.message().to_string())
+        };
+        assert_eq!(home(&[]), Ok(Path::new("/home/user/.kumoba").into()));
+        assert_eq!(
+            home(&[("HOME", "")]),
+            Ok(Path::new("/home/user/.kumoba").into())
+        );
+        assert_eq!(home(&[("HOME", "/h")]), Ok(Path::new("/h/.kumoba").into()));
+        assert_eq!(home(&[("KUMOBA_HOME", "/k")]), Ok(Path::new("/k").into()));
+        assert_eq!(
+            super::home(&env(&[]), || None).map_err(|failure| failure.message().to_string()),
+            Err("cannot find the home directory: set KUMOBA_HOME".to_string())
+        );
+    }
+
+    #[test]
+    fn a_url_is_shown_without_its_user_password_path_or_query() {
+        for (given, shown) in [
+            ("https://user:pw@host:7788/x?token=t#f", "https://host:7788"),
+            ("http://127.0.0.1:7788", "http://127.0.0.1:7788"),
+            ("https://[fd00::1]:7788/", "https://[fd00::1]:7788"),
+            (
+                "unix:///home/me/.kumoba/kumobad.sock",
+                "unix:///home/me/.kumoba/kumobad.sock",
+            ),
+            ("user:pw@host", "host"),
+            ("ftp://x", "ftp://x"),
+        ] {
+            assert_eq!(super::shown_url(given), shown, "{given}");
+        }
     }
 
     #[test]

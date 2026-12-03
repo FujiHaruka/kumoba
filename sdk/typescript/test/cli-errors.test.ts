@@ -2,18 +2,22 @@ import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { type Io, LOCAL_HELP, main } from "../src/cli.js";
 import { type CommandSpec, missing, parseArgs, UsageError } from "../src/cli-args.js";
+import { connection } from "../src/cli-config.js";
 import { ERROR_TABLE, errorsHelp, hint, VERSION } from "../src/cli-errors.js";
+import { shownUrl } from "../src/http.js";
 
 type Case = {
   name: string;
   args: string[];
   env?: Record<string, string | null>;
   catalog?: boolean;
+  bigCatalog?: boolean;
   unreachable?: boolean;
-  hangup?: boolean;
+  hangup?: boolean | "command";
   response?: { status: number; headers?: Record<string, string>; body: unknown };
   messagePrefix?: string;
   stderr?: string;
@@ -26,8 +30,11 @@ type Case = {
 const fixture = (name: string) =>
   readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
 const catalog = JSON.parse(fixture("commands.json")) as { commands: CommandSpec[] };
+const fixtures = fileURLToPath(new URL("./fixtures", import.meta.url));
 const cases = (
-  JSON.parse(fixture("cli-errors.json").replaceAll("<version>", VERSION)) as { cases: Case[] }
+  JSON.parse(
+    fixture("cli-errors.json").replaceAll("<version>", VERSION).replaceAll("<fixtures>", fixtures)
+  ) as { cases: Case[] }
 ).cases;
 
 let servers: Server[] = [];
@@ -42,13 +49,14 @@ afterEach(async () => {
 async function fakeDaemon(test: Case): Promise<string> {
   const server = createServer((request, response) => {
     request.resume();
-    if (test.hangup) {
-      request.socket.destroy();
+    if (test.hangup === true || (test.hangup === "command" && request.url !== "/v1/commands")) {
+      request.on("end", () => request.socket.destroy());
       return;
     }
     if (request.url === "/v1/commands" && test.catalog !== false) {
       response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ version: "fake", ...catalog }));
+      const padding = test.bigCatalog ? " ".repeat(16 * 1024 * 1024) : "";
+      response.end(`${padding}${JSON.stringify({ version: "fake", ...catalog })}`);
       return;
     }
     const reply = test.response ?? { status: 500, body: {} };
@@ -70,6 +78,7 @@ async function attempt(test: Case, args: string[]): Promise<{ code: number; stde
   const stderr: string[] = [];
   const io: Io = {
     env,
+    home: () => "/nonexistent-home",
     stdout: () => {},
     stderr: (chunk) => stderr.push(String(chunk)),
     stdin: () => Buffer.alloc(0),
@@ -221,6 +230,31 @@ describe("CLI errors", () => {
       } catch (error) {
         expect((error as Error).message).not.toContain("s3cret");
       }
+    }
+  });
+
+  it("takes the default paths from the user record when HOME is unset", () => {
+    const user = () => "/home/user";
+    const url = (env: NodeJS.ProcessEnv) => connection({ KUMOBA_TOKEN: "t", ...env }, user).url;
+    expect(url({})).toBe("unix:///home/user/.kumoba/kumobad.sock");
+    expect(url({ HOME: "" })).toBe("unix:///home/user/.kumoba/kumobad.sock");
+    expect(url({ HOME: "/h" })).toBe("unix:///h/.kumoba/kumobad.sock");
+    expect(url({ KUMOBA_HOME: "/k" })).toBe("unix:///k/kumobad.sock");
+    expect(() => connection({ KUMOBA_TOKEN: "t" }, () => "")).toThrow(
+      "cannot find the home directory: set KUMOBA_HOME"
+    );
+  });
+
+  it("shows a URL without its user, password, path or query", () => {
+    for (const [given, shown] of [
+      ["https://user:pw@host:7788/x?token=t#f", "https://host:7788"],
+      ["http://127.0.0.1:7788", "http://127.0.0.1:7788"],
+      ["https://[fd00::1]:7788/", "https://[fd00::1]:7788"],
+      ["unix:///home/me/.kumoba/kumobad.sock", "unix:///home/me/.kumoba/kumobad.sock"],
+      ["user:pw@host", "host"],
+      ["ftp://x", "ftp://x"],
+    ] as const) {
+      expect(shownUrl(given), given).toBe(shown);
     }
   });
 

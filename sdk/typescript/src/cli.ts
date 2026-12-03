@@ -29,7 +29,7 @@ import {
   VERSION,
 } from "./cli-errors.js";
 import { KumobaError } from "./errors.js";
-import { checkedDownload, Http, readBody } from "./http.js";
+import { checkedDownload, Http, readBody, shownUrl } from "./http.js";
 import { encodeFrame, FrameParser, SHELL_PROTOCOL } from "./terminal.js";
 
 export const LOCAL_HELP = `Local commands:
@@ -61,6 +61,7 @@ kumobad cannot be reached, has no token yet, or is too old to describe its comma
 
 export type Io = {
   env: NodeJS.ProcessEnv;
+  home?: () => string;
   stdout: (chunk: string | Uint8Array) => void;
   stderr: (chunk: string | Uint8Array) => void;
   stdin: () => Buffer;
@@ -80,6 +81,7 @@ export type TerminalIo = {
 };
 
 const CUT_OFF = 141;
+const CATALOG_LIMIT = 16 * 1024 * 1024;
 let closedPipeStatus = 0;
 
 class Exit extends Error {
@@ -188,11 +190,22 @@ function unknownCommand(catalog: Catalog, name: string, next: string | undefined
   );
 }
 
-async function fetchCatalog(http: Http, url: string): Promise<Catalog> {
+async function readAll(response: IncomingMessage, limit: number, reason?: string): Promise<Buffer> {
   try {
-    const response = await http.open({ method: "GET", path: "/v1/commands" });
-    const body = await readBody(response, Number.MAX_SAFE_INTEGER);
-    return JSON.parse(body.toString("utf8")) as Catalog;
+    return await readBody(response, limit);
+  } catch (error) {
+    const message =
+      error instanceof KumobaError && error.code === "response_too_large"
+        ? `kumobad sent a reply over ${String(limit / 2 ** 20)} MiB`
+        : `reading the kumobad response failed: ${(error as Error).message}`;
+    throw new Exit(1, "protocol", message, reason);
+  }
+}
+
+async function fetchCatalog(http: Http, url: string): Promise<Catalog> {
+  let response: IncomingMessage;
+  try {
+    response = await http.open({ method: "GET", path: "/v1/commands" });
   } catch (error) {
     if (error instanceof KumobaError && error.status === 404) {
       throw new Exit(
@@ -202,7 +215,24 @@ async function fetchCatalog(http: Http, url: string): Promise<Catalog> {
         "daemon_too_old"
       );
     }
+    if (error instanceof KumobaError && error.code === "protocol") {
+      throw new Exit(
+        3,
+        "unreachable",
+        `Cannot reach kumobad at ${url}: it closed the connection before it answered`
+      );
+    }
     throw error;
+  }
+  const body = await readAll(response, CATALOG_LIMIT);
+  try {
+    return JSON.parse(body.toString("utf8")) as Catalog;
+  } catch (error) {
+    throw new Exit(
+      1,
+      "protocol",
+      `kumobad sent an unreadable catalog: ${(error as Error).message}`
+    );
   }
 }
 
@@ -334,38 +364,48 @@ function ids(value: unknown): string[] {
 async function streamEvents(io: Io, response: IncomingMessage): Promise<number> {
   closedPipeStatus = CUT_OFF;
   let buffer = "";
-  for await (const chunk of response) {
-    buffer += (chunk as Buffer).toString("utf8");
-    let end = buffer.indexOf("\n");
-    while (end >= 0) {
-      const line = buffer.slice(0, end);
-      buffer = buffer.slice(end + 1);
-      end = buffer.indexOf("\n");
-      let event: Record<string, unknown>;
-      try {
-        event = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      if (event.type === "stdout") io.stdout(Buffer.from(String(event.data), "base64"));
-      else if (event.type === "stderr") io.stderr(Buffer.from(String(event.data), "base64"));
-      else if (event.type === "exit") {
-        if (event.timedOut === true) {
-          io.stderr("kumoba: command timed out\n");
-          return 124;
+  try {
+    for await (const chunk of response) {
+      buffer += (chunk as Buffer).toString("utf8");
+      let end = buffer.indexOf("\n");
+      while (end >= 0) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        end = buffer.indexOf("\n");
+        let event: Record<string, unknown>;
+        try {
+          event = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
         }
-        return typeof event.exitCode === "number" ? event.exitCode : 1;
-      } else if (event.type === "error") {
-        throw new Exit(
-          1,
-          typeof event.error === "string" ? event.error : "command_failed",
-          String(event.message),
-          typeof event.reason === "string" ? event.reason : undefined
-        );
+        if (event.type === "stdout") io.stdout(Buffer.from(String(event.data), "base64"));
+        else if (event.type === "stderr") io.stderr(Buffer.from(String(event.data), "base64"));
+        else if (event.type === "exit") {
+          if (event.timedOut === true) {
+            io.stderr("kumoba: command timed out\n");
+            return 124;
+          }
+          return typeof event.exitCode === "number" ? event.exitCode : 1;
+        } else if (event.type === "error") {
+          throw new Exit(
+            1,
+            typeof event.error === "string" ? event.error : "command_failed",
+            String(event.message),
+            typeof event.reason === "string" ? event.reason : undefined
+          );
+        }
       }
     }
+  } catch (error) {
+    if (error instanceof Exit) throw error;
+    throw new Exit(
+      1,
+      "protocol",
+      `output stream broke: ${(error as Error).message}`,
+      "outcome_unknown"
+    );
   }
-  throw new Exit(1, "protocol", "output stream ended before the command exited");
+  throw new Exit(1, "protocol", "output stream ended before the command exited", "outcome_unknown");
 }
 
 async function runTerminal(
@@ -489,7 +529,11 @@ async function invoke(
   });
   if (spec.output === "events") return streamEvents(io, response);
   if (spec.output === "bytes") return saveBytes(io, response, parsed.output);
-  const bytes = await readBody(response, Number.MAX_SAFE_INTEGER);
+  const bytes = await readAll(
+    response,
+    Number.MAX_SAFE_INTEGER,
+    spec.method === "GET" ? undefined : "outcome_unknown"
+  );
   const value: unknown = bytes.length > 0 ? JSON.parse(bytes.toString("utf8")) : null;
   const owed = owedNote(value);
   if (owed) io.stderr(`kumoba: ${owed}\n`);
@@ -520,8 +564,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     if (first === "version" || first === "--version" || first === "-V") {
       io.stdout(`kumoba ${VERSION}\n`);
       try {
-        const { url, token, tls } = connection(io.env);
-        io.stdout(`kumobad ${(await fetchCatalog(new Http(url, token, tls), url)).version}\n`);
+        const { url, token, tls } = connection(io.env, io.home);
+        io.stdout(
+          `kumobad ${(await fetchCatalog(new Http(url, token, tls, true), shownUrl(url))).version}\n`
+        );
       } catch {}
       return 0;
     }
@@ -535,10 +581,10 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     let catalog: Catalog;
     let http: Http;
     try {
-      const resolved = connection(io.env);
-      url = resolved.url;
+      const resolved = connection(io.env, io.home);
+      url = shownUrl(resolved.url);
       context.tokenSource = resolved.tokenSource;
-      http = new Http(resolved.url, resolved.token, resolved.tls);
+      http = new Http(resolved.url, resolved.token, resolved.tls, true);
       catalog = await fetchCatalog(http, url);
     } catch (error) {
       if (wantsHelp && tokens.length <= 1) {

@@ -20,6 +20,7 @@ use std::io::{IsTerminal, Write};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CUT_OFF: i32 = 141;
+const CATALOG_LIMIT: usize = 16 << 20;
 
 macro_rules! say {
     ($($arg:tt)*) => {
@@ -70,7 +71,12 @@ fn main() {
         .build()
         .expect("tokio runtime");
     let mut context = Context::default();
-    let code = match runtime.block_on(run(tokens, &mut context, |name| std::env::var_os(name))) {
+    let code = match runtime.block_on(run(
+        tokens,
+        &mut context,
+        |name| std::env::var_os(name),
+        std::env::home_dir,
+    )) {
         Ok(code) => code,
         Err(failure) => {
             eprint!("{}", report(&failure, &context, json));
@@ -130,6 +136,12 @@ fn hoist(tokens: Vec<String>) -> Vec<String> {
 
 async fn catalog(connection: &Connection) -> Result<Value, Failure> {
     let response = match connection.send("GET", "/v1/commands", None).await {
+        Err(failure) if failure.code == "protocol" => {
+            return Err(Failure::unreachable(format!(
+                "Cannot reach kumobad at {}: it closed the connection before it answered",
+                connection.display
+            )));
+        }
         Err(failure) if failure.status == Some(404) => {
             return Err(Failure {
                 reason: Some("daemon_too_old".into()),
@@ -145,7 +157,7 @@ async fn catalog(connection: &Connection) -> Result<Value, Failure> {
         }
         other => other?,
     };
-    let bytes = client::read_all(response).await?;
+    let bytes = client::read_all(response, CATALOG_LIMIT).await?;
     serde_json::from_slice(&bytes).map_err(|error| {
         Failure::failed(
             "protocol",
@@ -199,6 +211,7 @@ async fn run(
     tokens: Vec<String>,
     context: &mut Context,
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+    user_home: fn() -> Option<std::path::PathBuf>,
 ) -> Result<i32, Failure> {
     let tokens = hoist(tokens);
     let first = tokens.first().map(String::as_str);
@@ -206,7 +219,7 @@ async fn run(
     let topic = words.first().copied();
     if matches!(first, Some("version" | "--version" | "-V")) {
         say!("kumoba {VERSION}");
-        if let Ok(connection) = Connection::from_lookup(&lookup)
+        if let Ok(connection) = Connection::from_lookup(&lookup, user_home)
             && let Ok(catalog) = catalog(&connection).await
         {
             say!(
@@ -221,7 +234,7 @@ async fn run(
         return Ok(0);
     }
     let wants_help = matches!(first, None | Some("help" | "--help" | "-h"));
-    let connection = match Connection::from_lookup(&lookup) {
+    let connection = match Connection::from_lookup(&lookup, user_home) {
         Ok(connection) => connection,
         Err(failure) if wants_help && tokens.len() <= 1 => {
             print_overview(None, Some(&failure));
@@ -512,7 +525,12 @@ async fn invoke(
         Some("events") => stream_events(response).await,
         Some("bytes") => save_bytes(response, parsed.output.as_deref()).await,
         _ => {
-            let bytes = client::read_all(response).await?;
+            let bytes = client::read_all(response, usize::MAX)
+                .await
+                .map_err(|failure| Failure {
+                    reason: (method != "GET").then(|| "outcome_unknown".to_string()),
+                    ..failure
+                })?;
             let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             print_json(&value, &parsed);
             if parsed.open {
@@ -642,7 +660,10 @@ async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Resu
     let mut stderr = std::io::stderr();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| {
-            Failure::failed("protocol", format!("output stream broke: {error}"))
+            outcome_unknown(Failure::failed(
+                "protocol",
+                format!("output stream broke: {error}"),
+            ))
         })?;
         let Ok(data) = frame.into_data() else {
             continue;
@@ -692,10 +713,17 @@ async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Resu
             }
         }
     }
-    Err(Failure::failed(
+    Err(outcome_unknown(Failure::failed(
         "protocol",
         "output stream ended before the command exited",
-    ))
+    )))
+}
+
+fn outcome_unknown(failure: Failure) -> Failure {
+    Failure {
+        reason: Some("outcome_unknown".into()),
+        ..failure
+    }
 }
 
 #[cfg(test)]
@@ -718,48 +746,62 @@ mod tests {
     }
 
     async fn fake_daemon(catalog: Value, case: Value) -> u16 {
-        use http_body_util::Full;
+        use http_body_util::{BodyExt, Full};
         use hyper::body::Bytes;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let hangs_up = case["hangup"] == true;
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                if hangs_up {
-                    drop(stream);
-                    continue;
-                }
                 let catalog = catalog.clone();
                 let case = case.clone();
                 tokio::spawn(async move {
-                    let service = hyper::service::service_fn(move |request: hyper::Request<_>| {
-                        let catalog = catalog.clone();
-                        let case = case.clone();
-                        async move {
-                            let serves_catalog = case["catalog"] != false;
-                            if request.uri().path() == "/v1/commands" && serves_catalog {
-                                let mut catalog = catalog;
-                                catalog["version"] = "fake".into();
-                                return hyper::Response::builder()
-                                    .status(200)
-                                    .body(Full::new(Bytes::from(catalog.to_string())));
+                    let service = hyper::service::service_fn(
+                        move |request: hyper::Request<hyper::body::Incoming>| {
+                            let catalog = catalog.clone();
+                            let case = case.clone();
+                            async move {
+                                let serves_catalog = case["catalog"] != false;
+                                let asks_catalog = request.uri().path() == "/v1/commands";
+                                let _ = request.into_body().collect().await;
+                                if case["hangup"] == true
+                                    || (case["hangup"] == "command" && !asks_catalog)
+                                {
+                                    return Err(std::io::Error::other("hang up"));
+                                }
+                                if asks_catalog && serves_catalog {
+                                    let mut catalog = catalog;
+                                    catalog["version"] = "fake".into();
+                                    let padding = if case["bigCatalog"] == true {
+                                        16 << 20
+                                    } else {
+                                        0
+                                    };
+                                    let text = format!("{}{catalog}", " ".repeat(padding));
+                                    return hyper::Response::builder()
+                                        .status(200)
+                                        .body(Full::new(Bytes::from(text)))
+                                        .map_err(std::io::Error::other);
+                                }
+                                let response = &case["response"];
+                                let mut reply = hyper::Response::builder().status(
+                                    u16::try_from(response["status"].as_u64().unwrap_or(500))
+                                        .unwrap(),
+                                );
+                                for (name, value) in
+                                    response["headers"].as_object().into_iter().flatten()
+                                {
+                                    reply = reply.header(name, value.as_str().unwrap_or(""));
+                                }
+                                let body = match &response["body"] {
+                                    Value::String(text) => text.clone(),
+                                    other => other.to_string(),
+                                };
+                                reply
+                                    .body(Full::new(Bytes::from(body)))
+                                    .map_err(std::io::Error::other)
                             }
-                            let response = &case["response"];
-                            let mut reply = hyper::Response::builder().status(
-                                u16::try_from(response["status"].as_u64().unwrap_or(500)).unwrap(),
-                            );
-                            for (name, value) in
-                                response["headers"].as_object().into_iter().flatten()
-                            {
-                                reply = reply.header(name, value.as_str().unwrap_or(""));
-                            }
-                            let body = match &response["body"] {
-                                Value::String(text) => text.clone(),
-                                other => other.to_string(),
-                            };
-                            reply.body(Full::new(Bytes::from(body)))
-                        }
-                    });
+                        },
+                    );
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                         .await;
@@ -794,7 +836,8 @@ mod tests {
             };
         }
         let mut context = Context::default();
-        match run(tokens, &mut context, |name| env.get(name).cloned()).await {
+        let home = || Some(PathBuf::from("/nonexistent-home"));
+        match run(tokens, &mut context, |name| env.get(name).cloned(), home).await {
             Ok(code) => (code, String::new()),
             Err(failure) => (failure.exit_code(), report(&failure, &context, json)),
         }
@@ -802,7 +845,10 @@ mod tests {
 
     fn versioned(value: &Value) -> Value {
         match value {
-            Value::String(text) => Value::String(text.replace("<version>", errors::VERSION)),
+            Value::String(text) => Value::String(
+                text.replace("<version>", errors::VERSION)
+                    .replace("<fixtures>", &fixtures().display().to_string()),
+            ),
             Value::Object(map) => Value::Object(
                 map.iter()
                     .map(|(key, value)| (key.clone(), versioned(value)))

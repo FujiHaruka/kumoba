@@ -49,43 +49,26 @@ export class UsageError extends Error {
   }
 }
 
-const secret = (name: string): boolean =>
-  ["secrets", "env"].some((field) => name === field || name.startsWith(`${field}.`));
+export const plain = (token: string): boolean => /^[A-Za-z0-9_./:-]{1,64}$/.test(token);
 
-const hiddenJson = (name: string, raw: string): boolean =>
-  secret(name) || (name === "--args" && (raw.includes("secrets") || raw.includes("env")));
+const said = (token: string): string => (plain(token) ? token : "...");
+
+const secret = (name: string): boolean => {
+  const head = (name.split(".")[0] ?? "").replace(/[^A-Za-z0-9]/g, "").toLowerCase();
+  return head === "env" || head === "secrets";
+};
 
 const shown = (name: string, value: string): string =>
-  secret(name) ? `${name}=...` : `${name}=${value}`;
+  secret(name) || !plain(value) ? `${name}=...` : `${name}=${value}`;
+
+const got = (name: string, value: string): string =>
+  secret(name) || !plain(value) ? "" : `, got ${value}`;
+
+const notJson = (name: string): UsageError => new UsageError(`${name}: not valid JSON`);
 
 export function quote(token: string): string {
   if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(token)) return token;
   return `'${token.replaceAll("'", "'\\''")}'`;
-}
-
-function masked(tokens: readonly string[]): string[] {
-  const out: string[] = [];
-  let hideNext = false;
-  for (const token of tokens) {
-    if (hideNext) {
-      hideNext = false;
-      out.push("...");
-      continue;
-    }
-    if (token.startsWith("--")) {
-      const flag = token.slice(2);
-      const eq = flag.indexOf("=");
-      if (eq >= 0) out.push(`--${shown(flag.slice(0, eq), flag.slice(eq + 1))}`);
-      else {
-        hideNext = flag === "args" || secret(flag);
-        out.push(token);
-      }
-      continue;
-    }
-    const eq = token.indexOf("=");
-    out.push(eq >= 0 ? shown(token.slice(0, eq), token.slice(eq + 1)) : token);
-  }
-  return out;
 }
 
 export const camel = (name: string): string =>
@@ -116,7 +99,9 @@ export function readSource(value: string, stdin: () => Buffer): Buffer {
     try {
       return readFileSync(value.slice(1));
     } catch (error) {
-      throw new UsageError(`cannot read ${value.slice(1)}: ${(error as Error).message}`);
+      const path = value.slice(1);
+      const why = (error as Error).message.split(", ")[0] ?? "";
+      throw new UsageError(`cannot read ${said(path)}: ${why}`);
     }
   }
   return Buffer.from(value);
@@ -128,7 +113,7 @@ const BOOLEAN_WORDS = [...TRUE_WORDS, ...FALSE_WORDS];
 
 function scalar(schema: JsonSchema, raw: string, name: string): unknown {
   if (raw === "null" && types(schema).includes("null")) return null;
-  const invalid = (kind: string) => new UsageError(`${name} must be ${kind}, got ${raw}`);
+  const invalid = (kind: string) => new UsageError(`${name} must be ${kind}${got(name, raw)}`);
   switch (primary(schema)) {
     case "integer":
       if (!/^-?\d+$/.test(raw)) throw invalid("an integer");
@@ -148,7 +133,7 @@ function scalar(schema: JsonSchema, raw: string, name: string): unknown {
         const example = schema.examples?.[0];
         const expected =
           typeof example === "string" ? `look like ${example}` : `match ${schema.pattern}`;
-        throw new UsageError(`${name} must ${expected}, got ${raw}`);
+        throw new UsageError(`${name} must ${expected}${got(name, raw)}`);
       }
       return raw;
   }
@@ -157,10 +142,8 @@ function scalar(schema: JsonSchema, raw: string, name: string): unknown {
 function parseJson(raw: string, name: string): unknown {
   try {
     return JSON.parse(raw);
-  } catch (error) {
-    throw new UsageError(
-      `${name}: ${hiddenJson(name, raw) ? "not valid JSON" : (error as Error).message}`
-    );
+  } catch {
+    throw notJson(name);
   }
 }
 
@@ -174,13 +157,7 @@ function coerce(
   const kind = primary(schema);
   if (kind === "object" && !raw.startsWith("@") && !raw.trimStart().startsWith("{")) {
     const split = raw.indexOf("=");
-    if (split < 0) {
-      throw new UsageError(
-        secret(name)
-          ? `${name} takes JSON or key=value pairs`
-          : `${name} takes JSON or key=value pairs, got ${raw}`
-      );
-    }
+    if (split < 0) throw new UsageError(`${name} takes JSON or key=value pairs${got(name, raw)}`);
     const base = current && typeof current === "object" ? (current as Record<string, unknown>) : {};
     return {
       ...base,
@@ -190,12 +167,16 @@ function coerce(
   const text = readSource(raw, stdin).toString("utf8");
   if (kind === "array") {
     if (text.trimStart().startsWith("[")) return parseJson(text, name);
+    const items = schema.items ?? {};
+    if (["object", "array"].includes(primary(items))) {
+      throw new UsageError(`${name} takes a JSON array`);
+    }
     const existing = Array.isArray(current) ? current : [];
     const parts = text
       .split(/[,\n]/)
       .map((part) => part.trim())
       .filter(Boolean);
-    return [...existing, ...parts.map((part) => scalar(schema.items ?? {}, part, name))];
+    return [...existing, ...parts.map((part) => scalar(items, part, name))];
   }
   if (kind === "object") return parseJson(text, name);
   return scalar(schema, text, name);
@@ -267,38 +248,41 @@ function extraPositional(
   spec: CommandSpec,
   tokens: readonly string[],
   at: number,
+  echo: readonly string[],
   parsed: Parsed
 ): UsageError {
   const token = tokens[at] as string;
+  const named = plain(token) ? token : undefined;
   const trailing =
     spec.rest && !tokens.includes("--")
       ? `did you mean \`${[
           "kumoba",
           spec.name,
-          ...masked(tokens.slice(0, at)),
+          ...echo,
           "--",
-          token,
-          ...(at + 1 < tokens.length ? ["..."] : []),
+          named ?? "...",
+          ...(named !== undefined && at + 1 < tokens.length ? ["..."] : []),
         ]
           .map(quote)
           .join(" ")}\`?`
       : undefined;
   if (spec.positional.length > 0) {
     const takes = spec.positional.map((name) => `<${name}>`).join(" ");
-    return new UsageError(
-      `unexpected argument ${token}: ${spec.name} takes only ${takes}`,
-      trailing
-    );
+    const what =
+      named === undefined ? "unexpected positional value" : `unexpected argument ${named}`;
+    return new UsageError(`${what}: ${spec.name} takes only ${takes}`, trailing);
   }
-  if (trailing !== undefined) {
-    return new UsageError(`${spec.name} takes no positional value, got ${token}`, trailing);
-  }
+  const message =
+    named === undefined
+      ? `${spec.name} takes no positional value`
+      : `${spec.name} takes no positional value, got ${named}`;
+  if (trailing !== undefined) return new UsageError(message, trailing);
   const bytes = bytesField(spec);
   const guess = (spec.inputSchema.required ?? []).find(
     (name) => name !== spec.rest && name !== bytes && !(name in parsed.values)
   );
   return new UsageError(
-    `${spec.name} takes no positional value, got ${token}`,
+    message,
     guess === undefined ? undefined : `did you mean \`${shown(kebab(guess), token)}\`?`
   );
 }
@@ -313,6 +297,7 @@ export function parseArgs(
   const before = split < 0 ? tokens : tokens.slice(0, split);
   const rest = split < 0 ? undefined : tokens.slice(split + 1);
   const bytes = bytesField(spec);
+  const echo: string[] = [];
   const pathOf = (key: string) => {
     const path = key.split(".").map(camel);
     return property(spec.inputSchema, path) ? path : undefined;
@@ -335,18 +320,31 @@ export function parseArgs(
       if (value === undefined) throw new UsageError(`${token} needs a value`);
       return value;
     };
-    if (token === "--help" || token === "-h") parsed.help = true;
-    else if (token === "--quiet" || token === "-q") parsed.quiet = true;
-    else if (token === "--json") parsed.json = true;
-    else if (token === "--open") parsed.open = true;
-    else if (token === "--output" || token === "-o") parsed.output = next();
-    else if (token.startsWith("--output=")) parsed.output = token.slice("--output=".length);
-    else if (token === "--args") {
+    if (token === "--help" || token === "-h") {
+      parsed.help = true;
+      echo.push(token);
+    } else if (token === "--quiet" || token === "-q") {
+      parsed.quiet = true;
+      echo.push(token);
+    } else if (token === "--json") {
+      parsed.json = true;
+      echo.push(token);
+    } else if (token === "--open") {
+      parsed.open = true;
+      echo.push(token);
+    } else if (token === "--output" || token === "-o") {
+      parsed.output = next();
+      echo.push(token, said(parsed.output));
+    } else if (token.startsWith("--output=")) {
+      parsed.output = token.slice("--output=".length);
+      echo.push(`--output=${said(parsed.output)}`);
+    } else if (token === "--args") {
       const object = parseJson(readSource(next(), stdin).toString("utf8"), "--args");
       if (!object || typeof object !== "object" || Array.isArray(object)) {
         throw new UsageError("--args must be a JSON object");
       }
       Object.assign(parsed.values, object);
+      echo.push(token, "...");
     } else if (token.startsWith("--")) {
       const flag = token.slice(2);
       const eq = flag.indexOf("=");
@@ -354,39 +352,48 @@ export function parseArgs(
       const path = pathOf(key);
       if (!path) {
         throw new UsageError(
-          `unknown option --${key}`,
+          plain(key) ? `unknown option --${key}` : "unknown option",
           unknownKey(spec, key, (name) => `--${name}`)
         );
       }
       const schema = property(spec.inputSchema, path) as JsonSchema;
       let raw: string;
-      if (eq >= 0) raw = flag.slice(eq + 1);
-      else if (
+      if (eq >= 0) {
+        raw = flag.slice(eq + 1);
+        echo.push(`--${key}=...`);
+      } else if (
         primary(schema) === "boolean" &&
         !BOOLEAN_WORDS.includes(before[index + 1] as string)
       ) {
         raw = "true";
-      } else raw = next();
+        echo.push(token);
+      } else {
+        raw = next();
+        echo.push(token, "...");
+      }
       set(path, raw);
     } else {
       const eq = token.indexOf("=");
       const path = eq > 0 ? pathOf(token.slice(0, eq)) : undefined;
-      if (path) set(path, token.slice(eq + 1));
-      else {
+      if (path) {
+        set(path, token.slice(eq + 1));
+        echo.push(`${token.slice(0, eq)}=...`);
+      } else {
         const name = spec.positional[positional];
         if (!name) {
           const key = eq > 0 ? token.slice(0, eq) : "";
-          if (/^[A-Za-z][A-Za-z0-9._-]*$/.test(key)) {
+          if (/^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(key)) {
             const value = token.slice(eq + 1);
             throw new UsageError(
               `unknown argument ${key}`,
               unknownKey(spec, key, (known) => shown(known, secret(key) ? "..." : value))
             );
           }
-          throw extraPositional(spec, tokens, index, parsed);
+          throw extraPositional(spec, tokens, index, echo, parsed);
         }
         positional += 1;
         set([name], token);
+        echo.push(said(token));
       }
     }
   }

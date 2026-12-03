@@ -1,9 +1,11 @@
+import { createPrivateKey, createPublicKey, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { createSecureContext } from "node:tls";
 import { KumobaError } from "./errors.js";
-import type { TlsOptions } from "./http.js";
+import { shownUrl, type TlsOptions } from "./http.js";
 
 export type Connection = { url: string; token: string; tls: TlsOptions; tokenSource: string };
 
@@ -11,10 +13,21 @@ const TLS_FILES = ["KUMOBA_CA_FILE", "KUMOBA_CERT_FILE", "KUMOBA_KEY_FILE"] as c
 
 const invalid = (message: string) => new KumobaError(message, { code: "config_invalid" });
 
-function home(env: NodeJS.ProcessEnv): string {
+function home(env: NodeJS.ProcessEnv, userHome: () => string): string {
   if (env.KUMOBA_HOME !== undefined) return env.KUMOBA_HOME;
-  return env.HOME === undefined ? ".kumoba" : join(env.HOME, ".kumoba");
+  if (env.HOME) return join(env.HOME, ".kumoba");
+  let found = "";
+  try {
+    found = userHome();
+  } catch {}
+  if (!found) throw invalid("cannot find the home directory: set KUMOBA_HOME");
+  return join(found, ".kumoba");
 }
+
+const KNOWN_BLOCKS =
+  /-----BEGIN (CERTIFICATE|PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----([^-]*)-----END \1-----/g;
+const KEY_BLOCK = /-----BEGIN (?:RSA |EC )?PRIVATE KEY-----/;
+const CERT_BLOCK = "-----BEGIN CERTIFICATE-----";
 
 function pem(
   env: NodeJS.ProcessEnv,
@@ -29,28 +42,55 @@ function pem(
   } catch (error) {
     throw invalid(`cannot read ${variable} ${file}: I/O error: ${(error as Error).message}`);
   }
+  for (const [, , body] of text.matchAll(KNOWN_BLOCKS)) {
+    const base64 = (body ?? "").replace(/\s/g, "");
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(base64) || base64.length % 4 !== 0) {
+      throw invalid(`cannot read ${variable} ${file}: bad base64 in a PEM block`);
+    }
+  }
   if (item !== undefined && !item.test(text)) {
     throw invalid(`cannot read ${variable} ${file}: no items found`);
   }
   return text;
 }
 
+function certificates(text: string): X509Certificate[] {
+  const found: X509Certificate[] = [];
+  for (const [block, label] of text.matchAll(KNOWN_BLOCKS)) {
+    if (label !== "CERTIFICATE") continue;
+    try {
+      found.push(new X509Certificate(block));
+    } catch {}
+  }
+  return found;
+}
+
 function tlsFiles(url: string, parsed: URL, env: NodeJS.ProcessEnv): TlsOptions {
   if (parsed.hostname === "")
-    throw invalid(`KUMOBA_URL ${url} is not a valid https://host:port URL`);
+    throw invalid(`KUMOBA_URL ${shownUrl(url)} is not a valid https://host:port URL`);
   const ca = pem(env, "KUMOBA_CA_FILE");
-  if (ca !== undefined && !ca.includes("-----BEGIN CERTIFICATE-----")) {
+  if (ca !== undefined && certificates(ca).length === 0) {
     throw invalid("KUMOBA_CA_FILE holds no PEM certificate");
   }
   const cert = pem(env, "KUMOBA_CERT_FILE");
-  const key = pem(env, "KUMOBA_KEY_FILE", /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----/);
+  const key = pem(env, "KUMOBA_KEY_FILE", KEY_BLOCK);
   if ((cert === undefined) !== (key === undefined)) {
     throw invalid("set both KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to present a client certificate");
   }
   if (cert !== undefined && key !== undefined) {
+    if (!cert.includes(CERT_BLOCK)) {
+      throw invalid(`cannot read KUMOBA_CERT_FILE ${env.KUMOBA_CERT_FILE ?? ""}: no items found`);
+    }
     const unusable = (why: string) =>
       invalid(`KUMOBA_CERT_FILE and KUMOBA_KEY_FILE do not form a usable pair: ${why}`);
-    if (!cert.includes("-----BEGIN CERTIFICATE-----")) throw unusable("no certificate");
+    const leaf = certificates(cert)[0];
+    let matches = true;
+    try {
+      const own = createPublicKey(createPrivateKey(key)).export({ type: "spki", format: "der" });
+      matches =
+        leaf === undefined || leaf.publicKey.export({ type: "spki", format: "der" }).equals(own);
+    } catch {}
+    if (!matches) throw unusable("the key does not match the certificate");
     try {
       createSecureContext({ cert, key });
     } catch (error) {
@@ -71,7 +111,7 @@ function loopback(host: string): boolean {
 function endpointTls(url: string, env: NodeJS.ProcessEnv): TlsOptions {
   const unknown = () =>
     invalid(
-      `KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got ${url}`
+      `KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got ${shownUrl(url)}`
     );
   let parsed: URL | undefined;
   if (!url.startsWith("unix://")) {
@@ -85,21 +125,24 @@ function endpointTls(url: string, env: NodeJS.ProcessEnv): TlsOptions {
   const stray = TLS_FILES.find((name) => env[name] !== undefined);
   if (stray !== undefined) {
     throw invalid(
-      `${stray} is set, but it applies only to an https:// KUMOBA_URL, and KUMOBA_URL is ${url}: use https:// or unset ${stray}`
+      `${stray} is set, but it applies only to an https:// KUMOBA_URL, and KUMOBA_URL is ${shownUrl(url)}: use https:// or unset ${stray}`
     );
   }
   if (parsed === undefined) return {};
   if (parsed.protocol !== "http:" || parsed.hostname === "") throw unknown();
   if (!loopback(parsed.hostname.replace(/^\[(.*)\]$/, "$1"))) {
     throw invalid(
-      `KUMOBA_URL ${url} would send the token unencrypted to another machine: use https://host:port (kumobad serves it with KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY), or http:// only to 127.0.0.1 or localhost`
+      `KUMOBA_URL ${shownUrl(url)} would send the token unencrypted to another machine: use https://host:port (kumobad serves it with KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY), or http:// only to 127.0.0.1 or localhost`
     );
   }
   return {};
 }
 
-export function connection(env: NodeJS.ProcessEnv): Connection {
-  const root = home(env);
+export function connection(
+  env: NodeJS.ProcessEnv,
+  userHome: () => string = () => userInfo().homedir
+): Connection {
+  const root = home(env, userHome);
   const url = env.KUMOBA_URL ?? `unix://${join(root, "kumobad.sock")}`;
   const tls = endpointTls(url, env);
   if (env.KUMOBA_TOKEN) return { url, token: env.KUMOBA_TOKEN, tls, tokenSource: "KUMOBA_TOKEN" };

@@ -218,6 +218,12 @@ pub const TABLE: &[Entry] = &[
     ),
     entry(
         "host_unavailable",
+        Some("may_exist"),
+        "From a fleet: the host took the create, but its answer was lost, so the sandbox may exist on that host.",
+        "the sandbox may exist on that host; look for it with `kumoba list`, by its labels if it has any, before you try again",
+    ),
+    entry(
+        "host_unavailable",
         None,
         "From a fleet: the sandbox's host, or every host that could take it, is unavailable.",
         "retry later",
@@ -239,6 +245,12 @@ pub const TABLE: &[Entry] = &[
         None,
         "kumobad failed.",
         "retry; the daemon's log has the details",
+    ),
+    entry(
+        "protocol",
+        Some("outcome_unknown"),
+        "kumobad took the request, then the connection or its reply broke, so the call may or may not have taken effect.",
+        "the command may have run; check its effect before running it again",
     ),
     entry(
         "protocol",

@@ -91,6 +91,9 @@ first line and indents the rest by two spaces.
   gateway_timeout
       The app in the sandbox sent no response in time.
       Next: retry once the app in the sandbox answers.
+  host_unavailable (may_exist)
+      From a fleet: the host took the create, but its answer was lost, so the sandbox may exist on that host.
+      Next: the sandbox may exist on that host; look for it with `kumoba list`, by its labels if it has any, before you try again.
   host_unavailable
       From a fleet: the sandbox's host, or every host that could take it, is unavailable.
       Next: retry later.
@@ -103,6 +106,9 @@ first line and indents the rest by two spaces.
   internal
       kumobad failed.
       Next: retry; the daemon's log has the details.
+  protocol (outcome_unknown)
+      kumobad took the request, then the connection or its reply broke, so the call may or may not have taken effect.
+      Next: the command may have run; check its effect before running it again.
   protocol
       The daemon's reply was cut short or could not be read.
       Next: retry; `kumoba version` shows whether this CLI and the daemon differ.
