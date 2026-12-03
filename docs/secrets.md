@@ -15,6 +15,7 @@ Requests to any other host travel through a plain CONNECT tunnel. They are not d
 
 - The guest never holds the value: not in environment variables, files, memory or process listings.
 - Values shorter than 8 bytes are rejected, because scrubbing them from responses would cause false positives.
+- When secret values overlap in a response, no byte of any of them gets through. Each one that runs past the text already replaced adds its own placeholder, so if `abcd-1234` and `1234-wxyz` are both secrets, `abcd-1234-wxyz` reaches the guest as the first placeholder followed by the second. A value found wholly inside one already replaced adds nothing.
 - Placeholders are only substituted in request **headers**. A value in a request body or URL is not rewritten; design clients to send tokens in `authorization` or similar headers.
 - Only hosts that have at least one secret scoped to them are TLS-terminated. Everything else keeps end-to-end TLS, so browsers and tools see the origin's certificate.
 - The per-runtime CA that signs the intercepted connections is generated when the daemon starts and installed into the guest at boot (`/tmp/kumoba-ca.pem`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, Chromium's NSS store).

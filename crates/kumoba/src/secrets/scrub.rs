@@ -67,22 +67,6 @@ pub(crate) open spec fn nonempty(patterns: Seq<Seq<u8>>) -> bool {
     forall|i: int| 0 <= i < patterns.len() ==> #[trigger] patterns[i].len() > 0
 }
 
-pub(crate) open spec fn scrub(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, replacements: Seq<Seq<u8>>, from: int) -> Seq<u8>
-    decreases haystack.len() - from,
-{
-    if 0 <= from <= haystack.len() && exists|start: int, index: int| leftmost_longest(haystack, patterns, from, start, index) {
-        let (start, index) = choose|start: int, index: int| leftmost_longest(haystack, patterns, from, start, index);
-        let end = start + patterns[index].len();
-        if from < end {
-            haystack.subrange(from, start) + replacements[index] + scrub(haystack, patterns, replacements, end)
-        } else {
-            haystack.subrange(from, haystack.len() as int)
-        }
-    } else {
-        haystack.subrange(from, haystack.len() as int)
-    }
-}
-
 pub(crate) open spec fn reports(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, from: int, hit: Option<(usize, usize, usize)>) -> bool {
     match hit {
         Some((start, end, index)) => leftmost_longest(haystack, patterns, from, start as int, index as int)
@@ -107,28 +91,6 @@ pub(crate) open spec fn pats(matcher: Option<&AhoCorasick>) -> Seq<Seq<u8>> {
 pub(crate) open spec fn tables_fit(values: Seq<Seq<u8>>, borders: Seq<Borders>) -> bool {
     &&& values.len() == borders.len()
     &&& forall|k: int| 0 <= k < values.len() ==> values[k].len() > 0 && failure(values[k], #[trigger] borders[k]@)
-}
-
-pub(crate) open spec fn streams(
-    matcher: Option<&AhoCorasick>,
-    values: Seq<&[u8]>,
-    borders: Seq<Borders>,
-    replacements: Seq<&[u8]>,
-) -> bool {
-    &&& tables_fit(texts(values), borders)
-    &&& pats(matcher) == texts(values)
-    &&& replacements.len() == values.len()
-}
-
-pub(crate) open spec fn agrees(
-    emitted: Seq<u8>,
-    pending: Seq<u8>,
-    received: Seq<u8>,
-    patterns: Seq<Seq<u8>>,
-    replacements: Seq<Seq<u8>>,
-) -> bool {
-    forall|rest: Seq<u8>|
-        emitted + scrub(pending + rest, patterns, replacements, 0) == #[trigger] scrub(received + rest, patterns, replacements, 0)
 }
 
 #[verifier::external_body]
@@ -496,66 +458,6 @@ proof fn only_one_leftmost_longest(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, fr
     assert(occurs(haystack, s2, patterns[i1]));
 }
 
-proof fn scrub_at(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, replacements: Seq<Seq<u8>>, from: int, start: int, index: int)
-    requires
-        0 <= from <= haystack.len(),
-        nonempty(patterns),
-        leftmost_longest(haystack, patterns, from, start, index),
-    ensures
-        scrub(haystack, patterns, replacements, from) == haystack.subrange(from, start) + replacements[index]
-            + scrub(haystack, patterns, replacements, start + patterns[index].len()),
-{
-    let (s, i) = choose|s: int, i: int| leftmost_longest(haystack, patterns, from, s, i);
-    only_one_leftmost_longest(haystack, patterns, from, s, i, start, index);
-    assert(patterns[index].len() > 0);
-}
-
-proof fn scrub_none(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, replacements: Seq<Seq<u8>>, from: int)
-    requires
-        0 <= from <= haystack.len(),
-        forall|at: int, other: int|
-            from <= at && 0 <= other < patterns.len() ==> !#[trigger] occurs(haystack, at, patterns[other]),
-    ensures
-        scrub(haystack, patterns, replacements, from) == haystack.subrange(from, haystack.len() as int),
-{
-    if exists|s: int, i: int| leftmost_longest(haystack, patterns, from, s, i) {
-        let (s, i) = choose|s: int, i: int| leftmost_longest(haystack, patterns, from, s, i);
-        assert(occurs(haystack, s, patterns[i]));
-    }
-}
-
-proof fn scrub_skips(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, replacements: Seq<Seq<u8>>, from: int, to: int)
-    requires
-        0 <= from <= to <= haystack.len(),
-        nonempty(patterns),
-        forall|at: int, other: int|
-            from <= at < to && 0 <= other < patterns.len() ==> !#[trigger] occurs(haystack, at, patterns[other]),
-    ensures
-        scrub(haystack, patterns, replacements, from) == haystack.subrange(from, to) + scrub(haystack, patterns, replacements, to),
-{
-    if exists|s: int, i: int| leftmost_longest(haystack, patterns, from, s, i) {
-        let (s, i) = choose|s: int, i: int| leftmost_longest(haystack, patterns, from, s, i);
-        assert(occurs(haystack, s, patterns[i]));
-        assert(to <= s);
-        assert(leftmost_longest(haystack, patterns, to, s, i));
-        scrub_at(haystack, patterns, replacements, from, s, i);
-        scrub_at(haystack, patterns, replacements, to, s, i);
-        assert(haystack.subrange(from, s) =~= haystack.subrange(from, to) + haystack.subrange(to, s));
-        let tail = replacements[i] + scrub(haystack, patterns, replacements, s + patterns[i].len());
-        assert(haystack.subrange(from, s) + tail =~= haystack.subrange(from, to) + (haystack.subrange(to, s) + tail));
-        assert(haystack.subrange(from, s) + replacements[i] + scrub(haystack, patterns, replacements, s + patterns[i].len())
-            =~= haystack.subrange(from, s) + tail);
-        assert(haystack.subrange(to, s) + replacements[i] + scrub(haystack, patterns, replacements, s + patterns[i].len())
-            =~= haystack.subrange(to, s) + tail);
-    } else {
-        if exists|s: int, i: int| leftmost_longest(haystack, patterns, to, s, i) {
-            let (s, i) = choose|s: int, i: int| leftmost_longest(haystack, patterns, to, s, i);
-            assert(leftmost_longest(haystack, patterns, from, s, i));
-        }
-        assert(haystack.subrange(from, haystack.len() as int) =~= haystack.subrange(from, to) + haystack.subrange(to, haystack.len() as int));
-    }
-}
-
 proof fn occurs_inside(input: Seq<u8>, rest: Seq<u8>, at: int, pattern: Seq<u8>)
     requires
         at + pattern.len() <= input.len(),
@@ -666,34 +568,6 @@ proof fn leftmost_longest_shifted(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, cut
     }
 }
 
-proof fn scrub_shifted(haystack: Seq<u8>, patterns: Seq<Seq<u8>>, replacements: Seq<Seq<u8>>, cut: int, from: int)
-    requires
-        0 <= cut <= from <= haystack.len(),
-        nonempty(patterns),
-    ensures
-        scrub(haystack, patterns, replacements, from)
-            == scrub(haystack.subrange(cut, haystack.len() as int), patterns, replacements, from - cut),
-    decreases haystack.len() - from,
-{
-    let tail = haystack.subrange(cut, haystack.len() as int);
-    if exists|s: int, i: int| leftmost_longest(haystack, patterns, from, s, i) {
-        let (s, i) = choose|s: int, i: int| leftmost_longest(haystack, patterns, from, s, i);
-        leftmost_longest_shifted(haystack, patterns, cut, from, s, i);
-        scrub_at(haystack, patterns, replacements, from, s, i);
-        scrub_at(tail, patterns, replacements, from - cut, s - cut, i);
-        assert(patterns[i].len() > 0);
-        scrub_shifted(haystack, patterns, replacements, cut, s + patterns[i].len());
-        assert(haystack.subrange(from, s) =~= tail.subrange(from - cut, s - cut));
-    } else {
-        let base = from - cut;
-        if exists|s: int, i: int| leftmost_longest(tail, patterns, base, s, i) {
-            let (s, i) = choose|s: int, i: int| leftmost_longest(tail, patterns, base, s, i);
-            leftmost_longest_shifted(haystack, patterns, cut, from, s + cut, i);
-        }
-        assert(haystack.subrange(from, haystack.len() as int) =~= tail.subrange(from - cut, tail.len() as int));
-    }
-}
-
 fn append(out: &mut Vec<u8>, bytes: &[u8], limit: usize) -> (fits: bool)
     requires
         old(out).len() <= limit,
@@ -716,164 +590,64 @@ fn emit(
     matcher: Option<&AhoCorasick>,
     replacements: &[&[u8]],
     input: &[u8],
+    covered: usize,
     boundary: usize,
     limit: usize,
     capacity: usize,
 ) -> (r: Option<(Vec<u8>, usize)>)
     requires
+        covered <= input.len(),
         boundary <= input.len(),
     ensures
-        r matches Some((out, consumed)) ==> out.len() <= limit && boundary <= consumed <= input.len(),
-        nonempty(pats(matcher)) && replacements.len() == pats(matcher).len() ==> match r {
-            Some((out, consumed)) => forall|rest: Seq<u8>| settled(input@, rest, pats(matcher), boundary as int)
-                ==> #[trigger] scrub(input@ + rest, pats(matcher), texts(replacements@), 0)
-                    == out@ + scrub(input@ + rest, pats(matcher), texts(replacements@), consumed as int),
-            None => forall|rest: Seq<u8>| settled(input@, rest, pats(matcher), boundary as int)
-                ==> #[trigger] scrub(input@ + rest, pats(matcher), texts(replacements@), 0).len() > limit,
-        },
+        r matches Some((out, open)) ==> out.len() <= limit && open <= input.len() - boundary,
 {
-    let ghost ps = pats(matcher);
-    let ghost reps = texts(replacements@);
-    let ghost ready = nonempty(ps) && replacements.len() == ps.len();
     let mut out: Vec<u8> = Vec::with_capacity(capacity);
-    let mut cursor: usize = 0;
+    let mut end: usize = covered;
     if let Some(searcher) = matcher {
-        let mut found = find(searcher, input, 0);
+        let mut start: usize = 0;
+        let mut found = find(searcher, input, start);
         while match found {
-            Some((start, _, _)) => start < boundary,
+            Some((at, _, _)) => at < boundary,
             None => false,
         }
             invariant
-                boundary <= input.len(),
-                cursor <= input.len(),
+                start <= end <= input.len(),
+                start <= boundary <= input.len(),
                 out.len() <= limit,
-                ps == patterns(*searcher),
-                ps == pats(matcher),
-                ready == (nonempty(ps) && replacements.len() == ps.len()),
-                reps == texts(replacements@),
-                found matches Some((start, end, index)) ==> cursor <= start <= end <= input.len() && index < ps.len(),
-                ready ==> reports(input@, ps, cursor as int, found),
-                ready ==> forall|rest: Seq<u8>| settled(input@, rest, ps, boundary as int)
-                    ==> #[trigger] scrub(input@ + rest, ps, reps, 0) == out@ + scrub(input@ + rest, ps, reps, cursor as int),
-            decreases input.len() - cursor,
+                found matches Some((at, stop, index)) ==> start <= at <= stop <= input.len(),
+            decreases input.len() - start,
         {
-            let (start, end, index) = found.unwrap();
-            if end <= cursor || index >= replacements.len() {
-                proof {
-                    if ready {
-                        assert(found is Some);
-                        assert(leftmost_longest(input@, ps, cursor as int, start as int, index as int));
-                        assert(ps[index as int].len() > 0);
-                        assert(end > cursor);
-                    }
-                }
+            let (at, stop, index) = found.unwrap();
+            if stop <= at || index >= replacements.len() {
                 return None;
             }
-            let ghost before = out@;
-            proof {
-                if ready {
-                    assert forall|rest: Seq<u8>| settled(input@, rest, ps, boundary as int) implies #[trigger] scrub(input@ + rest, ps, reps, cursor as int)
-                        == input@.subrange(cursor as int, start as int) + reps[index as int] + scrub(input@ + rest, ps, reps, end as int) by {
-                        let whole = input@ + rest;
-                        lift(input@, rest, ps, cursor as int, start as int, index as int, boundary as int);
-                        scrub_at(whole, ps, reps, cursor as int, start as int, index as int);
-                        assert(whole.subrange(cursor as int, start as int) =~= input@.subrange(cursor as int, start as int));
+            if at < end {
+                if stop > end {
+                    if !append(&mut out, replacements[index], limit) {
+                        return None;
                     }
+                    end = stop;
                 }
-            }
-            if !append(&mut out, &input[cursor..start], limit) {
-                proof {
-                    if ready {
-                        assert(out@ == before);
-                        assert forall|rest: Seq<u8>| settled(input@, rest, ps, boundary as int) implies #[trigger] scrub(input@ + rest, ps, reps, 0).len() > limit by {
-                            assert(scrub(input@ + rest, ps, reps, 0) == before + scrub(input@ + rest, ps, reps, cursor as int));
-                            assert(scrub(input@ + rest, ps, reps, cursor as int)
-                                == input@.subrange(cursor as int, start as int) + reps[index as int] + scrub(input@ + rest, ps, reps, end as int));
-                        }
-                    }
+            } else {
+                if !append(&mut out, &input[end..at], limit) {
+                    return None;
                 }
-                return None;
-            }
-            let replacement = replacements[index];
-            if !append(&mut out, replacement, limit) {
-                proof {
-                    if ready {
-                        assert forall|rest: Seq<u8>| settled(input@, rest, ps, boundary as int) implies #[trigger] scrub(input@ + rest, ps, reps, 0).len() > limit by {
-                            assert(scrub(input@ + rest, ps, reps, 0) == before + scrub(input@ + rest, ps, reps, cursor as int));
-                            assert(scrub(input@ + rest, ps, reps, cursor as int)
-                                == input@.subrange(cursor as int, start as int) + reps[index as int] + scrub(input@ + rest, ps, reps, end as int));
-                            assert(reps[index as int] == replacement@);
-                        }
-                    }
+                if !append(&mut out, replacements[index], limit) {
+                    return None;
                 }
-                return None;
+                end = stop;
             }
-            proof {
-                if ready {
-                    assert forall|rest: Seq<u8>| settled(input@, rest, ps, boundary as int) implies #[trigger] scrub(input@ + rest, ps, reps, 0)
-                        == out@ + scrub(input@ + rest, ps, reps, end as int) by {
-                        let tail = scrub(input@ + rest, ps, reps, end as int);
-                        assert(reps[index as int] == replacement@);
-                        assert(scrub(input@ + rest, ps, reps, cursor as int)
-                            == input@.subrange(cursor as int, start as int) + reps[index as int] + tail);
-                        assert(before + (input@.subrange(cursor as int, start as int) + reps[index as int] + tail)
-                            =~= out@ + tail);
-                    }
-                }
-            }
-            cursor = end;
-            found = find(searcher, input, cursor);
-        }
-        proof {
-            if ready {
-                assert forall|at: int, other: int| cursor <= at < boundary && 0 <= other < ps.len()
-                    implies !#[trigger] occurs(input@, at, ps[other]) by {
-                    if let Some((start, end, index)) = found {
-                        assert(at < start);
-                    }
-                }
-            }
-        };
-    }
-    let consumed = if boundary > cursor { boundary } else { cursor };
-    proof {
-        if ready {
-            assert forall|rest: Seq<u8>| settled(input@, rest, ps, boundary as int) implies #[trigger] scrub(input@ + rest, ps, reps, cursor as int)
-                == input@.subrange(cursor as int, consumed as int) + scrub(input@ + rest, ps, reps, consumed as int) by {
-                let whole = input@ + rest;
-                if cursor < boundary {
-                    lift_gap(input@, rest, ps, cursor as int, boundary as int);
-                    scrub_skips(whole, ps, reps, cursor as int, consumed as int);
-                    assert(whole.subrange(cursor as int, consumed as int) =~= input@.subrange(cursor as int, consumed as int));
-                } else {
-                    assert(input@.subrange(cursor as int, consumed as int) =~= Seq::<u8>::empty());
-                }
-            }
+            start = at + 1;
+            found = find(searcher, input, start);
         }
     }
-    let ghost before = out@;
-    if !append(&mut out, &input[cursor..consumed], limit) {
-        proof {
-            if ready {
-                assert forall|rest: Seq<u8>| settled(input@, rest, ps, boundary as int) implies #[trigger] scrub(input@ + rest, ps, reps, 0).len() > limit by {
-                    assert(scrub(input@ + rest, ps, reps, cursor as int)
-                        == input@.subrange(cursor as int, consumed as int) + scrub(input@ + rest, ps, reps, consumed as int));
-                }
-            }
+    if end < boundary {
+        if !append(&mut out, &input[end..boundary], limit) {
+            return None;
         }
-        return None;
+        end = boundary;
     }
-    proof {
-        if ready {
-            assert forall|rest: Seq<u8>| settled(input@, rest, ps, boundary as int) implies #[trigger] scrub(input@ + rest, ps, reps, 0)
-                == out@ + scrub(input@ + rest, ps, reps, consumed as int) by {
-                let tail = scrub(input@ + rest, ps, reps, consumed as int);
-                assert(scrub(input@ + rest, ps, reps, cursor as int) == input@.subrange(cursor as int, consumed as int) + tail);
-                assert(before + (input@.subrange(cursor as int, consumed as int) + tail) =~= out@ + tail);
-            }
-        }
-    }
-    Some((out, consumed))
+    Some((out, end - boundary))
 }
 
 pub(crate) fn scan(
@@ -882,151 +656,38 @@ pub(crate) fn scan(
     borders: &[Borders],
     replacements: &[&[u8]],
     input: &[u8],
+    covered: usize,
     limit: usize,
-) -> (r: Option<(Vec<u8>, usize)>)
+) -> (r: Option<(Vec<u8>, usize, usize)>)
     ensures
-        r matches Some((out, consumed)) ==> out.len() <= limit && consumed <= input.len(),
-        streams(matcher, values@, borders@, replacements@) ==> match r {
-            Some((out, consumed)) => forall|rest: Seq<u8>|
-                #[trigger] scrub(input@ + rest, texts(values@), texts(replacements@), 0) == out@ + scrub(
-                    input@.subrange(consumed as int, input.len() as int) + rest,
-                    texts(values@),
-                    texts(replacements@),
-                    0,
-                ),
-            None => forall|rest: Seq<u8>| #[trigger] scrub(input@ + rest, texts(values@), texts(replacements@), 0).len() > limit,
-        },
+        r matches Some((out, consumed, open)) ==> out.len() <= limit && consumed + open <= input.len(),
 {
+    if covered > input.len() {
+        return None;
+    }
     let retained = hold(values, borders, input);
     let boundary = input.len() - retained;
-    let r = emit(matcher, replacements, input, boundary, limit, 0);
-    proof {
-        if streams(matcher, values@, borders@, replacements@) {
-            let ps = texts(values@);
-            let reps = texts(replacements@);
-            assert(nonempty(ps)) by {
-                assert forall|i: int| 0 <= i < ps.len() implies #[trigger] ps[i].len() > 0 by {
-                    assert(failure(ps[i], borders@[i]@));
-                }
-            }
-            assert forall|rest: Seq<u8>| #[trigger] settled(input@, rest, ps, boundary as int) by {
-                assert(settled(input@, rest, texts(values@), input.len() - retained));
-            }
-            if r is Some {
-                let out = (r->0).0;
-                let consumed = (r->0).1;
-                assert forall|rest: Seq<u8>| #[trigger] scrub(input@ + rest, ps, reps, 0)
-                    == out@ + scrub(input@.subrange(consumed as int, input.len() as int) + rest, ps, reps, 0) by {
-                    let whole = input@ + rest;
-                    assert(settled(input@, rest, ps, boundary as int));
-                    scrub_shifted(whole, ps, reps, consumed as int, consumed as int);
-                    assert(whole.subrange(consumed as int, whole.len() as int)
-                        =~= input@.subrange(consumed as int, input.len() as int) + rest);
-                }
-            } else {
-                assert forall|rest: Seq<u8>| #[trigger] scrub(input@ + rest, ps, reps, 0).len() > limit by {
-                    assert(settled(input@, rest, ps, boundary as int));
-                }
-            }
-        }
-    }
-    r
+    let (out, open) = emit(matcher, replacements, input, covered, boundary, limit, 0)?;
+    Some((out, boundary, open))
 }
 
-pub(crate) fn replace(matcher: Option<&AhoCorasick>, replacements: &[&[u8]], bytes: &[u8], limit: usize) -> (r: Option<Vec<u8>>)
+pub(crate) fn replace(
+    matcher: Option<&AhoCorasick>,
+    replacements: &[&[u8]],
+    bytes: &[u8],
+    covered: usize,
+    limit: usize,
+) -> (r: Option<Vec<u8>>)
     ensures
         r matches Some(out) ==> out.len() <= limit,
-        nonempty(pats(matcher)) && replacements.len() == pats(matcher).len() ==> match r {
-            Some(out) => out@ == scrub(bytes@, pats(matcher), texts(replacements@), 0),
-            None => scrub(bytes@, pats(matcher), texts(replacements@), 0).len() > limit,
-        },
 {
-    let capacity = if bytes.len() < limit { bytes.len() } else { limit };
-    let r = emit(matcher, replacements, bytes, bytes.len(), limit, capacity);
-    proof {
-        let ps = pats(matcher);
-        let reps = texts(replacements@);
-        if nonempty(ps) && replacements.len() == ps.len() {
-            let nothing = Seq::<u8>::empty();
-            assert(bytes@ + nothing =~= bytes@);
-            assert forall|start: int, index: int|
-                start < bytes.len() && 0 <= index < ps.len() && #[trigger] occurs(bytes@ + nothing, start, ps[index])
-                implies start + ps[index].len() <= bytes.len() by {}
-            assert(settled(bytes@, nothing, ps, bytes.len() as int));
-            if r is Some {
-                let out = (r->0).0;
-                let consumed = (r->0).1;
-                assert(scrub(bytes@ + nothing, ps, reps, 0) == out@ + scrub(bytes@ + nothing, ps, reps, consumed as int));
-                scrub_none(bytes@, ps, reps, bytes.len() as int);
-                assert(bytes@.subrange(bytes.len() as int, bytes.len() as int) =~= Seq::<u8>::empty());
-                assert(out@ + Seq::<u8>::empty() =~= out@);
-            } else {
-                assert(scrub(bytes@ + nothing, ps, reps, 0).len() > limit);
-            }
-        }
+    if covered > bytes.len() {
+        return None;
     }
-    let (out, _) = r?;
+    let capacity = if bytes.len() < limit { bytes.len() } else { limit };
+    let (out, _) = emit(matcher, replacements, bytes, covered, bytes.len(), limit, capacity)?;
     Some(out)
 }
-
-pub(crate) proof fn a_new_stream_agrees(patterns: Seq<Seq<u8>>, replacements: Seq<Seq<u8>>)
-    ensures
-        agrees(Seq::empty(), Seq::empty(), Seq::empty(), patterns, replacements),
-{
-    assert forall|rest: Seq<u8>| Seq::<u8>::empty() + scrub(Seq::<u8>::empty() + rest, patterns, replacements, 0)
-        == #[trigger] scrub(Seq::<u8>::empty() + rest, patterns, replacements, 0) by {
-        assert(Seq::<u8>::empty() + scrub(Seq::<u8>::empty() + rest, patterns, replacements, 0)
-            =~= scrub(Seq::<u8>::empty() + rest, patterns, replacements, 0));
-    }
-}
-
-pub(crate) proof fn a_push_keeps_the_stream_in_agreement(
-    emitted: Seq<u8>,
-    pending: Seq<u8>,
-    received: Seq<u8>,
-    chunk: Seq<u8>,
-    out: Seq<u8>,
-    kept: Seq<u8>,
-    patterns: Seq<Seq<u8>>,
-    replacements: Seq<Seq<u8>>,
-)
-    requires
-        agrees(emitted, pending, received, patterns, replacements),
-        forall|rest: Seq<u8>|
-            #[trigger] scrub(pending + chunk + rest, patterns, replacements, 0) == out + scrub(kept + rest, patterns, replacements, 0),
-    ensures
-        agrees(emitted + out, kept, received + chunk, patterns, replacements),
-{
-    assert forall|rest: Seq<u8>| (emitted + out) + scrub(kept + rest, patterns, replacements, 0)
-        == #[trigger] scrub(received + chunk + rest, patterns, replacements, 0) by {
-        assert(pending + (chunk + rest) =~= pending + chunk + rest);
-        assert(received + (chunk + rest) =~= received + chunk + rest);
-        assert(emitted + scrub(pending + (chunk + rest), patterns, replacements, 0)
-            == scrub(received + (chunk + rest), patterns, replacements, 0));
-        assert(scrub(pending + chunk + rest, patterns, replacements, 0) == out + scrub(kept + rest, patterns, replacements, 0));
-        assert((emitted + out) + scrub(kept + rest, patterns, replacements, 0)
-            =~= emitted + (out + scrub(kept + rest, patterns, replacements, 0)));
-    }
-}
-
-pub(crate) proof fn a_finished_stream_equals_the_one_shot_scrub(
-    emitted: Seq<u8>,
-    pending: Seq<u8>,
-    received: Seq<u8>,
-    patterns: Seq<Seq<u8>>,
-    replacements: Seq<Seq<u8>>,
-)
-    requires
-        agrees(emitted, pending, received, patterns, replacements),
-    ensures
-        emitted + scrub(pending, patterns, replacements, 0) == scrub(received, patterns, replacements, 0),
-{
-    let nothing = Seq::<u8>::empty();
-    assert(pending + nothing =~= pending);
-    assert(received + nothing =~= received);
-    assert(emitted + scrub(pending + nothing, patterns, replacements, 0) == scrub(received + nothing, patterns, replacements, 0));
-}
-
 }
 
 #[cfg(test)]

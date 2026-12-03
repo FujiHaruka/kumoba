@@ -545,11 +545,21 @@ impl RequestSecrets {
             .iter()
             .map(|record| record.value.0.as_bytes())
             .collect();
-        transform(bytes, limit, self.substitutions.as_ref(), &values)
+        transform(bytes, 0, limit, self.substitutions.as_ref(), &values)
     }
 
     pub(crate) fn scrub(&self, bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
-        transform(bytes, limit, self.scrubber.as_ref(), &self.placeholders())
+        self.scrub_after(bytes, 0, limit)
+    }
+
+    fn scrub_after(&self, bytes: &[u8], covered: usize, limit: usize) -> Result<Vec<u8>> {
+        transform(
+            bytes,
+            covered,
+            limit,
+            self.scrubber.as_ref(),
+            &self.placeholders(),
+        )
     }
 
     fn values(&self) -> Vec<&[u8]> {
@@ -570,6 +580,7 @@ impl RequestSecrets {
 pub(crate) struct StreamScrubber {
     secrets: Arc<RequestSecrets>,
     pending: Zeroizing<Vec<u8>>,
+    covered: usize,
     prefixes: Vec<scrub::Borders>,
 }
 
@@ -583,6 +594,7 @@ impl StreamScrubber {
         Self {
             secrets,
             pending: Zeroizing::new(Vec::new()),
+            covered: 0,
             prefixes,
         }
     }
@@ -592,31 +604,34 @@ impl StreamScrubber {
             return Err(invalid("secret stream chunk exceeds limit"));
         }
         self.pending.extend_from_slice(chunk);
-        let (output, consumed) = scrub::scan(
+        let (output, consumed, covered) = scrub::scan(
             self.secrets.scrubber.as_ref(),
             &self.secrets.values(),
             &self.prefixes,
             &self.secrets.placeholders(),
             &self.pending,
+            self.covered,
             limit,
         )
         .ok_or_else(|| invalid("secret stream output exceeds limit"))?;
         self.pending = Zeroizing::new(self.pending[consumed..].to_vec());
+        self.covered = covered;
         Ok(output)
     }
 
     pub(crate) fn finish(self, limit: usize) -> Result<Vec<u8>> {
-        self.secrets.scrub(&self.pending, limit)
+        self.secrets.scrub_after(&self.pending, self.covered, limit)
     }
 }
 
 fn transform(
     bytes: &[u8],
+    covered: usize,
     limit: usize,
     matcher: Option<&AhoCorasick>,
     replacements: &[&[u8]],
 ) -> Result<Vec<u8>> {
-    scrub::replace(matcher, replacements, bytes, limit)
+    scrub::replace(matcher, replacements, bytes, covered, limit)
         .ok_or_else(|| invalid("secret transformation exceeds output limit"))
 }
 
@@ -1059,5 +1074,42 @@ mod tests {
         assert!(stream.push(b"abcdefghijkl", 8192).unwrap().is_empty());
         assert!(stream.push(b"mnop", 1).unwrap().is_empty()); // longer value remains possible
         assert!(stream.finish(1).is_err());
+    }
+
+    #[test]
+    fn overlapping_secrets_are_each_replaced_in_full() {
+        let store = SecretStore::new();
+        let mut refs = BTreeMap::new();
+        let mut placeholders = Vec::new();
+        for (index, text) in ["0123456789abcdef", "cdef-XXXXXXXX", "3456789a"]
+            .into_iter()
+            .enumerate()
+        {
+            let secret = store
+                .create(format!("key_{index}"), value(text), policy("api.example"))
+                .unwrap();
+            refs.insert(format!("KEY_{index}"), secret.id);
+            placeholders.push(secret.placeholder);
+        }
+        let secrets = Arc::new(
+            SecretSession::new(store, LiveBindings::new(refs))
+                .request(&endpoint("api.example"))
+                .unwrap(),
+        );
+        let input = b"0123456789abcdef-XXXXXXXX";
+        let expected = format!("{}{}", placeholders[0], placeholders[1]);
+        assert_eq!(secrets.scrub(input, 4096).unwrap(), expected.as_bytes());
+        let framed = format!("<{}>", String::from_utf8_lossy(input));
+        assert_eq!(
+            secrets.scrub(framed.as_bytes(), 4096).unwrap(),
+            format!("<{expected}>").as_bytes()
+        );
+        for split in 0..=input.len() {
+            let mut stream = StreamScrubber::new(secrets.clone());
+            let mut actual = stream.push(&input[..split], 4096).unwrap();
+            actual.extend(stream.push(&input[split..], 4096).unwrap());
+            actual.extend(stream.finish(4096).unwrap());
+            assert_eq!(actual, expected.as_bytes(), "split {split}");
+        }
     }
 }
