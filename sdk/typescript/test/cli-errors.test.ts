@@ -20,6 +20,7 @@ type Case = {
   hangup?: boolean | "command";
   response?: { status: number; headers?: Record<string, string>; body: unknown };
   messagePrefix?: string;
+  messageSuffix?: string;
   stderr?: string;
   neverShows?: string;
   exit: number;
@@ -112,7 +113,7 @@ describe("CLI errors", () => {
           expect(lines[0]).toBe(`kumoba: ${test.error.message}${tag}`);
         } else if (test.messagePrefix !== undefined) {
           expect(lines[0]?.startsWith(`kumoba: ${test.messagePrefix}`), plain.stderr).toBe(true);
-          expect(lines[0]?.endsWith(tag), plain.stderr).toBe(true);
+          expect(lines[0]?.endsWith(`${test.messageSuffix ?? ""}${tag}`), plain.stderr).toBe(true);
         } else {
           throw new Error("give message, messagePrefix or stderr");
         }
@@ -130,6 +131,7 @@ describe("CLI errors", () => {
       const printed = JSON.parse(flagged.stderr) as { error: Record<string, unknown> };
       if (test.messagePrefix !== undefined) {
         expect(String(printed.error.message).startsWith(test.messagePrefix)).toBe(true);
+        expect(String(printed.error.message).endsWith(test.messageSuffix ?? "")).toBe(true);
         delete printed.error.message;
       }
       const expected = {

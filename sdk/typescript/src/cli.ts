@@ -14,6 +14,7 @@ import {
   missing,
   type Parsed,
   parseArgs,
+  plain as plainWord,
   types,
   UsageError,
 } from "./cli-args.js";
@@ -185,7 +186,7 @@ function unknownCommand(catalog: Catalog, name: string, next: string | undefined
     closest(name, names) ??
     (next === undefined ? undefined : closest(next, names));
   return new UsageError(
-    `unknown command ${name}`,
+    plainWord(name) ? `unknown command ${name}` : "unknown command",
     guess === undefined ? undefined : `did you mean \`kumoba ${guess}\`?`
   );
 }

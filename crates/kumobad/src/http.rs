@@ -111,7 +111,7 @@ fn body_error(error: &serde_json::Error) -> String {
     let text = error.to_string();
     let text = text.strip_suffix(&at).unwrap_or(&text);
     let expected = text
-        .split_once(", expected ")
+        .rsplit_once(", expected ")
         .map(|(_, expected)| format!(", expected {expected}"))
         .unwrap_or_default();
     for prefix in ["invalid type: ", "invalid value: "] {
@@ -1990,6 +1990,10 @@ mod tests {
         assert!(
             item.starts_with("invalid type: string, expected struct SecretSpec at line 1"),
             "{item}"
+        );
+        assert_eq!(
+            error(r#"{"secrets":"S3CRET, expected S3CRET"}"#),
+            "invalid type: string, expected a sequence at line 1 column 36"
         );
         assert_eq!(
             error(r#"{"secrets":[{"name":"S3CRET"}]}"#),

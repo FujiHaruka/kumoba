@@ -17,7 +17,7 @@ first line and indents the rest by two spaces.
       A connection setting is wrong: a bad KUMOBA_URL, http:// to another machine, a TLS variable without an https:// URL, or a TLS file that cannot be read.
       Next: fix the setting the message names; `kumoba help` lists the variables.
   unreachable
-      kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it answered.
+      kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it served its command list, so no command was sent.
       Next: start it with `kumobad`, or point KUMOBA_URL at a running daemon.
   unauthorized
       kumobad refused the token.

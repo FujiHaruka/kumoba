@@ -40,7 +40,7 @@ export const ERROR_TABLE: ErrorEntry[] = [
     code: "unreachable",
     reason: undefined,
     meaning:
-      "kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it answered.",
+      "kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it served its command list, so no command was sent.",
     next: "start it with `kumobad`, or point KUMOBA_URL at a running daemon",
   },
   {

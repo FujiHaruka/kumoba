@@ -419,7 +419,8 @@
       "error": {
         "code": "unreachable",
         "hint": "start it with `kumobad`, or point KUMOBA_URL at a running daemon"
-      }
+      },
+      "messageSuffix": ": it closed the connection before it answered"
     },
     {
       "name": "a daemon without a catalog says which version to upgrade it to",
@@ -841,7 +842,8 @@
         "code": "protocol",
         "reason": "outcome_unknown",
         "hint": "the command may have run; check its effect before running it again"
-      }
+      },
+      "messageSuffix": " closed the connection after it received the request"
     },
     {
       "name": "a daemon that hangs up after taking a read is safe to retry",
@@ -852,7 +854,8 @@
       "error": {
         "code": "protocol",
         "hint": "retry; `kumoba version` shows whether this CLI and the daemon differ"
-      }
+      },
+      "messageSuffix": " closed the connection after it received the request"
     },
     {
       "name": "a fleet create that may exist on a host says to look for it",
@@ -970,6 +973,28 @@
         "code": "config_invalid",
         "message": "KUMOBA_CERT_FILE and KUMOBA_KEY_FILE do not form a usable pair: the key does not match the certificate",
         "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "a whole command line given as one word is not echoed",
+      "args": ["set-secrets sbx-1 secrets=[{\"value\":\"S3CRET\"}]"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown command",
+        "hint": "did you mean `kumoba set-secrets`? `kumoba help` lists commands"
+      }
+    },
+    {
+      "name": "help for a topic that is not a plain word does not echo it",
+      "args": ["help", "echo S3CRET"],
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown command",
+        "hint": "`kumoba help` lists commands"
       }
     }
   ]

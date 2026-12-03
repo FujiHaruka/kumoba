@@ -187,8 +187,12 @@ fn unknown_command(catalog: &Value, name: &str, next: Option<&str>) -> Failure {
         .filter(|word| names.contains(word))
         .or_else(|| args::closest(name, names.iter().copied()))
         .or_else(|| next.and_then(|word| args::closest(word, names.iter().copied())));
-    Failure::usage(format!("unknown command {name}"))
-        .suggest(guess.map(|guess| format!("did you mean `kumoba {guess}`?")))
+    let message = if args::plain(name) {
+        format!("unknown command {name}")
+    } else {
+        "unknown command".to_string()
+    };
+    Failure::usage(message).suggest(guess.map(|guess| format!("did you mean `kumoba {guess}`?")))
 }
 
 fn words(tokens: &[String]) -> Vec<&str> {
@@ -873,6 +877,7 @@ mod tests {
                 .collect();
             let expected = &case["error"];
             let prefix = case["messagePrefix"].as_str();
+            let suffix = case["messageSuffix"].as_str();
             let exit = i32::try_from(case["exit"].as_i64().unwrap()).unwrap();
             let (code, plain) = attempt(&catalog, case, args.clone(), false).await;
             assert_eq!(code, exit, "{name}: {plain}");
@@ -888,7 +893,7 @@ mod tests {
                     }
                     (None, Some(prefix)) => assert!(
                         lines[0].starts_with(&format!("kumoba: {prefix}"))
-                            && lines[0].ends_with(&tag),
+                            && lines[0].ends_with(&format!("{}{tag}", suffix.unwrap_or(""))),
                         "{name}: {plain}"
                     ),
                     (None, None) => panic!("{name}: give message, messagePrefix or stderr"),
@@ -921,8 +926,9 @@ mod tests {
                     .unwrap()
                     .remove("message")
                     .unwrap();
+                let message = message.as_str().unwrap();
                 assert!(
-                    message.as_str().unwrap().starts_with(prefix),
+                    message.starts_with(prefix) && message.ends_with(suffix.unwrap_or("")),
                     "{name}: {message}"
                 );
             }
