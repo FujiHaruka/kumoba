@@ -117,7 +117,7 @@ fn main() {
     );
     for path in paths {
         let (w, h, frames) = load(&path);
-        let mut encoder = Encoder::new(w, h);
+        let mut encoder = Encoder::new(w, h).unwrap();
         let mut decoder = Decoder::new(w, h).unwrap();
         let mut out = Vec::new();
         let (mut bytes, mut largest, mut moves, mut sent) = (0usize, 0usize, 0usize, 0usize);

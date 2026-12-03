@@ -86,7 +86,7 @@ fn scrolled(frame: &[u32], width: usize, rows: usize, random: &mut Random) -> Ve
 fn every_frame_of_a_changing_page_is_shown_exactly() {
     for (width, height) in [(320, 240), (100, 75), (17, 33), (16, 16)] {
         let mut random = Random(width as u64);
-        let mut encoder = Encoder::new(width, height);
+        let mut encoder = Encoder::new(width, height).unwrap();
         let mut decoder = Decoder::new(width, height).unwrap();
         let mut out = Vec::new();
         let mut frame = page(width, height, &mut random);
@@ -112,7 +112,7 @@ fn every_frame_of_a_changing_page_is_shown_exactly() {
 fn an_unchanged_screen_sends_nothing() {
     let mut random = Random(3);
     let frame = page(200, 120, &mut random);
-    let mut encoder = Encoder::new(200, 120);
+    let mut encoder = Encoder::new(200, 120).unwrap();
     let mut out = Vec::new();
     assert!(
         encoder
@@ -130,7 +130,7 @@ fn a_scrolled_page_costs_far_less_than_a_new_page() {
     let (width, height) = (640, 480);
     let first = page(width, height, &mut random);
     let second = scrolled(&first, width, 6, &mut random);
-    let mut encoder = Encoder::new(width, height);
+    let mut encoder = Encoder::new(width, height).unwrap();
     let mut decoder = Decoder::new(width, height).unwrap();
     let mut out = Vec::new();
     encoder.encode(&first, FULL, &[], Budget::UNLIMITED, &mut out);
@@ -148,7 +148,7 @@ fn a_scroll_that_changes_speed_stays_cheap_and_exact() {
     let mut random = Random(17);
     let (width, height) = (640, 480);
     let mut frame = page(width, height, &mut random);
-    let mut encoder = Encoder::new(width, height);
+    let mut encoder = Encoder::new(width, height).unwrap();
     let mut decoder = Decoder::new(width, height).unwrap();
     let mut out = Vec::new();
     encoder.encode(&frame, FULL, &[], Budget::UNLIMITED, &mut out);
@@ -168,7 +168,7 @@ fn a_scroll_that_changes_speed_stays_cheap_and_exact() {
 fn busy_regions_go_lossy_under_a_budget_and_end_exact() {
     for (width, height) in [(320, 240), (100, 75)] {
         let mut random = Random(5);
-        let mut encoder = Encoder::new(width, height);
+        let mut encoder = Encoder::new(width, height).unwrap();
         let mut decoder = Decoder::new(width, height).unwrap();
         let mut out = Vec::new();
         let mut frame = page(width, height, &mut random);
@@ -238,7 +238,7 @@ fn drifting_busy_content_is_predicted_from_the_last_frame_and_ends_exact() {
     ] {
         let mut random = Random(17);
         let frames = drifting(width, height, step, &mut random);
-        let mut encoder = Encoder::new(width, height);
+        let mut encoder = Encoder::new(width, height).unwrap();
         let mut decoder = Decoder::new(width, height).unwrap();
         let mut out = Vec::new();
         let (mut lossy, mut moved) = (0, 0);
@@ -271,7 +271,7 @@ fn drifting_busy_content_is_predicted_from_the_last_frame_and_ends_exact() {
 fn a_change_next_to_a_lossy_region_keeps_both_correct() {
     let (width, height) = (160, 96);
     let mut random = Random(9);
-    let mut encoder = Encoder::new(width, height);
+    let mut encoder = Encoder::new(width, height).unwrap();
     let mut decoder = Decoder::new(width, height).unwrap();
     let mut out = Vec::new();
     let mut frame = page(width, height, &mut random);
@@ -318,7 +318,7 @@ fn a_change_next_to_a_lossy_region_keeps_both_correct() {
 fn damaged_frames_are_refused_without_a_crash() {
     let (width, height) = (160, 96);
     let mut random = Random(21);
-    let mut encoder = Encoder::new(width, height);
+    let mut encoder = Encoder::new(width, height).unwrap();
     let mut out = Vec::new();
     let mut frame = page(width, height, &mut random);
     let mut frames = Vec::new();

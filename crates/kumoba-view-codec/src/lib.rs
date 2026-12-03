@@ -16,6 +16,9 @@ mod stream;
 
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use stream::{MAX_VARINT, zigzag};
+
 pub use decode::{DecodeError, Decoder};
 pub use encode::{Budget, Encoder, FrameStats};
 
@@ -32,6 +35,115 @@ pub fn fits(width: usize, height: usize) -> (r: bool)
         r == (1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT),
 {
     1 <= width && width <= MAX_WIDTH && 1 <= height && height <= MAX_HEIGHT
+}
+
+const MAX_MOVES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Move {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+spec fn readable_spec(step: Move, width: usize, height: usize) -> bool {
+    &&& step.width > 0 && step.height > 0
+    &&& step.x + step.width <= width && step.y + step.height <= height
+    &&& step.x - step.dx >= 0 && step.y - step.dy >= 0
+    &&& step.x - step.dx + step.width <= width && step.y - step.dy + step.height <= height
+}
+
+spec fn area(moves: Seq<Move>) -> int
+    decreases moves.len(),
+{
+    if moves.len() == 0 {
+        0
+    } else {
+        area(moves.drop_last()) + moves.last().width * moves.last().height
+    }
+}
+
+pub(crate) fn inside(start: usize, length: usize, limit: usize) -> (r: bool)
+    ensures
+        r == (length > 0 && start + length <= limit),
+{
+    length > 0 && match start.checked_add(length) {
+        Some(end) => end <= limit,
+        None => false,
+    }
+}
+
+impl Move {
+    pub(crate) fn readable(&self, width: usize, height: usize) -> (r: bool)
+        ensures
+            r == (1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT && readable_spec(*self, width, height)),
+    {
+        if !fits(width, height) || !inside(self.x, self.width, width) || !inside(self.y, self.height, height) {
+            return false;
+        }
+        let from_x = self.x as i64 - i64::from(self.dx);
+        let from_y = self.y as i64 - i64::from(self.dy);
+        !(from_x < 0 || from_y < 0 || from_x + self.width as i64 > width as i64 || from_y + self.height as i64
+            > height as i64)
+    }
+}
+
+pub(crate) fn readable_moves(moves: &[Move], width: usize, height: usize) -> (r: bool)
+    ensures
+        r ==> 1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT && moves@.len() <= MAX_MOVES && area(moves@) <= width * height && forall|i: int|
+            0 <= i < moves@.len() ==> readable_spec(#[trigger] moves@[i], width, height),
+{
+    if !fits(width, height) || moves.len() > MAX_MOVES {
+        return false;
+    }
+    let mut moved = 0usize;
+    let mut index = 0;
+    assert(width * height <= MAX_WIDTH * MAX_HEIGHT) by (nonlinear_arith)
+        requires
+            width <= MAX_WIDTH,
+            height <= MAX_HEIGHT,
+    ;
+    while index < moves.len()
+        invariant
+            1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT,
+            width * height <= MAX_WIDTH * MAX_HEIGHT,
+            index <= moves@.len(),
+            moved == area(moves@.take(index as int)),
+            moved <= width * height,
+            forall|i: int| 0 <= i < index ==> readable_spec(#[trigger] moves@[i], width, height),
+        decreases moves@.len() - index,
+    {
+        let step = moves[index];
+        if !step.readable(width, height) {
+            return false;
+        }
+        assert(moves@.take(index + 1).drop_last() =~= moves@.take(index as int));
+        assert(step.width * step.height <= width * height) by (nonlinear_arith)
+            requires
+                step.width <= width,
+                step.height <= height,
+        ;
+        moved += step.width * step.height;
+        if moved > width * height {
+            return false;
+        }
+        index += 1;
+    }
+    assert(moves@.take(index as int) =~= moves@);
+    true
+}
+
+pub(crate) proof fn a_readable_move_fits_the_number_codes(step: Move, width: usize, height: usize)
+    requires
+        1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT,
+        readable_spec(step, width, height),
+    ensures
+        step.x <= MAX_VARINT && step.y <= MAX_VARINT && step.width <= MAX_VARINT && step.height <= MAX_VARINT,
+        zigzag(step.dx as int) <= MAX_VARINT && zigzag(step.dy as int) <= MAX_VARINT,
+{
 }
 
 }
@@ -74,16 +186,6 @@ impl Rect {
             height: bottom - y,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Move {
-    pub x: usize,
-    pub y: usize,
-    pub width: usize,
-    pub height: usize,
-    pub dx: i32,
-    pub dy: i32,
 }
 
 const LANES: usize = 16;
@@ -156,6 +258,26 @@ mod tests {
         assert!(!fits(10, 0));
         assert!(Decoder::new(MAX_WIDTH, 1).is_some());
         assert!(Decoder::new(MAX_WIDTH + 1, 1).is_none());
+        assert!(Encoder::new(MAX_WIDTH, 1).is_some());
+        assert!(Encoder::new(1, MAX_HEIGHT + 1).is_none());
+    }
+
+    #[test]
+    fn the_encoder_keeps_only_moves_the_decoder_accepts() {
+        let step = Move {
+            x: 0,
+            y: 16,
+            width: 32,
+            height: 16,
+            dx: 0,
+            dy: 16,
+        };
+        assert!(readable_moves(&[step], 64, 64));
+        assert!(!readable_moves(&[Move { dy: 17, ..step }], 64, 64));
+        assert!(!readable_moves(&[Move { width: 65, ..step }], 64, 64));
+        assert!(!readable_moves(&[step; MAX_MOVES + 1], 4096, 4096));
+        assert!(!readable_moves(&[step; 9], 64, 64));
+        assert!(!readable_moves(&[step], MAX_WIDTH + 1, 64));
     }
 
     #[test]

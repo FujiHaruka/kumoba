@@ -3,8 +3,8 @@ use crate::blocks::{self, Canvas, Layout, Predictor, Tables};
 use crate::dct::QUALITIES;
 use crate::stream::Reader;
 use crate::{
-    BAND, BLOCK, FLAG_KEY, Move, RUN_INLINE, Rect, TAG_ABOVE, TAG_DIFF, TAG_LUMA, TAG_RGB, TAG_RUN,
-    TAG_SKIP, apply_moves, cache_slot, fits,
+    BAND, BLOCK, FLAG_KEY, MAX_MOVES, Move, RUN_INLINE, Rect, TAG_ABOVE, TAG_DIFF, TAG_LUMA,
+    TAG_RGB, TAG_RUN, TAG_SKIP, apply_moves, cache_slot, fits, inside,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +23,6 @@ pub struct Decoder {
 }
 
 const OPAQUE: u32 = 0xff00_0000;
-const MAX_MOVES: usize = 1024;
 
 #[inline]
 fn to_canvas(rgb: u32) -> u32 {
@@ -33,10 +32,6 @@ fn to_canvas(rgb: u32) -> u32 {
 #[inline]
 fn from_canvas(pixel: u32) -> u32 {
     Canvas::unpack(pixel)
-}
-
-fn inside(start: usize, length: usize, limit: usize) -> bool {
-    length > 0 && start.checked_add(length).is_some_and(|end| end <= limit)
 }
 
 impl Decoder {
@@ -98,30 +93,22 @@ impl Decoder {
             let h = reader.varint().ok_or(Truncated)?;
             let dx = reader.signed().ok_or(Truncated)?;
             let dy = reader.signed().ok_or(Truncated)?;
-            if !inside(x, w, width) || !inside(y, h, height) {
-                return Err(OutOfBounds);
-            }
-            let from_x = x as i64 - i64::from(dx);
-            let from_y = y as i64 - i64::from(dy);
-            if from_x < 0
-                || from_y < 0
-                || from_x + w as i64 > width as i64
-                || from_y + h as i64 > height as i64
-            {
-                return Err(OutOfBounds);
-            }
-            moved += w * h;
-            if moved > width * height {
-                return Err(Invalid);
-            }
-            self.moves.push(Move {
+            let step = Move {
                 x,
                 y,
                 width: w,
                 height: h,
                 dx,
                 dy,
-            });
+            };
+            if !step.readable(width, height) {
+                return Err(OutOfBounds);
+            }
+            moved += w * h;
+            if moved > width * height {
+                return Err(Invalid);
+            }
+            self.moves.push(step);
             dirty = dirty.union(Rect {
                 x,
                 y,

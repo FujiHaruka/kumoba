@@ -2,10 +2,10 @@ use crate::bits::BitWriter;
 use crate::blocks::{self, Place, Predictor, Tables};
 use crate::dct::QUALITIES;
 use crate::motion::Finder;
-use crate::stream::{put_signed, put_varint};
+use crate::stream::{MAX_VARINT, put_signed, put_varint};
 use crate::{
     BAND, BLOCK, FLAG_KEY, Move, RUN_INLINE, Rect, TAG_ABOVE, TAG_DIFF, TAG_INDEX, TAG_LUMA,
-    TAG_RGB, TAG_RUN, TAG_SKIP, apply_moves, cache_slot, common_prefix, same,
+    TAG_RGB, TAG_RUN, TAG_SKIP, apply_moves, cache_slot, common_prefix, fits, readable_moves, same,
 };
 
 const SETTLE_FRAMES: u32 = 4;
@@ -202,9 +202,12 @@ fn encode_band(
 }
 
 impl Encoder {
-    pub fn new(width: usize, height: usize) -> Self {
+    pub fn new(width: usize, height: usize) -> Option<Self> {
+        if !fits(width, height) {
+            return None;
+        }
         let cells = width.div_ceil(BLOCK) * height.div_ceil(BLOCK);
-        Self {
+        Some(Self {
             width,
             height,
             reference: vec![0; width * height],
@@ -222,7 +225,7 @@ impl Encoder {
             frame: 0,
             quality: START_QUALITY,
             fresh: true,
-        }
+        })
     }
 
     pub fn reset(&mut self) {
@@ -312,6 +315,9 @@ impl Encoder {
                 hints,
                 &mut self.moves,
             );
+            if !readable_moves(&self.moves, width, height) {
+                self.moves.clear();
+            }
             apply_moves(&mut self.reference, &mut self.scratch, width, &self.moves);
         }
         out.push(if stats.key { FLAG_KEY } else { 0 });
@@ -436,6 +442,11 @@ impl Encoder {
         if previous.is_some() {
             self.bits.unsigned(0);
             let coded = self.bits.finish();
+            if coded.len() > MAX_VARINT {
+                self.fresh = true;
+                out.clear();
+                return FrameStats::default();
+            }
             put_varint(out, coded.len());
             out.extend_from_slice(coded);
         } else {

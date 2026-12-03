@@ -273,7 +273,8 @@ pub fn run<S: Screen>(
     stream.streaming()?;
     let mut screen = start(&mut stream, open)?;
     let (width, height) = screen.size();
-    let mut encoder = Encoder::new(width, height);
+    let mut encoder =
+        Encoder::new(width, height).ok_or("the live view cannot encode a desktop this size")?;
     let mut reader = Reader::default();
     let mut writer = Writer::default();
     let mut hello = vec![SERVER_HELLO];
