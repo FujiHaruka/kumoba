@@ -5,7 +5,7 @@ use vstd::prelude::*;
 const DEFAULT_MAX_RUNNING: usize = 4;
 const DEFAULT_RESERVED_MIB: u64 = 2048;
 const DEFAULT_MIN_FREE_DISK_MIB: u64 = 1024;
-const MIB: u64 = 1024 * 1024;
+const _: () = assert!(MAX_RUNNING_LIMIT == kumoba::MAX_RUNNING_LIMIT);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(
@@ -58,23 +58,6 @@ pub struct MemoryBudget {
 pub struct MaxRunning {
     pub value: usize,
     pub source: Source,
-}
-
-pub fn auto_limit(
-    host_memory_mib: u64,
-    reserved_mib: u64,
-    sandbox_mib: u64,
-    host_cpus: u64,
-    sandbox_cpus: u64,
-) -> usize {
-    let by_memory = host_memory_mib
-        .saturating_sub(reserved_mib)
-        .checked_div(sandbox_mib)
-        .unwrap_or(0);
-    let by_cpus = host_cpus.checked_div(sandbox_cpus).unwrap_or(0);
-    usize::try_from(by_memory.min(by_cpus))
-        .unwrap_or(usize::MAX)
-        .clamp(1, kumoba::MAX_RUNNING_LIMIT)
 }
 
 fn setting(
@@ -353,14 +336,13 @@ pub fn cgroup_cpu_limit(proc_self_cgroup: &str, root: &Path) -> Option<u64> {
 }
 
 pub fn effective_memory(total_bytes: u64, cgroup_bytes: Option<u64>) -> HostMemory {
-    match cgroup_bytes {
-        Some(limit) if limit < total_bytes => HostMemory {
-            mib: limit / MIB,
-            from: CountedFrom::Cgroup,
-        },
-        _ => HostMemory {
-            mib: total_bytes / MIB,
-            from: CountedFrom::Host,
+    let (mib, by_cgroup) = memory_mib(total_bytes, cgroup_bytes);
+    HostMemory {
+        mib,
+        from: if by_cgroup {
+            CountedFrom::Cgroup
+        } else {
+            CountedFrom::Host
         },
     }
 }
@@ -378,6 +360,102 @@ pub fn effective_cpus(available: u64, cgroup_cpus: Option<u64>) -> HostCpus {
 }
 
 verus! {
+
+const MIB: u64 = 1024 * 1024;
+pub const MAX_RUNNING_LIMIT: usize = 1024;
+
+pub fn auto_limit(
+    host_memory_mib: u64,
+    reserved_mib: u64,
+    sandbox_mib: u64,
+    host_cpus: u64,
+    sandbox_cpus: u64,
+) -> (r: usize)
+    ensures
+        1 <= r <= MAX_RUNNING_LIMIT,
+        r == 1 || (r * sandbox_mib <= host_memory_mib - reserved_mib && r * sandbox_cpus <= host_cpus),
+        (sandbox_mib > 0 && sandbox_cpus > 0 && r < MAX_RUNNING_LIMIT) ==> ((r + 1) * sandbox_mib
+            > host_memory_mib - reserved_mib || (r + 1) * sandbox_cpus > host_cpus),
+{
+    let left = host_memory_mib.saturating_sub(reserved_mib);
+    let by_memory = left.checked_div(sandbox_mib).unwrap_or(0);
+    let by_cpus = host_cpus.checked_div(sandbox_cpus).unwrap_or(0);
+    proof {
+        if sandbox_mib > 0 {
+            quotient_bounds(left as int, sandbox_mib as int);
+        }
+        if sandbox_cpus > 0 {
+            quotient_bounds(host_cpus as int, sandbox_cpus as int);
+        }
+    }
+    let fits = if by_memory < by_cpus {
+        by_memory
+    } else {
+        by_cpus
+    };
+    let r = if fits < 1 {
+        1
+    } else if fits > MAX_RUNNING_LIMIT as u64 {
+        MAX_RUNNING_LIMIT
+    } else {
+        usize::try_from(fits).unwrap_or(MAX_RUNNING_LIMIT)
+    };
+    proof {
+        if r > 1 {
+            assert(r <= fits);
+            assert(r * sandbox_mib <= by_memory * sandbox_mib) by (nonlinear_arith)
+                requires
+                    r <= fits <= by_memory,
+            ;
+            assert(r * sandbox_cpus <= by_cpus * sandbox_cpus) by (nonlinear_arith)
+                requires
+                    r <= fits <= by_cpus,
+            ;
+        }
+        if sandbox_mib > 0 && sandbox_cpus > 0 && r < MAX_RUNNING_LIMIT {
+            assert(r >= fits);
+            if fits == by_memory {
+                assert((r + 1) * sandbox_mib >= (by_memory + 1) * sandbox_mib) by (nonlinear_arith)
+                    requires
+                        r >= by_memory,
+                ;
+            } else {
+                assert((r + 1) * sandbox_cpus >= (by_cpus + 1) * sandbox_cpus) by (nonlinear_arith)
+                    requires
+                        r >= by_cpus,
+                ;
+            }
+        }
+    }
+    r
+}
+
+proof fn quotient_bounds(x: int, d: int)
+    requires
+        0 <= x,
+        0 < d,
+    ensures
+        (x / d) * d <= x < (x / d + 1) * d,
+{
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(x, d);
+    vstd::arithmetic::div_mod::lemma_mod_pos_bound(x, d);
+    assert((x / d + 1) * d == (x / d) * d + d) by (nonlinear_arith);
+    assert(d * (x / d) == (x / d) * d) by (nonlinear_arith);
+}
+
+fn memory_mib(total_bytes: u64, cgroup_bytes: Option<u64>) -> (r: (u64, bool))
+    ensures
+        r.0 * MIB <= total_bytes,
+        cgroup_bytes matches Some(limit) ==> r.0 * MIB <= limit,
+        (r.0 + 1) * MIB > total_bytes || (cgroup_bytes matches Some(limit) && (r.0 + 1) * MIB > limit),
+        r.1 == (cgroup_bytes matches Some(limit) && limit < total_bytes),
+{
+    let bytes = capped(total_bytes, cgroup_bytes);
+    proof {
+        quotient_bounds(bytes as int, MIB as int);
+    }
+    (bytes / MIB, bytes < total_bytes)
+}
 
 fn capped(available: u64, limit: Option<u64>) -> (r: u64)
     ensures
