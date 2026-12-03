@@ -1,6 +1,6 @@
 use crate::{
-    Command, Error, ExecOutput, ExecSummary, GuestPath, Network, Result, SandboxId, State,
-    StopOutcome, Termination,
+    BootFailure, Command, Error, ExecOutput, ExecSummary, GuestPath, Network, Result, SandboxId,
+    State, StopOutcome, Termination,
     runtime::{Inner, Manifest, Reservation, Snapshot, save_manifest},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -406,8 +406,16 @@ impl Sandbox {
         let mut guard = CancelGuard { vm, armed: true };
         let mut encoded = serde_json::to_vec(&worker)?;
         encoded.push(b'\n');
-        guard.vm.owner.as_mut().unwrap().write_all(&encoded).await?;
-        guard.vm.owner.as_mut().unwrap().flush().await?;
+        let owner = guard.vm.owner.as_mut().unwrap();
+        let sent = match owner.write_all(&encoded).await {
+            Ok(()) => owner.flush().await,
+            failed => failed,
+        };
+        if let Err(error) = sent
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(error.into());
+        }
         let ready = tokio::time::timeout(boot_timeout, async {
             loop {
                 if let Some(crate::VmExit { status, .. }) = guard.vm.exit.borrow().as_ref() {
@@ -416,9 +424,9 @@ impl Sandbox {
                     {
                         return Err(Error::Capacity);
                     }
-                    return Err(Error::Boot(format!(
-                        "worker exited {status:?}; inspect {}",
-                        self.directory.join("worker.log").display()
+                    return Err(Error::BootFailed(BootFailure::worker_exited(
+                        status,
+                        self.directory.join("worker.log"),
                     )));
                 }
                 if let Ok(mut socket) = UnixStream::connect(&guard.vm.socket).await
@@ -454,7 +462,12 @@ impl Sandbox {
             }
         })
         .await
-        .map_err(|_| Error::Boot("agent readiness deadline exceeded".into()))?;
+        .map_err(|_| {
+            Error::BootFailed(BootFailure::with_log(
+                "agent readiness deadline exceeded",
+                self.directory.join("worker.log"),
+            ))
+        })?;
         ready?;
         guard.armed = false;
         drop(guard);

@@ -149,6 +149,18 @@ impl Daemon {
         Self::with_worker(true, booting_worker)
     }
 
+    pub fn with_failing_worker(stderr: &'static str, code: u8) -> Self {
+        Self::with_worker(false, |_| {
+            format!("#!/bin/sh\nread -r config\nprintf '%s\\n' '{stderr}' >&2\nexit {code}\n")
+        })
+    }
+
+    pub fn with_worker_dying_at_once(stderr: &'static str, code: u8) -> Self {
+        Self::with_worker(false, |_| {
+            format!("#!/bin/sh\nexec 0<&-\nprintf '%s\\n' '{stderr}' >&2\nexit {code}\n")
+        })
+    }
+
     pub fn with_trusting_guest() -> Self {
         let daemon = Self::with_guest();
         std::fs::write(daemon.root.path().join("ca-bundle"), b"").unwrap();

@@ -4,6 +4,10 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- A sandbox that fails to boot now says why. The error gives the worker's exit status as `exit code 125` or `signal 9` instead of `Ok(ExitStatus(unix_wait_status(32000)))`, and quotes the last non-empty lines of its `worker.log` (at most 20 lines from its last 4 KiB), read before a failed `create` with `start` or `kumoba run` deletes the sandbox; a boot that misses its deadline quotes them too. The error names the log's path only when the file is still there, as after `start` on an existing sandbox. The HTTP status (500) and code (`internal`) are unchanged. Rust crate: these two failures are now `Error::BootFailed(BootFailure)` instead of `Error::Boot(String)`, with the reason, the quoted lines and the log path as methods.
+
 ## [0.14.0] - 2026-12-02
 
 Upgrade notes: `KUMOBAD_MAX_RUNNING=auto` now also caps the limit by CPUs, at the host's CPUs divided by `KUMOBAD_SANDBOX_CPUS` (default 2), so a host with fewer than two CPUs per memory-sized slot runs fewer sandboxes than before: with the defaults, an 8-CPU, 64 GiB host goes from 15 to 4. To keep the old count, put a number in `KUMOBAD_MAX_RUNNING`; `KUMOBAD_SANDBOX_CPUS=1` allows one sandbox per CPU (8 on that host). A number in `KUMOBAD_MAX_RUNNING`, and the default of 4, are unchanged.
