@@ -16,14 +16,12 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+use vstd::prelude::*;
 
 pub const CODE_PREFIX: &str = "kfp1.";
 pub const TOKEN_LIFETIME_MS: u64 = 60 * 60 * 1000;
 const CLIENT_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
-const FAILURE_WINDOW: Duration = Duration::from_secs(60);
-const MAX_FAILURES: usize = 5;
-const PRUNE_PEERS: usize = 1024;
-const MAX_PEERS: usize = 4096;
+const FAILURE_WINDOW: Duration = Duration::from_nanos(WINDOW_NS);
 const STORE_FILE: &str = "pairing-tokens.json";
 const LOCK_FILE: &str = "pairing.lock";
 const DEFAULT_NAME: &str = "kumobad-fleet";
@@ -276,59 +274,394 @@ pub type Peer = Option<IpAddr>;
 
 fn peer_key(peer: Peer) -> Peer {
     match peer {
-        Some(IpAddr::V6(address)) => {
-            let segments = address.segments();
-            Some(IpAddr::V6(Ipv6Addr::new(
-                segments[0],
-                segments[1],
-                segments[2],
-                segments[3],
-                0,
-                0,
-                0,
-                0,
-            )))
-        }
+        Some(IpAddr::V6(address)) => Some(IpAddr::V6(Ipv6Addr::from(slash64(address.segments())))),
         other => other,
     }
 }
 
-#[derive(Default)]
-struct Failures(HashMap<Peer, VecDeque<Instant>>);
+struct Failures {
+    origin: Instant,
+    peers: HashMap<Peer, VecDeque<u64>>,
+}
+
+impl Default for Failures {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            peers: HashMap::new(),
+        }
+    }
+}
 
 impl Failures {
-    fn prune(&mut self, now: Instant) {
-        self.0.retain(|_, failures| {
-            while failures
-                .front()
-                .is_some_and(|failed| now.saturating_duration_since(*failed) >= FAILURE_WINDOW)
-            {
-                failures.pop_front();
-            }
+    fn since_origin(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.origin).as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn prune(&mut self, now: u64) {
+        self.peers.retain(|_, failures| {
+            expire(failures, now);
             !failures.is_empty()
         });
     }
 
     fn refuse(&mut self, peer: Peer, now: Instant) -> Option<Duration> {
-        if self.0.len() >= PRUNE_PEERS {
+        let now = self.since_origin(now);
+        if self.peers.len() >= PRUNE_PEERS {
             self.prune(now);
         }
-        if self.0.len() >= MAX_PEERS && !self.0.contains_key(&peer) {
+        if !admits(self.peers.len(), self.peers.contains_key(&peer)) {
             return Some(FAILURE_WINDOW);
         }
-        let failures = self.0.entry(peer).or_default();
-        while failures
-            .front()
-            .is_some_and(|failed| now.saturating_duration_since(*failed) >= FAILURE_WINDOW)
-        {
-            failures.pop_front();
+        record(self.peers.entry(peer).or_default(), now).map(Duration::from_nanos)
+    }
+}
+
+verus! {
+
+broadcast use vstd::std_specs::vecdeque::group_vec_dequeue_axioms;
+
+const WINDOW_NS: u64 = 60_000_000_000;
+const MAX_FAILURES: usize = 5;
+const PRUNE_PEERS: usize = 1024;
+const MAX_PEERS: usize = 4096;
+
+spec fn stale(now: u64, failed: u64) -> bool {
+    now >= failed && now - failed >= WINDOW_NS
+}
+
+spec fn elapsed(now: u64, failed: u64) -> int {
+    if now >= failed {
+        now - failed
+    } else {
+        0
+    }
+}
+
+spec fn expired(failures: Seq<u64>, now: u64) -> Seq<u64>
+    decreases failures.len(),
+{
+    if failures.len() > 0 && stale(now, failures[0]) {
+        expired(failures.skip(1), now)
+    } else {
+        failures
+    }
+}
+
+spec fn recorded(failures: Seq<u64>, now: u64) -> (Seq<u64>, Option<u64>) {
+    let kept = expired(failures, now);
+    if kept.len() >= MAX_FAILURES {
+        (kept, Some((WINDOW_NS - elapsed(now, kept[0])) as u64))
+    } else {
+        (kept.push(now), None)
+    }
+}
+
+spec fn failures_of<K>(table: Map<K, Seq<u64>>, peer: K) -> Seq<u64> {
+    if table.contains_key(peer) {
+        table[peer]
+    } else {
+        Seq::empty()
+    }
+}
+
+spec fn pruned<K>(table: Map<K, Seq<u64>>, now: u64) -> Map<K, Seq<u64>> {
+    Map::new(
+        table.dom().filter(|peer: K| expired(table[peer], now).len() > 0),
+        |peer: K| expired(table[peer], now),
+    )
+}
+
+spec fn crowded<K>(table: Map<K, Seq<u64>>, now: u64) -> Map<K, Seq<u64>> {
+    if table.len() >= PRUNE_PEERS {
+        pruned(table, now)
+    } else {
+        table
+    }
+}
+
+spec fn refused<K>(table: Map<K, Seq<u64>>, peer: K, now: u64) -> (Map<K, Seq<u64>>, Option<u64>) {
+    let table = crowded(table, now);
+    if table.len() >= MAX_PEERS && !table.contains_key(peer) {
+        (table, Some(WINDOW_NS))
+    } else {
+        let (failures, wait) = recorded(failures_of(table, peer), now);
+        (table.insert(peer, failures), wait)
+    }
+}
+
+spec fn bounded<K>(table: Map<K, Seq<u64>>) -> bool {
+    &&& table.len() <= MAX_PEERS
+    &&& forall|peer: K| #[trigger] table.contains_key(peer) ==> 1 <= table[peer].len() <= MAX_FAILURES
+}
+
+spec fn count(failures: Seq<u64>, counted: spec_fn(u64) -> bool) -> nat
+    decreases failures.len(),
+{
+    if failures.len() == 0 {
+        0
+    } else {
+        (if counted(failures[0]) { 1nat } else { 0nat }) + count(failures.skip(1), counted)
+    }
+}
+
+spec fn live(now: u64) -> spec_fn(u64) -> bool {
+    |failed: u64| !stale(now, failed)
+}
+
+spec fn within(from: u64) -> spec_fn(u64) -> bool {
+    |failed: u64| from <= failed && failed < from + WINDOW_NS
+}
+
+spec fn run<K>(table: Map<K, Seq<u64>>, calls: Seq<(K, u64)>) -> Map<K, Seq<u64>>
+    decreases calls.len(),
+{
+    if calls.len() == 0 {
+        table
+    } else {
+        refused(run(table, calls.drop_last()), calls.last().0, calls.last().1).0
+    }
+}
+
+spec fn answered_403<K>(table: Map<K, Seq<u64>>, calls: Seq<(K, u64)>, peer: K) -> nat
+    decreases calls.len(),
+{
+    if calls.len() == 0 {
+        0
+    } else {
+        let before = run(table, calls.drop_last());
+        let (call, at) = calls.last();
+        answered_403(table, calls.drop_last(), peer) + if call == peer && refused(before, call, at).1 is None {
+            1nat
+        } else {
+            0nat
         }
-        if let Some(first) = failures.front().filter(|_| failures.len() >= MAX_FAILURES) {
-            return Some(FAILURE_WINDOW.saturating_sub(now.saturating_duration_since(*first)));
+    }
+}
+
+proof fn count_at_most_len(failures: Seq<u64>, counted: spec_fn(u64) -> bool)
+    ensures
+        count(failures, counted) <= failures.len(),
+    decreases failures.len(),
+{
+    if failures.len() > 0 {
+        count_at_most_len(failures.skip(1), counted);
+    }
+}
+
+proof fn count_push(failures: Seq<u64>, failed: u64, counted: spec_fn(u64) -> bool)
+    ensures
+        count(failures.push(failed), counted) == count(failures, counted) + if counted(failed) { 1nat } else { 0nat },
+    decreases failures.len(),
+{
+    if failures.len() == 0 {
+        assert(failures.push(failed).skip(1) =~= Seq::<u64>::empty());
+        assert(failures.push(failed)[0] == failed);
+        assert(count(Seq::<u64>::empty(), counted) == 0);
+    } else {
+        assert(failures.push(failed).skip(1) =~= failures.skip(1).push(failed));
+        assert(failures.push(failed)[0] == failures[0]);
+        count_push(failures.skip(1), failed, counted);
+    }
+}
+
+proof fn expiring_keeps_live_failures(failures: Seq<u64>, now: u64, counted: spec_fn(u64) -> bool)
+    requires
+        forall|failed: u64| #[trigger] counted(failed) ==> !stale(now, failed),
+    ensures
+        count(expired(failures, now), counted) == count(failures, counted),
+        expired(failures, now).len() <= failures.len(),
+        expired(failures, now).len() > 0 ==> !stale(now, expired(failures, now)[0]),
+    decreases failures.len(),
+{
+    if failures.len() > 0 && stale(now, failures[0]) {
+        expiring_keeps_live_failures(failures.skip(1), now, counted);
+    }
+}
+
+proof fn live_failures_are_live(now: u64)
+    ensures
+        forall|failed: u64| #[trigger] live(now)(failed) ==> !stale(now, failed),
+{
+}
+
+proof fn window_failures_are_live(from: u64, now: u64)
+    requires
+        within(from)(now),
+    ensures
+        forall|failed: u64| #[trigger] within(from)(failed) ==> !stale(now, failed),
+{
+}
+
+proof fn crowding_keeps_live_failures<K>(table: Map<K, Seq<u64>>, now: u64, peer: K, counted: spec_fn(u64) -> bool)
+    requires
+        forall|failed: u64| #[trigger] counted(failed) ==> !stale(now, failed),
+    ensures
+        count(failures_of(crowded(table, now), peer), counted) == count(failures_of(table, peer), counted),
+{
+    expiring_keeps_live_failures(failures_of(table, peer), now, counted);
+    if table.len() >= PRUNE_PEERS && table.contains_key(peer) && !crowded(table, now).contains_key(peer) {
+        assert(expired(table[peer], now).len() == 0);
+        assert(count(Seq::<u64>::empty(), counted) == 0);
+    }
+}
+
+proof fn a_step_keeps_live_failures<K>(table: Map<K, Seq<u64>>, peer: K, now: u64, other: K, counted: spec_fn(u64) -> bool)
+    requires
+        forall|failed: u64| #[trigger] counted(failed) ==> !stale(now, failed),
+    ensures
+        count(failures_of(refused(table, peer, now).0, other), counted) >= count(failures_of(table, other), counted),
+        refused(table, peer, now).1 is None ==> count(failures_of(refused(table, peer, now).0, peer), counted)
+            == count(failures_of(table, peer), counted) + if counted(now) { 1nat } else { 0nat },
+{
+    let fewer = crowded(table, now);
+    crowding_keeps_live_failures(table, now, other, counted);
+    crowding_keeps_live_failures(table, now, peer, counted);
+    if !(fewer.len() >= MAX_PEERS && !fewer.contains_key(peer)) {
+        let kept = expired(failures_of(fewer, peer), now);
+        expiring_keeps_live_failures(failures_of(fewer, peer), now, counted);
+        if kept.len() < MAX_FAILURES {
+            count_push(kept, now, counted);
         }
+    }
+}
+
+proof fn five_live_failures_lock_the_peer<K>(table: Map<K, Seq<u64>>, peer: K, now: u64)
+    requires
+        count(failures_of(table, peer), live(now)) >= MAX_FAILURES,
+    ensures
+        refused(table, peer, now).1 is Some,
+{
+    live_failures_are_live(now);
+    let fewer = crowded(table, now);
+    crowding_keeps_live_failures(table, now, peer, live(now));
+    expiring_keeps_live_failures(failures_of(fewer, peer), now, live(now));
+    count_at_most_len(expired(failures_of(fewer, peer), now), live(now));
+    count_at_most_len(failures_of(fewer, peer), live(now));
+}
+
+proof fn the_wait_is_at_most_the_window<K>(table: Map<K, Seq<u64>>, peer: K, now: u64)
+    ensures
+        refused(table, peer, now).1 matches Some(wait) ==> 1 <= wait <= WINDOW_NS,
+{
+    live_failures_are_live(now);
+    expiring_keeps_live_failures(failures_of(crowded(table, now), peer), now, live(now));
+}
+
+proof fn the_table_stays_bounded<K>(table: Map<K, Seq<u64>>, peer: K, now: u64)
+    requires
+        bounded(table),
+    ensures
+        bounded(refused(table, peer, now).0),
+{
+    live_failures_are_live(now);
+    let fewer = crowded(table, now);
+    if table.len() >= PRUNE_PEERS {
+        assert(fewer.dom().subset_of(table.dom()));
+        vstd::set_lib::lemma_len_subset(fewer.dom(), table.dom());
+        assert forall|other: K| #[trigger] fewer.contains_key(other) implies 1 <= fewer[other].len() <= MAX_FAILURES by {
+            expiring_keeps_live_failures(table[other], now, live(now));
+        }
+    }
+    if !(fewer.len() >= MAX_PEERS && !fewer.contains_key(peer)) {
+        expiring_keeps_live_failures(failures_of(fewer, peer), now, live(now));
+        let after = refused(table, peer, now).0;
+        assert(after.dom() =~= fewer.dom().insert(peer));
+    }
+}
+
+proof fn a_peer_gets_at_most_five_403s_a_minute<K>(table: Map<K, Seq<u64>>, calls: Seq<(K, u64)>, peer: K, from: u64)
+    requires
+        bounded(table),
+        forall|i: int| 0 <= i < calls.len() ==> #[trigger] within(from)(calls[i].1),
+    ensures
+        bounded(run(table, calls)),
+        count(failures_of(run(table, calls), peer), within(from)) >= count(failures_of(table, peer), within(from))
+            + answered_403(table, calls, peer),
+        answered_403(table, calls, peer) <= MAX_FAILURES,
+    decreases calls.len(),
+{
+    if calls.len() > 0 {
+        let earlier = calls.drop_last();
+        assert forall|i: int| 0 <= i < earlier.len() implies #[trigger] within(from)(earlier[i].1) by {
+            assert(earlier[i] == calls[i]);
+        }
+        a_peer_gets_at_most_five_403s_a_minute(table, earlier, peer, from);
+        let (call, at) = calls.last();
+        assert(within(from)(calls[calls.len() - 1].1));
+        let before = run(table, earlier);
+        window_failures_are_live(from, at);
+        a_step_keeps_live_failures(before, call, at, peer, within(from));
+        the_table_stays_bounded(before, call, at);
+    }
+    count_at_most_len(failures_of(run(table, calls), peer), within(from));
+}
+
+#[allow(clippy::len_zero)]
+fn expire(failures: &mut VecDeque<u64>, now: u64)
+    ensures
+        final(failures)@ == expired(old(failures)@, now),
+{
+    while failures.len() > 0 && now.saturating_sub(failures[0]) >= WINDOW_NS
+        invariant
+            expired(failures@, now) == expired(old(failures)@, now),
+        decreases failures@.len(),
+    {
+        assert(failures@.skip(1) =~= failures@.subrange(1, failures@.len() as int));
+        failures.pop_front();
+    }
+}
+
+fn record(failures: &mut VecDeque<u64>, now: u64) -> (wait: Option<u64>)
+    ensures
+        (final(failures)@, wait) == recorded(old(failures)@, now),
+{
+    proof {
+        live_failures_are_live(now);
+        expiring_keeps_live_failures(failures@, now, live(now));
+    }
+    expire(failures, now);
+    if failures.len() >= MAX_FAILURES {
+        Some(WINDOW_NS - now.saturating_sub(failures[0]))
+    } else {
         failures.push_back(now);
         None
     }
+}
+
+fn admits(peers: usize, known: bool) -> (r: bool)
+    ensures
+        r == !(peers >= MAX_PEERS && !known),
+{
+    peers < MAX_PEERS || known
+}
+
+fn slash64(segments: [u16; 8]) -> (key: [u16; 8])
+    ensures
+        key@ == segments@.take(4) + seq![0u16, 0u16, 0u16, 0u16],
+{
+    let key = [segments[0], segments[1], segments[2], segments[3], 0, 0, 0, 0];
+    assert(key@ =~= segments@.take(4) + seq![0u16, 0u16, 0u16, 0u16]);
+    key
+}
+
+proof fn one_key_per_slash64(left: Seq<u16>, right: Seq<u16>)
+    requires
+        left.len() == 8,
+        right.len() == 8,
+    ensures
+        (left.take(4) + seq![0u16, 0u16, 0u16, 0u16] == right.take(4) + seq![0u16, 0u16, 0u16, 0u16])
+            <==> left.take(4) == right.take(4),
+{
+    let tail = seq![0u16, 0u16, 0u16, 0u16];
+    if left.take(4) + tail == right.take(4) + tail {
+        assert forall|i: int| 0 <= i < 4 implies left.take(4)[i] == right.take(4)[i] by {
+            assert((left.take(4) + tail)[i] == (right.take(4) + tail)[i]);
+        }
+        assert(left.take(4) =~= right.take(4));
+    }
+}
+
 }
 
 pub struct Pairing {
@@ -613,7 +946,7 @@ mod tests {
             failures.refuse(peer(u32::MAX), start + FAILURE_WINDOW),
             None
         );
-        assert!(failures.0.len() <= PRUNE_PEERS);
+        assert!(failures.peers.len() <= PRUNE_PEERS);
     }
 
     #[test]
