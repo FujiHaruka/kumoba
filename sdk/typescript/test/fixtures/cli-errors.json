@@ -1327,6 +1327,71 @@
         "message": "cannot read KUMOBA_CA_FILE <fixtures>/tls/malformed-begin.pem: a PEM block has a malformed BEGIN line",
         "hint": "fix the setting the message names; `kumoba help` lists the variables"
       }
+    },
+    {
+      "name": "a change that never reached kumobad, since it stopped listening after the command list, is not flagged",
+      "args": ["create", "image=default"],
+      "hangup": "gone",
+      "messagePrefix": "Cannot reach kumobad at http://127.0.0.1:",
+      "exit": 3,
+      "error": {
+        "code": "unreachable",
+        "hint": "start it with `kumobad`, or point KUMOBA_URL at a running daemon"
+      }
+    },
+    {
+      "name": "a shell whose connection ends before the shell exits may have run",
+      "args": ["shell", "sbx-1"],
+      "hangup": "shell-drop",
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "reason": "outcome_unknown",
+        "message": "the shell connection ended before the shell exited",
+        "hint": "the command may have run; check its effect before running it again"
+      }
+    },
+    {
+      "name": "a shell whose error reply breaks off may have run",
+      "args": ["shell", "sbx-1"],
+      "hangup": "cut",
+      "messagePrefix": "reading the kumobad response failed: ",
+      "exit": 1,
+      "error": {
+        "code": "protocol",
+        "reason": "outcome_unknown",
+        "hint": "the command may have run; check its effect before running it again"
+      }
+    },
+    {
+      "name": "a key file is read only up to its first key, as in the native CLI",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://localhost:1",
+        "KUMOBA_CA_FILE": "<fixtures>/tls/ca.pem",
+        "KUMOBA_CERT_FILE": "<fixtures>/tls/client.pem",
+        "KUMOBA_KEY_FILE": "<fixtures>/tls/key-then-bad-block.pem"
+      },
+      "messagePrefix": "Cannot reach kumobad at https://localhost:1: ",
+      "exit": 3,
+      "error": {
+        "code": "unreachable",
+        "hint": "start it with `kumobad`, or point KUMOBA_URL at a running daemon"
+      }
+    },
+    {
+      "name": "base64 without padding in a CA file is accepted, as in the native CLI",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://localhost:1",
+        "KUMOBA_CA_FILE": "<fixtures>/tls/unpadded-ca.pem"
+      },
+      "messagePrefix": "Cannot reach kumobad at https://localhost:1: ",
+      "exit": 3,
+      "error": {
+        "code": "unreachable",
+        "hint": "start it with `kumobad`, or point KUMOBA_URL at a running daemon"
+      }
     }
   ]
 }

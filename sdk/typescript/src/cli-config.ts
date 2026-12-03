@@ -41,11 +41,26 @@ type PemItem = { kind: string; der: Buffer };
 class PemProblem extends Error {}
 
 function base64(body: string): Buffer {
-  const text = body.replace(/[\t\n\v\f\r ]/g, "");
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text) || text.length % 4 !== 0) {
-    throw new PemProblem("bad base64 in a PEM block");
+  const bad = () => new PemProblem("bad base64 in a PEM block");
+  const pads: boolean[] = [];
+  for (const character of body) {
+    if ("\t\n\v\f\r ".includes(character)) continue;
+    if (character === "=") pads.push(true);
+    else if (/^[A-Za-z0-9+/]$/.test(character)) pads.push(false);
+    else throw bad();
   }
-  return Buffer.from(text, "base64");
+  let used = pads.length === 0 ? 0 : pads.length - 8 * Math.floor((pads.length - 1) / 8);
+  if (pads.slice(0, pads.length - used).includes(true)) throw bad();
+  let tail = pads.slice(pads.length - used);
+  if (used > 4) {
+    if (tail.slice(0, 4).includes(true)) throw bad();
+    tail = tail.slice(4);
+    used -= 4;
+  }
+  const mask = tail.map((pad) => (pad ? "1" : "0")).join("");
+  const allowed = ["", "0000", "0001", "000", "0011", "00"];
+  if (!allowed.includes(mask)) throw bad();
+  return Buffer.from(body.replace(/[^A-Za-z0-9+/]/g, ""), "base64");
 }
 
 function pemItems(text: string, last?: (kind: string) => boolean): PemItem[] {

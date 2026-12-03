@@ -830,8 +830,15 @@ mod tests {
             .unwrap();
             tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config))
         });
+        let mut listener = Some(listener);
         tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
+            while let Some(Ok((mut stream, _))) = match listener.as_ref() {
+                Some(listener) => Some(listener.accept().await),
+                None => None,
+            } {
+                if mode == "gone" {
+                    listener = None;
+                }
                 let catalog = catalog.clone();
                 let acceptor = acceptor.clone();
                 let case = case.clone();
@@ -858,6 +865,12 @@ mod tests {
                         serve_catalog(&mut stream, &catalog).await;
                         return;
                     }
+                    if mode == "shell-drop" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: kumoba-shell.v1\r\n\r\n")
+                            .await;
+                        return;
+                    }
                     if mode == "cut" {
                         let status = case["response"]["status"].as_u64().unwrap_or(503);
                         let head = format!(
@@ -876,9 +889,17 @@ mod tests {
     async fn fake_daemon(catalog: Value, case: Value) -> u16 {
         use http_body_util::{BodyExt, Full};
         use hyper::body::Bytes;
-        if ["reset", "tls", "tls-garbage", "upload-reset", "cut"]
-            .iter()
-            .any(|mode| case["hangup"] == *mode)
+        if [
+            "reset",
+            "tls",
+            "tls-garbage",
+            "upload-reset",
+            "cut",
+            "gone",
+            "shell-drop",
+        ]
+        .iter()
+        .any(|mode| case["hangup"] == *mode)
         {
             return breaking_daemon(catalog, case).await;
         }

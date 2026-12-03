@@ -247,6 +247,15 @@ function connection(outgoing: ClientRequest): () => boolean {
 
 type Stage = "send" | "reply";
 
+async function* watched(body: Body, source: { error?: unknown }): AsyncGenerator<Uint8Array> {
+  try {
+    for await (const chunk of body) yield chunk;
+  } catch (error) {
+    source.error = error;
+    throw error;
+  }
+}
+
 export class Http {
   readonly endpoint: Endpoint;
   private readonly display: string;
@@ -315,23 +324,21 @@ export class Http {
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
       const outgoing = this.request(options);
       const connected = connection(outgoing);
-      const fail = (cause: unknown) =>
-        reject(this.sendFailure(cause, connected(), init.method, init.signal));
+      const source: { error?: unknown } = {};
+      const fail = (cause: unknown) => {
+        if (init.signal?.aborted) reject(abortedError(init.signal));
+        else if ("error" in source && cause === source.error) reject(cause);
+        else reject(this.sendFailure(cause, connected(), init.method, init.signal));
+      };
       outgoing.on("response", resolve);
       outgoing.on("error", fail);
-      if (init.body) pipeline(Readable.from(init.body), outgoing).catch(fail);
+      if (init.body) pipeline(Readable.from(watched(init.body, source)), outgoing).catch(fail);
       else outgoing.end(payload);
     });
     const status = response.statusCode ?? 500;
     if (status < 400) return response;
     const body = await this.body(response, init.signal, init.method);
     throw responseError(status, body, response.headers);
-  }
-
-  failure(cause: unknown, signal: AbortSignal | undefined, stage: "connect" | "lost" = "connect") {
-    if (signal?.aborted) return abortedError(signal);
-    if (cause instanceof KumobaError) return cause;
-    return wrapTransportError(cause, this.display, stage);
   }
 
   lostAfter(cause: unknown, signal: AbortSignal | undefined, method: string): KumobaError {
@@ -357,7 +364,7 @@ export class Http {
         cause,
       });
     }
-    const error = wrapTransportError(cause, this.display, stage === "send" ? "connect" : "lost");
+    const error = wrapTransportError(cause, this.display, "lost");
     if (safe) return error;
     return new KumobaError(error.message, {
       status: error.status,
@@ -404,11 +411,14 @@ export class Http {
   async json<T>(schema: z.ZodType<T>, init: HttpInit): Promise<T> {
     const response = await this.open(init);
     const text = (await this.body(response, init.signal, init.method)).toString("utf8");
-    const result = schema.safeParse(safeJson(text));
+    const value = safeJson(text);
+    const result = schema.safeParse(value);
     if (!result.success) {
+      const unknown = value === undefined && init.method !== "GET";
       throw new KumobaError(`kumobad returned an unexpected ${init.method} ${init.path} response`, {
         status: 502,
         code: "protocol",
+        ...(unknown ? { reason: "outcome_unknown" } : {}),
         cause: result.error,
       });
     }

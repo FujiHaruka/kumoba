@@ -112,6 +112,8 @@ export type FakeKumobad = {
   capacityExtra: Record<string, unknown>;
   createRefusal: { status: number; body: unknown } | undefined;
   createDrop: boolean;
+  createGarbled: boolean;
+  uploadCut: boolean;
   pruneQueries: string[];
   pruneReply: unknown;
   pruneStatus: number;
@@ -221,6 +223,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     capacityExtra: {},
     createRefusal: undefined,
     createDrop: false,
+    createGarbled: false,
+    uploadCut: false,
     pruneQueries: [],
     pruneReply: { dryRun: false, sandboxes: [], freedBytes: 0 },
     pruneStatus: 200,
@@ -456,6 +460,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         }
         if (fake.createDrop) {
           response.socket?.destroy();
+          return;
+        }
+        if (fake.createGarbled) {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end("not json");
           return;
         }
         counter += 1;
@@ -708,6 +717,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       } else if (action === "files" && method === "PUT") {
         const filePath = url.searchParams.get("path") ?? "";
         sandbox.files.set(filePath, await body(request));
+        if (fake.uploadCut) {
+          response.writeHead(200, { "content-type": "application/json", "content-length": "50" });
+          response.write("{", () => response.destroy());
+          return;
+        }
         send(response, 200, { written: sandbox.files.get(filePath)?.length });
       } else if (action === "files" && method === "GET") {
         const content = sandbox.files.get(url.searchParams.get("path") ?? "");

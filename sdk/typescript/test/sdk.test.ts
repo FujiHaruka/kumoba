@@ -1,4 +1,6 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpsServer } from "node:https";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -343,6 +345,87 @@ describe("running capacity", () => {
     expect(refused).toMatchObject({ status: 507, code: "disk_full", retryable: false });
     expect((refused as KumobaError).diskFullHosts).toBeUndefined();
     expect(fake.sandboxes.size).toBe(0);
+  });
+
+  it("passes an error from the upload's own source through unchanged", async () => {
+    const sandbox = await kumoba.create();
+    for (let round = 0; round < 3; round += 1) {
+      const missing = await sandbox.files
+        .upload("/nonexistent/kumoba-upload", "/x")
+        .catch((error: unknown) => error);
+      expect(missing).not.toBeInstanceOf(KumobaError);
+      expect((missing as NodeJS.ErrnoException).code).toBe("ENOENT");
+    }
+    const own = new Error("my source broke");
+    const broken = (async function* () {
+      yield* [];
+      throw own;
+    })();
+    expect(await sandbox.files.write("/x", broken).catch((error: unknown) => error)).toBe(own);
+    const later = new Error("my source broke later");
+    const midway = (async function* () {
+      yield Buffer.from("a");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      throw later;
+    })();
+    expect(await sandbox.files.write("/x", midway).catch((error: unknown) => error)).toBe(later);
+  });
+
+  it("flags a write whose reply breaks off, since the write is not a read", async () => {
+    const sandbox = await kumoba.create();
+    fake.uploadCut = true;
+    expect(await sandbox.files.write("/x", "hi").catch((error: unknown) => error)).toMatchObject({
+      code: "unreachable",
+      reason: "outcome_unknown",
+      retryable: false,
+    });
+  });
+
+  it("flags a create answered with something other than JSON", async () => {
+    fake.createGarbled = true;
+    const garbled = await kumoba.create().catch((error: unknown) => error);
+    expect(garbled).toMatchObject({ code: "protocol", reason: "outcome_unknown" });
+  });
+
+  it("does not flag a create that never connected", async () => {
+    const refused = await new Kumoba({ url: "http://127.0.0.1:1", token: "t" })
+      .create()
+      .catch((error: unknown) => error);
+    expect(refused).toMatchObject({ code: "unreachable", retryable: true });
+    expect((refused as KumobaError).reason).toBeUndefined();
+    expect((refused as KumobaError).message).toMatch(/^Cannot reach kumobad/);
+  });
+
+  it("does not flag a create that TLS refused for its client certificate", async () => {
+    const pem = (name: string) =>
+      readFileSync(fileURLToPath(new URL(`./fixtures/tls/${name}`, import.meta.url)));
+    const server = createHttpsServer(
+      {
+        cert: pem("server.pem"),
+        key: pem("server-key.pem"),
+        ca: pem("ca.pem"),
+        requestCert: true,
+        rejectUnauthorized: true,
+        minVersion: "TLSv1.3",
+      },
+      (_request, response) => response.end("{}")
+    );
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const refused = await new Kumoba({
+        url: `https://127.0.0.1:${String(port)}`,
+        token: "t",
+        ca: pem("ca.pem"),
+      })
+        .create()
+        .catch((error: unknown) => error);
+      expect(refused).toMatchObject({ code: "unreachable", retryable: true });
+      expect((refused as KumobaError).reason).toBeUndefined();
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it("never marks a create the connection dropped after sending as retryable", async () => {

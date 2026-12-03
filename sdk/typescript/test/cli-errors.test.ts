@@ -21,7 +21,16 @@ type Case = {
   catalog?: boolean;
   bigCatalog?: boolean;
   unreachable?: boolean;
-  hangup?: boolean | "command" | "reset" | "tls" | "tls-garbage" | "upload-reset" | "cut";
+  hangup?:
+    | boolean
+    | "command"
+    | "reset"
+    | "tls"
+    | "tls-garbage"
+    | "upload-reset"
+    | "cut"
+    | "gone"
+    | "shell-drop";
   response?: { status: number; headers?: Record<string, string>; body: unknown };
   messagePrefix?: string;
   messageSuffix?: string;
@@ -51,8 +60,11 @@ const cases = (
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 let servers: { close: (done: () => void) => void }[] = [];
+let sockets = new Set<Socket>();
 
 afterEach(async () => {
+  for (const socket of sockets) socket.destroy();
+  sockets = new Set();
   await Promise.all(
     servers.map((server) => new Promise((resolve) => server.close(() => resolve(undefined))))
   );
@@ -95,6 +107,7 @@ async function fakeDaemon(test: Case): Promise<string> {
       response.writeHead(200, { "content-type": "application/json" });
       const padding = test.bigCatalog ? " ".repeat(16 * 1024 * 1024) : "";
       response.end(`${padding}${JSON.stringify({ version: "fake", ...catalog })}`);
+      if (mode === "gone") http.close();
       return;
     }
     const reply = test.response ?? { status: 500, body: {} };
@@ -102,6 +115,17 @@ async function fakeDaemon(test: Case): Promise<string> {
     response.end(typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body));
   };
   const http = createServer(handler);
+  http.on("upgrade", (_request: IncomingMessage, socket: Socket) => {
+    if (test.hangup === "shell-drop") {
+      socket.end(
+        "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: kumoba-shell.v1\r\n\r\n"
+      );
+    } else {
+      socket.end(
+        "HTTP/1.1 503 X\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{"
+      );
+    }
+  });
   const tls = typeof test.hangup === "string" && test.hangup.startsWith("tls");
   const secureContext = createSecureContext({
     cert: readFileSync(join(fixtures, "tls/server.pem")),
@@ -114,6 +138,7 @@ async function fakeDaemon(test: Case): Promise<string> {
         http.emit("connection", secure);
       })
     : http;
+  server.on("connection", (socket: Socket) => sockets.add(socket));
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = String((server.address() as AddressInfo).port);
