@@ -4,12 +4,12 @@
 [![Release](https://img.shields.io/github/v/release/Parassharmaa/kumoba?sort=semver)](https://github.com/Parassharmaa/kumoba/releases/latest)
 [![npm](https://img.shields.io/npm/v/kumoba?label=npm)](https://www.npmjs.com/package/kumoba)
 [![crates.io](https://img.shields.io/crates/v/kumobad?label=crates.io)](https://crates.io/crates/kumobad)
-[![Status](https://img.shields.io/badge/status-alpha-orange)](https://parassharmaa.github.io/kumoba/getting-started)
-[![Docs](https://img.shields.io/badge/docs-kumoba-0f766e)](https://parassharmaa.github.io/kumoba/)
+[![Status](https://img.shields.io/badge/status-alpha-orange)](https://kumoba.dev/getting-started)
+[![Docs](https://img.shields.io/badge/docs-kumoba.dev-0f766e)](https://kumoba.dev)
 
 **Fast sandboxes for AI agents.** Each sandbox is a real VM that boots in under a second, on your laptop, your servers or your cloud.
 
-**[Documentation](https://parassharmaa.github.io/kumoba/)** · [日本語](https://parassharmaa.github.io/kumoba/ja/) · [Changelog](CHANGELOG.md)
+**[Documentation](https://kumoba.dev)** · [日本語](https://kumoba.dev/ja) · [Changelog](CHANGELOG.md)
 
 > **Alpha.** Every release is installed and tested on real VMs, but the API, CLI and image format may change between 0.x releases.
 
@@ -17,7 +17,7 @@
 - **Real VMs.** Each sandbox has its own kernel, not a shared one.
 - **Built for agents.** A CLI and SDKs where every command has a JSON Schema and returns the guest's exit code.
 - **Safe by default.** Egress allowlists, secrets that never enter the VM, a log of every connection.
-- **Live desktop.** Watch and drive a sandbox's desktop from your browser in kumoba's own viewer. Text stays sharp, scrolling and video stay smooth, and Linux and macOS sandboxes both have it. The engine also [runs on its own](https://parassharmaa.github.io/kumoba/guide/live-view-anywhere) as a VNC replacement in any container.
+- **Live desktop.** Watch and drive a sandbox's desktop from your browser in kumoba's own viewer. Text stays sharp, scrolling and video stay smooth, and Linux and macOS sandboxes both have it. The engine also [runs on its own](https://kumoba.dev/guide/live-view-anywhere) as a VNC replacement in any container.
 - **macOS too.** On an Apple silicon Mac, sandboxes can run macOS as well as Linux. A macOS sandbox boots in about 10 to 25 seconds.
 - **Runs anywhere.** Your laptop, your servers, your cloud. Apache-2.0.
 
@@ -27,7 +27,7 @@
 **1. Install.** On macOS, install libkrun first: `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd`. On Linux (glibc 2.28 or later, such as RHEL 8 or Ubuntu 20.04) you need `/dev/kvm` and `zstd`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Parassharmaa/kumoba/main/scripts/install.sh | bash
+curl -fsSL https://kumoba.dev/install.sh | bash
 export PATH="$HOME/.kumoba/bin:$PATH"     # add this to your shell profile
 ```
 
@@ -85,10 +85,10 @@ await sandbox.delete();
 
 | | |
 | --- | --- |
-| Guides | [Run code once](https://parassharmaa.github.io/kumoba/guide/run-code) · [Work in a sandbox](https://parassharmaa.github.io/kumoba/guide/sandboxes) · [Live desktop](https://parassharmaa.github.io/kumoba/guide/desktop) · [macOS sandboxes](https://parassharmaa.github.io/kumoba/guide/macos) · [Network access](https://parassharmaa.github.io/kumoba/guide/network) · [Secrets](https://parassharmaa.github.io/kumoba/guide/secrets) |
-| Reference | [CLI](https://parassharmaa.github.io/kumoba/cli) · [TypeScript SDK](https://parassharmaa.github.io/kumoba/typescript) · [Rust](https://parassharmaa.github.io/kumoba/rust) · [HTTP API](https://parassharmaa.github.io/kumoba/http-api) · [Configuration](https://parassharmaa.github.io/kumoba/configuration) |
-| Operate | [Install options](https://parassharmaa.github.io/kumoba/install) · [Run as a service](https://parassharmaa.github.io/kumoba/service) · [Security](https://parassharmaa.github.io/kumoba/security) · [Troubleshooting](https://parassharmaa.github.io/kumoba/troubleshooting) |
-| Contribute | [Contributing](CONTRIBUTING.md) · [How it works](https://parassharmaa.github.io/kumoba/architecture) · [Releasing](docs/releasing.md) |
+| Guides | [Run code once](https://kumoba.dev/guide/run-code) · [Work in a sandbox](https://kumoba.dev/guide/sandboxes) · [Live desktop](https://kumoba.dev/guide/desktop) · [macOS sandboxes](https://kumoba.dev/guide/macos) · [Network access](https://kumoba.dev/guide/network) · [Secrets](https://kumoba.dev/guide/secrets) |
+| Reference | [CLI](https://kumoba.dev/cli) · [TypeScript SDK](https://kumoba.dev/typescript) · [Rust](https://kumoba.dev/rust) · [HTTP API](https://kumoba.dev/http-api) · [Configuration](https://kumoba.dev/configuration) |
+| Operate | [Install options](https://kumoba.dev/install) · [Run as a service](https://kumoba.dev/service) · [Security](https://kumoba.dev/security) · [Troubleshooting](https://kumoba.dev/troubleshooting) |
+| Contribute | [Contributing](CONTRIBUTING.md) · [How it works](https://kumoba.dev/architecture) · [Releasing](docs/releasing.md) |
 
 ## License
 

@@ -81,7 +81,7 @@ A change users can notice gets a line under `## [Unreleased]` in `CHANGELOG.md`;
 
 ## Writing docs
 
-The site at [parassharmaa.github.io/kumoba](https://parassharmaa.github.io/kumoba/) is built with VitePress from `docs/`; `scripts/build-site.sh` builds it and fails on dead links, and CI runs it. Several pages include sections of `README.md` through `<!-- #region name -->` markers, so edit the README rather than copying text.
+The site at [kumoba.dev](https://kumoba.dev) is built with VitePress from `docs/` and deployed by Vercel from `vercel.json`. `scripts/build-site.sh` builds it, fails on dead links and on inline scripts that the Content-Security-Policy in `vercel.json` does not allow, and CI runs it. Several pages include sections of `README.md` through `<!-- #region name -->` markers, so edit the README rather than copying text.
 
 - Put a page where its reader needs it: the tutorial (`getting-started.md`) teaches by doing, how-to guides (`docs/guide/`) solve one task, reference pages list facts, and explanation pages say why.
 - Write to the reader as "you", in the active voice, present tense. Put conditions before instructions ("To keep a server running, start it with `setsid`").

@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
 repository = "https://github.com/Parassharmaa/kumoba"
-homepage = "https://github.com/Parassharmaa/kumoba"
+homepage = "https://kumoba.dev"
 keywords = ["sandbox", "microvm", "libkrun", "agents", "isolation"]
 categories = ["virtualization", "development-tools"]
 
