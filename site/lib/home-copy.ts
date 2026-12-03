@@ -56,13 +56,13 @@ export const homeCopy: Record<Lang, HomeCopy> = {
         scene: "timeline",
         title: "Fast",
         body: "Create, boot, run and delete in about half a second on an Apple silicon Mac.",
-        alt: "Four segments labelled create, boot, run and delete that fill in sequence",
+        alt: "Four blocks labelled create, boot, run and delete filling in one after another",
       },
       {
         scene: "desktop",
         title: "Live desktop",
         body: "Watch and drive a sandbox's desktop from your browser in kumoba's own viewer. Linux and macOS sandboxes both have it.",
-        alt: "A desktop with two windows and a moving cursor, linked to a small browser that shows the same screen",
+        alt: "A sandbox desktop with moving windows and a cursor, mirrored onto a smaller plate labelled your browser",
       },
       {
         scene: "anywhere",
@@ -71,7 +71,7 @@ export const homeCopy: Record<Lang, HomeCopy> = {
         alt: "A laptop, a server and a cloud stack on one base plate, each lighting up in turn",
       },
     ],
-    sceneLabels: { fast: "about half a second on an Apple silicon Mac", license: "Apache-2.0" },
+    sceneLabels: { fastTime: "about half a second", fastWhere: "on an Apple silicon Mac" },
     codeTitle: "Use it from code",
     codeBody: "Install the SDK with `npm install kumoba`. `new Kumoba()` finds the daemon by itself, and `run` returns the guest's exit code, stdout and stderr.",
     codeLinks: [
@@ -131,7 +131,7 @@ export const homeCopy: Record<Lang, HomeCopy> = {
         alt: "ノートPC、サーバー、クラウドが1枚の台の上に並び、順に光る図",
       },
     ],
-    sceneLabels: { fast: "Apple silicon Macで約0.5秒", license: "Apache-2.0" },
+    sceneLabels: { fastTime: "約0.5秒", fastWhere: "Apple silicon Macの場合" },
     codeTitle: "コードから使う",
     codeBody: "`npm install kumoba`でSDKをインストールします。`new Kumoba()`はデーモンを自動で見つけ、`run`はゲストの終了コード、標準出力、標準エラー出力を返します。",
     codeLinks: [

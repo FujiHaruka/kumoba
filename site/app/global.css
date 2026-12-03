@@ -64,9 +64,19 @@ html:not(.dark) .shiki code span[style*="--shiki-light:#6E7781"] {
   fill: var(--k-muted);
 }
 
-.k-scene-caption {
-  font-size: 13px;
-  fill: var(--k-fg);
+.k-scene-strong {
+  font-size: 12px;
+  fill: var(--k-accent);
+}
+
+@media (max-width: 639px) {
+  .k-scene .k-scene-wide {
+    display: none;
+  }
+
+  .k-scene[data-scene="desktop"] g[data-ops] {
+    transform: translate(19%, 14%);
+  }
 }
 
 html {
