@@ -433,10 +433,10 @@ Environment, all optional:
                         directly instead of through the upstream proxy
   KUMOBAD_UPSTREAM_PROXY_CONNECT  what the proxy CONNECT names: address (the checked IP,
                         default) or host (the name, for proxies with domain rules)
-  KUMOBAD_DISK_MODE     auto (default) gives each sandbox a clone of its image where the
-                        filesystem can clone files, and otherwise, on Linux, a copy-on-write
-                        layer over one shared copy of the image; copy makes a full copy for
-                        every sandbox, as kumobad 0.10 did
+  KUMOBAD_DISK_MODE     auto (default) gives each sandbox a copy-on-write layer over one
+                        shared copy of its image on macOS and on Linux filesystems that can't
+                        clone files, and a clone of that copy on XFS and Btrfs; copy makes a
+                        full copy for every sandbox, as kumobad 0.10 did
   KUMOBAD_LIBKRUN       libkrun to load (default: ../lib next to kumobad, then the system)
   KUMOBAD_LIBKRUNFW     libkrunfw to load (default: ../lib next to kumobad, then the system)
 ";
