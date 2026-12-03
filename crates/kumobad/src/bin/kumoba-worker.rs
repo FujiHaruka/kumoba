@@ -50,7 +50,7 @@ fn main() {
         eprintln!("kumoba-worker: {error}");
         if cfg!(target_os = "macos") {
             eprintln!(
-                "kumoba-worker: on macOS this binary needs the com.apple.security.hypervisor and com.apple.security.virtualization entitlements; sign it as described at https://parassharmaa.github.io/kumoba/install"
+                "kumoba-worker: on macOS this binary needs the com.apple.security.hypervisor and com.apple.security.virtualization entitlements; sign it as described at https://kumoba.dev/install"
             );
         }
         std::process::exit(125);

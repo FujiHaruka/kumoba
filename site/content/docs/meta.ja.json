@@ -1,0 +1,26 @@
+{
+  "title": "ドキュメント",
+  "pages": [
+    "---チュートリアル---",
+    "getting-started",
+    "---ハウツー---",
+    "guide/run-code",
+    "guide/shell",
+    "guide/desktop",
+    "guide/live-view-anywhere",
+    "guide/macos",
+    "guide/remote-daemon",
+    "guide/fleet",
+    "troubleshooting",
+    "---英語のドキュメント---",
+    "[サンドボックスで作業する](/guide/sandboxes)",
+    "[Webアプリを開く](/guide/expose)",
+    "[ネットワークを制御する](/guide/network)",
+    "[シークレットを使う](/guide/secrets)",
+    "[CLIリファレンス](/cli)",
+    "[HTTP API](/http-api)",
+    "[設定](/configuration)",
+    "[仕組み](/architecture)",
+    "[セキュリティモデル](/security)"
+  ]
+}

@@ -16,6 +16,6 @@ notes=$(awk -v v="$version" '
 [[ -n "$notes" ]] || { echo "CHANGELOG.md has no section for $version" >&2; exit 1; }
 printf '%s\n' "$notes"
 printf '\n## Install\n\n'
-printf '```sh\ncurl -fsSL https://raw.githubusercontent.com/Parassharmaa/kumoba/main/scripts/install.sh | KUMOBA_VERSION=%s bash\nnpm install kumoba@%s\n```\n\n' "$version" "$version"
+printf '```sh\ncurl -fsSL https://kumoba.dev/install.sh | KUMOBA_VERSION=%s bash\nnpm install kumoba@%s\n```\n\n' "$version" "$version"
 printf 'The installer puts the `kumobad` daemon, the `kumoba` CLI, `kumoba-worker` and the `default` image into `~/.kumoba`; `npx kumoba` gives the same CLI through npm; on macOS install libkrun first with `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd`. `cargo install kumobad@%s` builds the daemon and worker from crates.io instead, and the Rust library is `cargo add kumoba@%s`.\n\n' "$version" "$version"
 printf 'The files below are the host tarballs (Linux ones bundle the patched libkrun and libkrunfw; the macOS worker is signed for Hypervisor.framework), the `default` and `test` guest images for each architecture, and `SHA256SUMS`. Guest images from an earlier release must be replaced when the protocol version changes.\n'

@@ -30,7 +30,8 @@ scripts/serve.sh                 # kumobad with the built images
 | `crates/kumoba-view-wasm` | The decoder built as WebAssembly for the browser client; `scripts/build-view.sh` writes it into `sdk/typescript/src/view/codec.ts` and bundles the client into `crates/kumoba-view/viewer/view.js` |
 | `sdk/typescript` | `kumoba` npm package: SDK, CLI and the browser client `kumoba/view` |
 | `images/` | Guest image recipes |
-| `docs/` | This site |
+| `site/` | The kumoba.dev site: Next.js and Fumadocs, with the pages in `site/content/docs` |
+| `docs/` | Repository docs read on GitHub, such as `docs/releasing.md`, which the site also includes |
 | `patches/` | libkrun patches |
 | `scripts/` | Build, test, release and CI entry points |
 
@@ -56,7 +57,7 @@ On Linux run `scripts/prepare-linux-host.sh` once and `source .local/linux-host.
 
 Some security rules are proved with [Verus](https://github.com/verus-lang/verus) rather than only tested: the code inside a `verus!` block carries its specification, and `scripts/verify.sh` checks that the code meets it. It downloads the pinned Verus release into `.local/verus`, installs the Rust toolchain that release needs, and verifies `crates/kumoba`, `crates/kumoba-view-codec` and `crates/kumobad`. A normal `cargo build` ignores the proofs, so you need Verus only when you change code inside a `verus!` block.
 
-The first proof is the always-blocked address list in `crates/kumoba/src/egress/address.rs`. Its specification restates the address ranges of the [Always blocked](docs/http-api.md#always-blocked) table, and the proof shows three things: the checks refuse exactly those ranges, except IPv4-mapped IPv6 addresses; an IPv4-mapped address gets the same answer as the IPv4 address it embeds; and the IPv4-compatible, SIIT, NAT64 and 6to4 forms of any IPv4 address are always refused. The host's own addresses, the last row of the table, are checked outside the proof. A change to the checks fails the proof until the specification says the same, so change the docs table with it.
+The first proof is the always-blocked address list in `crates/kumoba/src/egress/address.rs`. Its specification restates the address ranges of the [Always blocked](site/content/docs/http-api.md#always-blocked) table, and the proof shows three things: the checks refuse exactly those ranges, except IPv4-mapped IPv6 addresses; an IPv4-mapped address gets the same answer as the IPv4 address it embeds; and the IPv4-compatible, SIIT, NAT64 and 6to4 forms of any IPv4 address are always refused. The host's own addresses, the last row of the table, are checked outside the proof. A change to the checks fails the proof until the specification says the same, so change the docs table with it.
 
 ### Try the macOS live view without a macOS image
 
@@ -81,11 +82,12 @@ A change users can notice gets a line under `## [Unreleased]` in `CHANGELOG.md`;
 
 ## Writing docs
 
-The site at [parassharmaa.github.io/kumoba](https://parassharmaa.github.io/kumoba/) is built with VitePress from `docs/`; `scripts/build-site.sh` builds it and fails on dead links, and CI runs it. Several pages include sections of `README.md` through `<!-- #region name -->` markers, so edit the README rather than copying text.
+The site at [kumoba.dev](https://kumoba.dev) is a Next.js app in `site/` built with Fumadocs, and Vercel deploys it. `scripts/build-site.sh` builds it and fails on dead links, and CI runs it. Pages are Markdown files in `site/content/docs`, and the sidebar order is in `meta.json`. Every page is also served as Markdown at its URL plus `.md`, and `/llms.txt` lists them for agents. A page includes a repository file with `<!--@include: ../../../CHANGELOG.md{3,}-->`, or a part of one marked with `<!-- #region name -->` and `<!-- #endregion name -->` through `#name`, so edit the README rather than copying text.
 
-- Put a page where its reader needs it: the tutorial (`getting-started.md`) teaches by doing, how-to guides (`docs/guide/`) solve one task, reference pages list facts, and explanation pages say why.
+- Put a page where its reader needs it: the tutorial (`getting-started.md`) teaches by doing, how-to guides (`site/content/docs/guide/`) solve one task, reference pages list facts, and explanation pages say why.
 - Write to the reader as "you", in the active voice, present tense. Put conditions before instructions ("To keep a server running, start it with `setsid`").
 - Number the steps of a procedure, one action per step, and state what the reader needs before the first step.
 - Every command must run as written on a fresh install. Run it before you commit it.
 - Where a page shows the current release, as in a `KUMOBA_VERSION` example, write `version` between two `@` signs instead of a number. The site build puts in the version from `Cargo.toml`, so examples never name an old release.
-- Japanese pages live in `docs/ja/` and follow the JTF style: です/ます form, half-width letters and digits with no spaces around them, and commands, flags and code left in English. When an English page changes, update its Japanese page or mark the difference.
+- A note or warning is a GitHub alert, `> [!NOTE]` or `> [!WARNING]`, which the site shows as a callout.
+- Japanese pages sit next to their English page as `<name>.ja.md`, with the sidebar in `meta.ja.json`, and follow the JTF style: です/ます form, half-width letters and digits with no spaces around them, and commands, flags and code left in English. When an English page changes, update its Japanese page or mark the difference.

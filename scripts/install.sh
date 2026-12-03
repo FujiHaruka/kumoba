@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs kumobad, kumoba-worker and a guest image from a GitHub release into ~/.kumoba:
-#   curl -fsSL https://raw.githubusercontent.com/Parassharmaa/kumoba/main/scripts/install.sh | bash
+#   curl -fsSL https://kumoba.dev/install.sh | bash
 # Also run by scripts/release-smoke.sh against the release files before they are published.
 # Settings, all optional:
 #   KUMOBA_VERSION       release to install, e.g. 0.1.0 (default: the latest release)
