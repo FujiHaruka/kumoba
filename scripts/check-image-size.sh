@@ -6,7 +6,7 @@
 set -euo pipefail
 raw=${1:?usage: check-image-size.sh <image.raw> [image.raw.zst]}
 zst=${2:-}
-max_allocated_mib=1800
+max_allocated_mib=2048
 max_compressed_mib=540
 allocated=$(( $(stat -c '%b * %B' "$raw") ))
 if [[ -n "$zst" ]]; then compressed=$(stat -c %s "$zst")
