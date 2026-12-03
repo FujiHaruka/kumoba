@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime},
 };
+use vstd::prelude::*;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const POLL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -390,9 +391,36 @@ impl Host {
     }
 }
 
-fn room(total: i64, taken: i64, placed: u64) -> i64 {
+verus! {
+
+spec fn clamped(exact: int) -> int {
+    if exact < i64::MIN {
+        i64::MIN as int
+    } else if exact > i64::MAX {
+        i64::MAX as int
+    } else {
+        exact
+    }
+}
+
+fn room(total: i64, taken: i64, placed: u64) -> (r: i64)
+    ensures
+        r == clamped(total - taken - placed),
+        r > 0 <==> total - taken - placed > 0,
+        r <= total - taken - placed || r == i64::MIN,
+{
     let exact = i128::from(total) - i128::from(taken) - i128::from(placed);
     i64::try_from(exact).unwrap_or(if exact < 0 { i64::MIN } else { i64::MAX })
+}
+
+proof fn room_keeps_the_ranking(fewer: int, more: int)
+    requires
+        fewer <= more,
+    ensures
+        clamped(fewer) <= clamped(more),
+{
+}
+
 }
 
 pub struct Registry {

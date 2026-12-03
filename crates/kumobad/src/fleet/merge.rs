@@ -7,6 +7,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::{Method, Request, Response, body::Incoming};
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, sync::Arc};
+use vstd::prelude::*;
 
 fn reachable(fleet: &Fleet) -> Vec<Arc<Host>> {
     fleet
@@ -125,11 +126,10 @@ pub async fn capacity(fleet: &Fleet) -> Response<Body> {
                 "memoryMibBudget",
             ] {
                 if let Some(number) = capacity[field].as_u64() {
-                    let sum = total
-                        .get(field)
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        .saturating_add(number);
+                    let sum = added(
+                        total.get(field).and_then(Value::as_u64).unwrap_or(0),
+                        number,
+                    );
                     total.insert(field.into(), sum.into());
                 }
             }
@@ -148,6 +148,20 @@ pub async fn capacity(fleet: &Fleet) -> Response<Body> {
     total.insert("draining".into(), (!any_active).into());
     total.insert("hosts".into(), listed.into());
     json_response(200, Value::Object(total))
+}
+
+verus! {
+
+fn added(sum: u64, number: u64) -> (r: u64)
+    ensures
+        r >= sum,
+        r >= number,
+        sum + number <= u64::MAX ==> r == sum + number,
+        sum + number > u64::MAX ==> r == u64::MAX,
+{
+    sum.saturating_add(number)
+}
+
 }
 
 pub async fn list(fleet: &Fleet, request: &Request<Incoming>) -> ApiResult<Response<Body>> {
