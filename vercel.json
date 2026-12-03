@@ -4,9 +4,18 @@
   "installCommand": "",
   "buildCommand": "bash scripts/build-site.sh",
   "outputDirectory": "docs/.vitepress/dist",
+  "ignoreCommand": "git diff --quiet HEAD^ HEAD -- docs scripts/install.sh scripts/build-site.sh scripts/check-site-csp.mjs README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md Cargo.toml vercel.json",
   "cleanUrls": true,
   "trailingSlash": false,
-  "redirects": [{ "source": "/kumoba/:path*", "destination": "/:path*", "permanent": true }],
+  "redirects": [
+    {
+      "source": "/:path*",
+      "has": [{ "type": "host", "value": "www.kumoba.dev" }],
+      "destination": "https://kumoba.dev/:path*",
+      "permanent": true
+    },
+    { "source": "/kumoba/:path*", "destination": "/:path*", "permanent": true }
+  ],
   "headers": [
     {
       "source": "/(.*)",
