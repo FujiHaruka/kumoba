@@ -43,7 +43,7 @@ while IFS= read -r file; do
     *) path=$route old=$route.html ;;
   esac
   mkdir -p "$out/$(dirname "$old")"
-  stub "$site${path:+/$path}" > "$out/$old"
+  stub "$site/$path" > "$out/$old"
   count=$((count + 1))
 done < <(find "$app" -name '*.html' | sort)
 
