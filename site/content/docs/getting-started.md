@@ -42,7 +42,7 @@ If the machine your code runs on has neither, run kumobad on one that does and [
 
 - `kumoba --version` prints `kumoba @version@`.
 - `kumobad` prints one JSON line per event to the terminal. The line with `"event":"ready"` means it serves requests.
-- @@EXPECTED_RUN@@
+- `kumoba run` prints a line that starts with `Linux-`: the platform of the sandbox's own Linux kernel, also on a Mac.
 - `kumoba create -q` prints the new sandbox's id, which the commands after it use.
 - `kumoba desktop --open` opens a page in your browser with the sandbox's xfce desktop, which you can use with the keyboard and mouse.
 

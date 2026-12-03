@@ -94,7 +94,7 @@ kumoba delete "$id"
 
 - `kumoba --version`は`kumoba @version@`と表示します。
 - `kumobad`はイベントごとにJSONを1行ずつターミナルに出力します。`"event":"ready"`の行が出れば、リクエストを受け付けています。
-- @@EXPECTED_RUN_JA@@
+- `kumoba run`は`Linux-`で始まる行を表示します。Macで実行しても、サンドボックス自身のLinuxカーネルの情報が表示されます。
 - `kumoba create -q`は新しいサンドボックスのIDを表示します。後のコマンドはこのIDを使います。
 - `kumoba desktop --open`はブラウザでサンドボックスのxfceデスクトップを開きます。
 

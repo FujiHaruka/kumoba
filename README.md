@@ -13,8 +13,6 @@ Each sandbox is a real VM that boots in under a second, on your laptop, your ser
 [![npm](https://img.shields.io/npm/v/kumoba?label=npm)](https://www.npmjs.com/package/kumoba)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-<img src="docs/assets/demo.gif" alt="A terminal runs Python in a fresh kumoba VM, then creates a sandbox, starts it and runs commands inside it" width="820">
-
 </div>
 
 ## Why kumoba
