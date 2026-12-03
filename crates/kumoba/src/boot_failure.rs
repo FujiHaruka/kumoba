@@ -1,7 +1,7 @@
 use std::{
     fmt,
     io::{Read, Seek, SeekFrom},
-    os::unix::process::ExitStatusExt,
+    os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::ExitStatus,
 };
@@ -77,29 +77,44 @@ fn describe_exit(status: &Result<ExitStatus, String>) -> String {
 
 fn read_tail(path: &Path) -> Vec<String> {
     let read = || -> std::io::Result<(Vec<u8>, bool)> {
-        let mut file = std::fs::File::open(path)?;
-        let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let start = file.metadata()?.len().saturating_sub(TAIL_BYTES + 1);
         file.seek(SeekFrom::Start(start))?;
         let mut bytes = Vec::new();
-        file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
-        Ok((bytes, start == 0))
+        file.take(TAIL_BYTES + 1).read_to_end(&mut bytes)?;
+        if start == 0 && u64::try_from(bytes.len()).is_ok_and(|len| len <= TAIL_BYTES) {
+            return Ok((bytes, false));
+        }
+        let cut = bytes.first() != Some(&b'\n');
+        bytes.remove(0);
+        Ok((bytes, cut))
     };
     read()
-        .map(|(bytes, whole)| tail_lines(&bytes, whole))
+        .map(|(bytes, cut)| tail_lines(&bytes, cut))
         .unwrap_or_default()
 }
 
-fn tail_lines(bytes: &[u8], whole: bool) -> Vec<String> {
+fn tail_lines(bytes: &[u8], cut: bool) -> Vec<String> {
     let text = String::from_utf8_lossy(bytes);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if !whole && lines.len() > 1 {
-        lines.remove(0);
-    }
-    let mut kept: Vec<String> = lines
-        .into_iter()
-        .map(printable)
+    let mut kept: Vec<String> = text
+        .split('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            let line = printable(line);
+            if cut && index == 0 && !line.is_empty() {
+                format!("...{line}")
+            } else {
+                line
+            }
+        })
         .filter(|line| !line.is_empty())
         .collect();
+    if cut && kept.len() > 1 && kept[0].starts_with("...") {
+        kept.remove(0);
+    }
     let skip = kept.len().saturating_sub(TAIL_LINES);
     kept.drain(..skip);
     kept
@@ -149,24 +164,55 @@ mod tests {
     #[test]
     fn the_tail_keeps_the_last_non_empty_lines() {
         let log: String = (1..=30).map(|n| format!("line {n}\n\n")).collect();
-        let tail = tail_lines(log.as_bytes(), true);
+        let tail = tail_lines(log.as_bytes(), false);
         assert_eq!(tail.len(), TAIL_LINES);
         assert_eq!(tail.first().unwrap(), "line 11");
         assert_eq!(tail.last().unwrap(), "line 30");
     }
 
     #[test]
-    fn a_partial_first_line_is_dropped_unless_the_whole_log_was_read() {
-        assert_eq!(tail_lines(b"ial line\nnext\n", false), ["next"]);
-        assert_eq!(tail_lines(b"first\nnext", true), ["first", "next"]);
-        assert_eq!(tail_lines(b"only a fragment", false), ["only a fragment"]);
+    fn a_cut_first_line_is_dropped_only_when_another_line_remains() {
+        assert_eq!(tail_lines(b"ial line\nnext\n", true), ["next"]);
+        assert_eq!(tail_lines(b"first\nnext", false), ["first", "next"]);
+        assert_eq!(tail_lines(b"only a fragment", true), ["...only a fragment"]);
+        assert_eq!(tail_lines(b"long reason\n", true), ["...long reason"]);
+    }
+
+    #[test]
+    fn a_long_final_line_keeps_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.log");
+        std::fs::write(&path, format!("start\n{}the reason\n", "x".repeat(5000))).unwrap();
+        let tail = read_tail(&path);
+        assert_eq!(tail.len(), 1);
+        assert!(tail[0].starts_with("...x"));
+        assert!(tail[0].ends_with("the reason"));
+    }
+
+    #[test]
+    fn a_line_that_starts_exactly_at_the_cut_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.log");
+        let last = format!("{}\n", "y".repeat(4095));
+        std::fs::write(&path, format!("before\n{last}")).unwrap();
+        assert_eq!(read_tail(&path), [last.trim_end()]);
+    }
+
+    #[test]
+    fn a_symlinked_log_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "not the worker's\n").unwrap();
+        let path = dir.path().join("worker.log");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(read_tail(&path).is_empty());
     }
 
     #[test]
     fn the_tail_drops_escapes_and_control_characters() {
         let tail = tail_lines(
             b"\x1b[31mERROR\x1b[0m\tkrun failed\r\n\x07\x1b]x\n\xff ok\n",
-            true,
+            false,
         );
         assert_eq!(tail, ["ERROR krun failed", "x", "\u{fffd} ok"]);
     }
