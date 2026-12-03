@@ -1153,8 +1153,11 @@ where
         };
         match started {
             Some(Ok(response)) => deliver(&service, reply, response, &id, ephemeral).await,
-            Some(Err(error)) => {
+            Some(Err(mut error)) => {
                 discard(&service, &id, ephemeral).await;
+                if let ApiError::Sandbox(kumoba::Error::BootFailed(failure)) = &mut error {
+                    failure.forget_removed_log();
+                }
                 let _ = reply.send(Err(error));
             }
             None => discard(&service, &id, ephemeral).await,
@@ -2548,6 +2551,81 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[tokio::test]
+    async fn a_failed_boot_quotes_the_worker_log_and_names_it_only_while_it_exists() {
+        let daemon = crate::testing::Daemon::with_failing_worker(
+            "kumoba-worker: the hypervisor refused",
+            125,
+        );
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime).await;
+        let (mut sender, _connection) = connect(service).await;
+        for (path, body) in [
+            ("/v1/sandboxes", r#"{"image":"default","start":true}"#),
+            ("/v1/run", r#"{"argv":["true"]}"#),
+        ] {
+            let (status, _, error) = reply(&mut sender, json_request("POST", path, body)).await;
+            assert_eq!(status, 500, "{error}");
+            assert_eq!(error["error"], "internal");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("exit code 125"), "{message}");
+            assert!(
+                message.ends_with("\nkumoba-worker: the hypervisor refused"),
+                "{message}"
+            );
+            assert!(!message.contains("worker.log"), "{message}");
+        }
+        assert!(sandbox_dirs(&daemon).is_empty());
+
+        let (_, _, created) = reply(
+            &mut sender,
+            json_request("POST", "/v1/sandboxes", r#"{"image":"default"}"#),
+        )
+        .await;
+        let id = created["id"].as_str().unwrap();
+        let (status, _, error) = reply(
+            &mut sender,
+            json_request("POST", &format!("/v1/sandboxes/{id}/start"), ""),
+        )
+        .await;
+        assert_eq!(status, 500, "{error}");
+        assert_eq!(error["error"], "internal");
+        let message = error["message"].as_str().unwrap();
+        let log = daemon
+            .state_dir()
+            .join("sandboxes")
+            .join(id)
+            .join("worker.log");
+        assert!(log.exists());
+        assert!(message.contains("exit code 125"), "{message}");
+        assert!(message.contains(&log.display().to_string()), "{message}");
+        assert!(
+            message.ends_with("\nkumoba-worker: the hypervisor refused"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_dies_before_reading_its_config_still_explains_itself() {
+        let daemon = crate::testing::Daemon::with_worker_dying_at_once("ld: library not loaded", 6);
+        let runtime = daemon.runtime().await;
+        let service = daemon.service(runtime).await;
+        let (mut sender, _connection) = connect(service).await;
+        let (status, _, error) = reply(
+            &mut sender,
+            json_request(
+                "POST",
+                "/v1/sandboxes",
+                r#"{"image":"default","start":true}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, 500, "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("exit code 6"), "{message}");
+        assert!(message.ends_with("\nld: library not loaded"), "{message}");
     }
 
     async fn leaves_no_sandbox_when_the_client_disconnects_during_boot(

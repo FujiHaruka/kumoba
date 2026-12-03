@@ -15,6 +15,9 @@ Upgrade notes: the `kumoba` CLI's error output changed. A failure now prints `ku
 ### Changed
 
 - `--json`, `-q`, `-o FILE` and `--open` work before the command name too, as in `kumoba --json get <id>`, which used to fail with `unknown command --json`.
+### Fixed
+
+- A sandbox that fails to boot now says why. The error gives the worker's exit status as `exit code 125` or `signal 9` instead of `Ok(ExitStatus(unix_wait_status(32000)))`, and quotes the last non-empty lines of its `worker.log` (at most 20 lines from its last 4 KiB), read before a failed `create` with `start` or `kumoba run` deletes the sandbox; a boot that misses its deadline quotes them too. The error names the log's path only when the file is still there, as after `start` on an existing sandbox. The HTTP status (500) and code (`internal`) are unchanged. Rust crate: these two failures are now `Error::BootFailed(BootFailure)` instead of `Error::Boot(String)`, with the reason, the quoted lines and the log path as methods.
 
 ## [0.14.0] - 2026-12-02
 
