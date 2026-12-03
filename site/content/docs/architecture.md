@@ -2,16 +2,20 @@
 title: How it works
 ---
 
-```
-your app or the kumoba CLI
-        │ HTTP (Unix socket or loopback)
-        ▼
-     kumobad ── one worker per VM ──▶ kumoba-worker (libkrun)
-        │                                   │ vsock
-        │                                   ▼
-        └─ egress proxy, secrets,       kumoba-guest (PID 1 in the VM)
-           previews, access log
-```
+![Your code calls kumobad over HTTP. kumobad starts one kumoba-worker per sandbox, and each worker boots a VM with its own kernel and talks to the kumoba-guest agent inside it over vsock. Each sandbox's disk comes from an image.](/how-it-works.svg)
+
+## In brief
+
+- **Your code** uses the `kumoba` CLI, the TypeScript SDK, the Rust library or plain HTTP. They all talk to one daemon, on a Unix socket or a loopback port, or over TLS from [another machine](/guide/remote-daemon).
+- **kumobad**, the daemon, keeps track of every sandbox, holds secrets in memory, signs browser links and keeps the access log. For each sandbox you start, it starts a worker.
+- **kumoba-worker** boots one VM with libkrun, on KVM on Linux or Hypervisor.framework on macOS, and runs that VM's network proxy.
+- **The VM** has its own kernel and its own disk, and no network card: its traffic goes through the worker's proxy, which applies the sandbox's network rules and logs every connection.
+- **kumoba-guest**, the guest agent, is the first process in the VM. It runs commands and reads and writes files for the host, over vsock.
+- **An image** is a disk to boot from. The `default` image is Debian with Python, Node, Chromium and a desktop. A sandbox's disk starts as a clone of the image, or a thin layer over it, so creating a sandbox doesn't copy the whole image.
+
+A sandbox lives through `create` (its disk is made), `start` (a worker boots the VM), `exec`, `shell` and file calls, `stop` (the VM shuts down and the disk stays) and `delete`. `kumoba run` does all of it in one call. A [macOS sandbox](/guide/macos) works the same way, with Apple's Virtualization framework in place of libkrun.
+
+The rest of this page goes into detail.
 
 ## Processes
 
