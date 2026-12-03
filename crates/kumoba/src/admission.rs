@@ -1,7 +1,7 @@
 mod limits;
 
 use crate::{Error, Result};
-use limits::{Limits, Short};
+use limits::Limits;
 pub(crate) use limits::{Need, Usage};
 use std::{
     collections::VecDeque,
@@ -132,11 +132,8 @@ impl Admission {
     }
 
     fn take(self: &Arc<Self>, ledger: &mut Ledger, need: Need) -> Option<Slot> {
-        let mut blocked = Short::default();
-        for waiter in &ledger.queue {
-            blocked.add(limits::short(self.limits, ledger.usage, waiter.need));
-        }
-        ledger.usage = limits::admit(self.limits, ledger.usage, blocked, need)?;
+        let queue: Vec<Need> = ledger.queue.iter().map(|waiter| waiter.need).collect();
+        ledger.usage = limits::arrive(self.limits, ledger.usage, &queue, need)?;
         Some(Slot {
             admission: self.clone(),
             need,
@@ -144,39 +141,33 @@ impl Admission {
     }
 
     fn grant(self: &Arc<Self>, ledger: &mut Ledger) -> Vec<Slot> {
-        let mut blocked = Short::default();
+        let needs: Vec<Need> = ledger.queue.iter().map(|waiter| waiter.need).collect();
+        let (usage, granted) = limits::grant(self.limits, ledger.usage, &needs);
+        ledger.usage = usage;
         let mut undelivered = Vec::new();
-        let mut index = 0;
-        while index < ledger.queue.len() {
-            let need = ledger.queue[index].need;
-            let Some(usage) = limits::admit(self.limits, ledger.usage, blocked, need) else {
-                blocked.add(limits::short(self.limits, ledger.usage, need));
-                index += 1;
+        let mut granted = granted.into_iter();
+        let mut waiting = VecDeque::with_capacity(ledger.queue.len());
+        for waiter in std::mem::take(&mut ledger.queue) {
+            if granted.next() != Some(true) {
+                waiting.push_back(waiter);
                 continue;
-            };
-            let Some(waiter) = ledger.queue.remove(index) else {
-                break;
-            };
-            ledger.usage = usage;
+            }
             let slot = Slot {
                 admission: self.clone(),
-                need,
+                need: waiter.need,
             };
             if let Err(slot) = waiter.grant.send(slot) {
                 undelivered.push(slot);
             }
         }
+        ledger.queue = waiting;
         undelivered
     }
 
     fn release(self: &Arc<Self>, need: Need) {
         let undelivered = {
             let mut ledger = self.ledger();
-            ledger.usage.running -= 1;
-            ledger.usage.memory_mib -= need.memory_mib;
-            if need.macos {
-                ledger.usage.macos -= 1;
-            }
+            ledger.usage = limits::release(ledger.usage, need);
             self.grant(&mut ledger)
         };
         drop(undelivered);
