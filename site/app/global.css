@@ -75,7 +75,7 @@ html:not(.dark) .shiki code span[style*="--shiki-light:#6E7781"] {
   }
 
   .k-scene[data-scene="desktop"] g[data-ops] {
-    transform: translate(19%, 14%);
+    transform: translate(12%, 13%);
   }
 }
 

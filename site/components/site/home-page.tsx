@@ -64,14 +64,14 @@ export function HomePage({ lang }: { lang: Lang }) {
             </a>
           </div>
         </div>
-        <SceneFigure name="lattice" label={copy.heroAlt} className="k-hero-figure" />
+        <SceneFigure name="lattice" label={copy.heroAlt} className="k-hero-figure" pad={40} />
       </section>
 
       {copy.sections.map((section, index) => (
         <section
           key={section.scene}
           aria-labelledby={`feature-${section.scene}`}
-          className="grid items-center gap-6 border-t py-12 md:grid-cols-2 md:gap-12 lg:py-16"
+          className="grid items-center gap-6 border-t py-10 md:grid-cols-2 md:gap-12 lg:py-12"
         >
           <div className={`min-w-0 ${index % 2 === 1 ? "md:order-2" : ""}`}>
             <h2 id={`feature-${section.scene}`} className="text-2xl font-bold tracking-tight lg:text-3xl">
