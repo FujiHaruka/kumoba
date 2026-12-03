@@ -138,7 +138,10 @@ impl DiskGuard {
             Err(_) if self.min_free_bytes == 0 => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let still_to_write: u64 = pending.values().map(Pending::remaining).sum();
+        let still_to_write = pending
+            .values()
+            .map(Pending::remaining)
+            .fold(0, u64::saturating_add);
         let free_bytes = space.free_bytes.saturating_sub(still_to_write);
         let min_free_bytes = self.min_free_bytes.saturating_add(spare);
         if free_bytes < bytes.saturating_add(min_free_bytes) {
@@ -237,6 +240,30 @@ mod tests {
         let gone = guard.claim(10 * GIB).unwrap();
         gone.writing_into(&staging.path().join("missing"));
         assert!(guard.claim(1).is_err());
+    }
+
+    fn boundless(_: &Path) -> io::Result<DiskSpace> {
+        Ok(DiskSpace {
+            free_bytes: u64::MAX,
+            total_bytes: u64::MAX,
+        })
+    }
+
+    #[test]
+    fn pending_writes_past_the_largest_count_leave_no_room() {
+        let guard = DiskGuard::measured_by(PathBuf::from("/"), 0, DiskProbe::new(boundless));
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(staging.path().join("root.raw"), vec![1u8; 8 << 20]).unwrap();
+        let first = guard.claim(1 << 63).unwrap();
+        first.writing_into(staging.path());
+        let written = directory_bytes(staging.path()).unwrap();
+        let second = guard.claim(u64::MAX - ((1 << 63) - written)).unwrap();
+        std::fs::remove_file(staging.path().join("root.raw")).unwrap();
+        assert!(matches!(
+            guard.claim(1),
+            Err(Error::DiskFull { free_bytes: 0, .. })
+        ));
+        drop((first, second));
     }
 
     fn unreadable(_: &Path) -> io::Result<DiskSpace> {
