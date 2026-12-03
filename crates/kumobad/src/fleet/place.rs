@@ -196,16 +196,20 @@ async fn try_host(
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
         .map_err(|error| ApiError::Status(500, error.to_string()))?;
+    let connected = std::sync::atomic::AtomicBool::new(false);
     let sent = host
         .guard(unhealthy_after, async {
-            Ok(upstream.send_tracked(request).await)
+            Ok(upstream.send_watched(request, &connected).await)
         })
         .await;
     let response = match sent {
         Ok(Ok(response)) => response,
         Ok(Err(failure)) if !failure.reached => return Ok(Tried::Unavailable(failure.error)),
         Ok(Err(failure)) => return Ok(Tried::Placed(may_exist(failure.error))),
-        Err(error) => return Ok(Tried::Placed(may_exist(error))),
+        Err(error) if connected.load(std::sync::atomic::Ordering::SeqCst) => {
+            return Ok(Tried::Placed(may_exist(error)));
+        }
+        Err(error) => return Ok(Tried::Unavailable(error)),
     };
     let status = response.status().as_u16();
     if status == 503 {
@@ -508,10 +512,27 @@ where
         .header("content-type", crate::http::ARCHIVE_TYPE)
         .body(body)
         .map_err(|error| ApiError::Status(500, error.to_string()))?;
-    let response = host.guard(unhealthy_after, upstream.send(request)).await?;
+    let connected = std::sync::atomic::AtomicBool::new(false);
+    let sent = host
+        .guard(unhealthy_after, async {
+            Ok(upstream.send_watched(request, &connected).await)
+        })
+        .await;
+    let response = match sent {
+        Ok(Ok(response)) => response,
+        Ok(Err(failure)) if failure.reached => return Ok(may_exist(failure.error)),
+        Ok(Err(failure)) => return Err(failure.error),
+        Err(error) if connected.load(std::sync::atomic::Ordering::SeqCst) => {
+            return Ok(may_exist(error));
+        }
+        Err(error) => return Err(error),
+    };
     let host_id = &host.record.host_id;
-    route::rewrite_json(host, unhealthy_after, response, |value| {
-        route::tag(host_id, value, "id");
-    })
-    .await
+    Ok(
+        route::rewrite_json(host, unhealthy_after, response, |value| {
+            route::tag(host_id, value, "id");
+        })
+        .await
+        .unwrap_or_else(may_exist),
+    )
 }

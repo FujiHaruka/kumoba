@@ -141,14 +141,18 @@ async fn forward(
     let after = fleet.unhealthy_after;
     let safe = request.method() == hyper::Method::GET;
     let client = (operation == Operation::Shell).then(|| hyper::upgrade::on(&mut request));
+    let connected = std::sync::atomic::AtomicBool::new(false);
     let sent = host
-        .guard(after, async { Ok(upstream.send_tracked(request).await) })
+        .guard(after, async {
+            Ok(upstream.send_watched(request, &connected).await)
+        })
         .await;
+    let reached = connected.load(std::sync::atomic::Ordering::SeqCst);
     let response = match sent {
         Ok(Ok(response)) => response,
         Ok(Err(failure)) if failure.reached && !safe => return Ok(outcome_unknown(&failure.error)),
         Ok(Err(failure)) => return Err(failure.error),
-        Err(error) if !safe => return Ok(outcome_unknown(&error)),
+        Err(error) if reached && !safe => return Ok(outcome_unknown(&error)),
         Err(error) => return Err(error),
     };
     if let Some(client) = client {
@@ -164,7 +168,7 @@ async fn forward(
         _ => return Ok(upstream::respond(response)),
     };
     match rewritten {
-        Err(error) if !safe && error.code() == "host_unavailable" => Ok(outcome_unknown(&error)),
+        Err(error) if !safe => Ok(outcome_unknown(&error)),
         other => other,
     }
 }

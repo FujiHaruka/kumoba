@@ -2142,6 +2142,7 @@ fn a_code_takes_no_hand_copied_credentials() {
 enum Misbehave {
     Hang,
     ReadAndDrop,
+    NotJson,
     HeadersOnly,
     Late,
     Contrary,
@@ -2228,6 +2229,12 @@ impl RawHost {
                                 return;
                             }
                             Misbehave::ReadAndDrop => return,
+                            Misbehave::NotJson => {
+                                let _ = stream
+                                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 8\r\nconnection: close\r\n\r\nnot json")
+                                    .await;
+                                return;
+                            }
                             Misbehave::HeadersOnly => {
                                 let _ = stream
                                     .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{")
@@ -2466,6 +2473,113 @@ async fn a_forwarded_call_the_host_read_but_never_answered_may_have_run() {
         (status, body["reason"].as_str()),
         (503, Some("outcome_unknown")),
         "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_the_host_answered_with_something_other_than_json_may_have_run() {
+    let start = RawHost::new("garbled", Misbehave::NotJson, "/v1/sandboxes/sbx-1/start").await;
+    let mut fleet = TestFleet::new(&[start.new_host("garbled")]).await;
+    let (status, _, body) = fleet
+        .call("POST", "/v1/sandboxes/garbled.sbx-1/start", Value::Null)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str(), body["reason"].as_str()),
+        (503, Some("host_unavailable"), Some("outcome_unknown")),
+        "{body}"
+    );
+    let read = RawHost::new("garbled", Misbehave::NotJson, "/v1/sandboxes/sbx-1").await;
+    let mut fleet = TestFleet::new(&[read.new_host("garbled")]).await;
+    let (status, _, body) = fleet
+        .call("GET", "/v1/sandboxes/garbled.sbx-1", Value::Null)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (502, Some("bad_gateway")),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_the_host_read_but_never_answered_may_exist() {
+    let dropping = RawHost::new("dropping", Misbehave::ReadAndDrop, "/v1/sandboxes/import").await;
+    let mut fleet = TestFleet::new(&[dropping.new_host("dropping")]).await;
+    let (status, _, body) = fleet.call("POST", "/v1/sandboxes/import", json!({})).await;
+    assert_eq!(
+        (status, body["reason"].as_str(), &body["mayExist"]),
+        (503, Some("may_exist"), &json!(true)),
+        "{body}"
+    );
+}
+
+struct Gate {
+    port: u16,
+    stall: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Gate {
+    async fn new(target: std::net::SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stalling = stall.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut client, _)) = listener.accept().await {
+                if stalling.load(std::sync::atomic::Ordering::SeqCst) {
+                    if held.is_empty() {
+                        held.push(client);
+                    }
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if let Ok(mut host) = tokio::net::TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut host).await;
+                    }
+                });
+            }
+        });
+        Self { port, stall }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_tls_handshake_never_finished_never_left_the_fleet() {
+    let authority = crate::tls::testing::Authority::new("kumoba host CA");
+    let host = TlsHost::new(&authority, false).await;
+    let target: std::net::SocketAddr = host.url.trim_start_matches("https://").parse().unwrap();
+    let gate = Gate::new(target).await;
+    let mut entry = host.new_host(Credentials {
+        fingerprint: Some(host.fingerprint()),
+        ..Credentials::default()
+    });
+    entry.url = format!("https://127.0.0.1:{}", gate.port);
+    let fleet = TestFleet::new(&[entry]).await;
+    let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
+    gate.stall.store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = format!("{}.sbx-1", host.id);
+    let starting = tokio::spawn(async move {
+        let request = Request::post(format!("/v1/sandboxes/{id}/start"))
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        reply(&mut sender, request).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fleet.poll().await;
+    fleet.poll().await;
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(3), starting)
+        .await
+        .expect("the start kept waiting on a stalled handshake")
+        .unwrap();
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable")),
+        "{body}"
+    );
+    assert!(
+        body.get("reason").is_none(),
+        "it never reached the host: {body}"
     );
 }
 
