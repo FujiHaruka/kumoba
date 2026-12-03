@@ -248,8 +248,7 @@ impl Connection {
     }
 
     fn closed(&self, method: &str, error: &hyper::Error) -> Failure {
-        let tls = matches!(self.endpoint, Endpoint::Tls { .. });
-        if error.is_incomplete_message() && !(tls && rustls_error(error).is_some()) {
+        if rustls_error(error).is_none() {
             return Failure {
                 reason: (method != "GET").then(|| "outcome_unknown".to_string()),
                 ..Failure::failed(
@@ -260,12 +259,6 @@ impl Connection {
                     ),
                 )
             };
-        }
-        if !tls {
-            return Failure::unreachable(format!(
-                "Cannot reach kumobad at {}: {error}",
-                self.display
-            ));
         }
         let mut reason = error.to_string();
         let mut source = std::error::Error::source(error);
@@ -411,8 +404,11 @@ fn read_pem<T>(
         return Ok(None);
     };
     read(&path).map(Some).map_err(|error| {
+        use rustls::pki_types::pem::Error;
         let why = match error {
-            rustls::pki_types::pem::Error::Base64Decode(_) => "bad base64 in a PEM block".into(),
+            Error::Base64Decode(_) => "bad base64 in a PEM block".into(),
+            Error::MissingSectionEnd { .. } => "a PEM block has no END line".into(),
+            Error::IllegalSectionStart { .. } => "a PEM block has a malformed BEGIN line".into(),
             other => other.to_string(),
         };
         Failure::config(format!("cannot read {variable} {}: {why}", path.display()))
@@ -803,8 +799,8 @@ mod tests {
             .err()
             .map(|failure| (failure.exit_code(), failure.message().to_string()));
         assert!(
-            message.as_ref().is_some_and(|(code, text)| *code == 3
-                && text.contains("closed the TLS connection")
+            message.as_ref().is_some_and(|(code, text)| *code == 1
+                && text.contains("closed the connection after it received the request")
                 && !text.contains("certificate")),
             "{message:?}"
         );

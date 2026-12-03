@@ -9,6 +9,7 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { type Duplex, Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { TLSSocket } from "node:tls";
 import { z } from "zod";
 import { KumobaError } from "./errors.js";
 import type { CallOptions, PruneFailedHost } from "./types.js";
@@ -228,6 +229,24 @@ function safeJson(text: string): unknown {
   }
 }
 
+function tracked(outgoing: ClientRequest): (cause: NodeJS.ErrnoException) => boolean {
+  let connected = false;
+  let sent = false;
+  outgoing.on("finish", () => {
+    sent = true;
+  });
+  outgoing.on("socket", (socket) => {
+    if (!socket.connecting) connected = true;
+    else {
+      socket.once(socket instanceof TLSSocket ? "secureConnect" : "connect", () => {
+        connected = true;
+      });
+    }
+  });
+  return (cause) =>
+    connected && !(outgoing.reusedSocket && !sent) && !(cause.code ?? "").startsWith("ERR_SSL_");
+}
+
 export class Http {
   readonly endpoint: Endpoint;
   private readonly display: string;
@@ -281,14 +300,10 @@ export class Http {
     };
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
       const outgoing = this.request(options);
-      let sent = false;
-      outgoing.on("finish", () => {
-        sent = true;
-      });
+      const reached = tracked(outgoing);
       outgoing.on("response", resolve);
       outgoing.on("error", (cause: NodeJS.ErrnoException) => {
-        const hungUp =
-          this.reportsLostRequests && sent && cause.code === "ECONNRESET" && !init.signal?.aborted;
+        const hungUp = this.reportsLostRequests && reached(cause) && !init.signal?.aborted;
         reject(hungUp ? this.lost(cause, init.method) : this.failure(cause, init.signal));
       });
       if (init.body) {
@@ -342,10 +357,7 @@ export class Http {
           upgrade: protocol,
         },
       });
-      let sent = false;
-      outgoing.on("finish", () => {
-        sent = true;
-      });
+      const reached = tracked(outgoing);
       outgoing.on("upgrade", (_response, socket, head) => resolve({ socket, head }));
       outgoing.on("response", (response) => {
         this.body(response).then(
@@ -354,7 +366,7 @@ export class Http {
         );
       });
       outgoing.on("error", (cause: NodeJS.ErrnoException) => {
-        const hungUp = this.reportsLostRequests && sent && cause.code === "ECONNRESET";
+        const hungUp = this.reportsLostRequests && reached(cause);
         reject(hungUp ? this.lost(cause, "POST") : wrapTransportError(cause, this.display));
       });
       outgoing.end(payload);
@@ -411,11 +423,12 @@ function responseError(status: number, body: Buffer, headers: IncomingHttpHeader
     ? (parsed.data.message ?? parsed.data.error ?? text)
     : text || `kumobad responded ${String(status)}`;
   const code = parsed.success ? (parsed.data.error ?? "daemon_error") : "daemon_error";
-  const retryable = (status === 429 || status >= 500) && code !== "disk_full";
   const { diskFullHosts, mayHavePruned, mayExist, failedHosts } = parsed.success ? parsed.data : {};
   const reason = parsed.success
     ? (parsed.data.reason ?? (mayExist === true ? "may_exist" : undefined))
     : undefined;
+  const unknown = reason === "outcome_unknown" || reason === "may_exist";
+  const retryable = (status === 429 || status >= 500) && code !== "disk_full" && !unknown;
   const seconds = retryAfter(headers);
   return new KumobaError(message, {
     status,

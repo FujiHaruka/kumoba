@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { closest } from "./cli-errors.js";
+import { closest, plainWord as plain } from "./cli-errors.js";
 
 export type JsonSchema = {
   type?: string | string[];
@@ -49,9 +49,10 @@ export class UsageError extends Error {
   }
 }
 
-export const plain = (token: string): boolean => /^[A-Za-z0-9_./:-]{1,64}$/.test(token);
+export const said = (token: string): string => (plain(token) ? token : "...");
 
-const said = (token: string): string => (plain(token) ? token : "...");
+export const saidPath = (path: string): string =>
+  /^[A-Za-z0-9_./:-]{1,4096}$/.test(path) ? path : "...";
 
 const secret = (name: string): boolean => {
   const head = (name.split(".")[0] ?? "").replace(/[^A-Za-z0-9]/g, "").toLowerCase();
@@ -101,7 +102,7 @@ export function readSource(value: string, stdin: () => Buffer): Buffer {
     } catch (error) {
       const path = value.slice(1);
       const why = (error as Error).message.split(", ")[0] ?? "";
-      throw new UsageError(`cannot read ${said(path)}: ${why}`);
+      throw new UsageError(`cannot read ${saidPath(path)}: ${why}`);
     }
   }
   return Buffer.from(value);
@@ -333,12 +334,14 @@ export function parseArgs(
       parsed.open = true;
       echo.push(token);
     } else if (token === "--output" || token === "-o") {
+      if (before[index + 1] === undefined) throw new UsageError("--output needs a file path");
       parsed.output = next();
       echo.push(token, said(parsed.output));
     } else if (token.startsWith("--output=")) {
       parsed.output = token.slice("--output=".length);
       echo.push(`--output=${said(parsed.output)}`);
     } else if (token === "--args") {
+      if (before[index + 1] === undefined) throw new UsageError("--args needs a JSON object");
       const object = parseJson(readSource(next(), stdin).toString("utf8"), "--args");
       if (!object || typeof object !== "object" || Array.isArray(object)) {
         throw new UsageError("--args must be a JSON object");

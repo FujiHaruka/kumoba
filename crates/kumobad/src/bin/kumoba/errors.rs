@@ -63,7 +63,7 @@ pub const TABLE: &[Entry] = &[
     entry(
         "unreachable",
         None,
-        "kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it served its command list, so no command was sent.",
+        "kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it began to answer the request for its command list, so no command was sent.",
         "start it with `kumobad`, or point KUMOBA_URL at a running daemon",
     ),
     entry(
@@ -218,6 +218,12 @@ pub const TABLE: &[Entry] = &[
     ),
     entry(
         "host_unavailable",
+        Some("outcome_unknown"),
+        "From a fleet: the host took the call, but its answer was lost, so the call may or may not have taken effect there.",
+        "the command may have run; check its effect before running it again",
+    ),
+    entry(
+        "host_unavailable",
         Some("may_exist"),
         "From a fleet: the host took the create, but its answer was lost, so the sandbox may exist on that host.",
         "the sandbox may exist on that host; look for it with `kumoba list`, by its labels if it has any, before you try again",
@@ -304,7 +310,8 @@ fn lookup(code: &str, reason: Option<&str>) -> Option<&'static Entry> {
 
 pub fn hint(failure: &Failure, context: &Context) -> Option<String> {
     let entry = lookup(&failure.code, failure.reason.as_deref())?;
-    let template = match (context.id.as_deref(), entry.without_id) {
+    let id = context.id.as_deref().filter(|id| crate::args::plain(id));
+    let template = match (id, entry.without_id) {
         (None, Some(without_id)) => without_id,
         _ => entry.next,
     };
@@ -327,7 +334,7 @@ pub fn hint(failure: &Failure, context: &Context) -> Option<String> {
                 .as_deref()
                 .unwrap_or("KUMOBA_TOKEN, KUMOBA_TOKEN_FILE or $KUMOBA_HOME/token"),
         );
-    let next = match context.id.as_deref() {
+    let next = match id {
         Some(id) => next.replace("<id>", id),
         None => next,
     };

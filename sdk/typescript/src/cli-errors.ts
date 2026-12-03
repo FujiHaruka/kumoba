@@ -6,6 +6,8 @@ export const VERSION: string = (
   }
 ).version;
 
+export const plainWord = (token: string): boolean => /^[A-Za-z0-9_./:-]{1,64}$/.test(token);
+
 export type ErrorEntry = {
   code: string;
   reason: string | undefined;
@@ -40,7 +42,7 @@ export const ERROR_TABLE: ErrorEntry[] = [
     code: "unreachable",
     reason: undefined,
     meaning:
-      "kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it served its command list, so no command was sent.",
+      "kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it began to answer the request for its command list, so no command was sent.",
     next: "start it with `kumobad`, or point KUMOBA_URL at a running daemon",
   },
   {
@@ -199,6 +201,13 @@ export const ERROR_TABLE: ErrorEntry[] = [
   },
   {
     code: "host_unavailable",
+    reason: "outcome_unknown",
+    meaning:
+      "From a fleet: the host took the call, but its answer was lost, so the call may or may not have taken effect there.",
+    next: "the command may have run; check its effect before running it again",
+  },
+  {
+    code: "host_unavailable",
     reason: "may_exist",
     meaning:
       "From a fleet: the host took the create, but its answer was lost, so the sandbox may exist on that host.",
@@ -297,8 +306,8 @@ function lookup(code: string, reason: string | undefined): ErrorEntry | undefine
 export function hint(failure: Failure, context: Context): string | undefined {
   const entry = lookup(failure.code, failure.reason);
   if (!entry) return undefined;
-  const template =
-    context.id === undefined && entry.withoutId !== undefined ? entry.withoutId : entry.next;
+  const id = context.id !== undefined && plainWord(context.id) ? context.id : undefined;
+  const template = id === undefined && entry.withoutId !== undefined ? entry.withoutId : entry.next;
   let next: string;
   if (context.command !== undefined) next = template.replaceAll("<command>", context.command);
   else if (template.includes("<command>")) next = "`kumoba help` lists commands";
@@ -308,7 +317,7 @@ export function hint(failure: Failure, context: Context): string | undefined {
     .replaceAll("<retry>", retry)
     .replaceAll("<version>", VERSION)
     .replaceAll("<token>", context.tokenSource ?? ANY_TOKEN);
-  if (context.id !== undefined) next = next.replaceAll("<id>", context.id);
+  if (id !== undefined) next = next.replaceAll("<id>", id);
   return failure.suggestion === undefined ? next : `${failure.suggestion} ${next}`;
 }
 

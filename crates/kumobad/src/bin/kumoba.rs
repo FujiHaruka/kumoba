@@ -529,13 +529,23 @@ async fn invoke(
         Some("events") => stream_events(response).await,
         Some("bytes") => save_bytes(response, parsed.output.as_deref()).await,
         _ => {
+            let unknown = |failure: Failure| Failure {
+                reason: (method != "GET").then(|| "outcome_unknown".to_string()),
+                ..failure
+            };
             let bytes = client::read_all(response, usize::MAX)
                 .await
-                .map_err(|failure| Failure {
-                    reason: (method != "GET").then(|| "outcome_unknown".to_string()),
-                    ..failure
-                })?;
-            let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                .map_err(unknown)?;
+            let value: Value = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).map_err(|_| {
+                    unknown(Failure::failed(
+                        "protocol",
+                        "kumobad answered with a reply that is not JSON",
+                    ))
+                })?
+            };
             print_json(&value, &parsed);
             if parsed.open {
                 open_url(&value)?;
@@ -556,7 +566,11 @@ async fn save_bytes(
         };
     };
     let cannot_write = |error: std::io::Error| {
-        Failure::new(2, "cli_error", format!("cannot write {file}: {error}"))
+        Failure::new(
+            2,
+            "cli_error",
+            format!("cannot write {}: {error}", args::said_path(file)),
+        )
     };
     let mut sink = std::fs::File::create(file).map_err(cannot_write)?;
     let result = client::copy_body(response, &mut sink).await;
@@ -749,9 +763,104 @@ mod tests {
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
     }
 
+    async fn read_request(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let end = loop {
+            let count = stream.read(&mut chunk).await.ok()?;
+            if count == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+            if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buffer.len() < end + length {
+            let count = stream.read(&mut chunk).await.ok()?;
+            if count == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..count]);
+        }
+        head.split_whitespace().nth(1).map(str::to_string)
+    }
+
+    async fn serve_catalog(stream: &mut (impl tokio::io::AsyncWrite + Unpin), catalog: &Value) {
+        use tokio::io::AsyncWriteExt;
+        let mut catalog = catalog.clone();
+        catalog["version"] = "fake".into();
+        let body = catalog.to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    async fn breaking_daemon(catalog: Value, tls: bool) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tls.then(|| {
+            use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+            let certs = CertificateDer::pem_file_iter(fixtures().join("tls/server.pem"))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let key = PrivateKeyDer::from_pem_file(fixtures().join("tls/server-key.pem")).unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+            tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config))
+        });
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let catalog = catalog.clone();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Some(acceptor) = acceptor {
+                        let Ok(mut stream) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        if read_request(&mut stream).await.as_deref() == Some("/v1/commands") {
+                            serve_catalog(&mut stream, &catalog).await;
+                        }
+                        return;
+                    }
+                    if read_request(&mut stream).await.as_deref() == Some("/v1/commands") {
+                        serve_catalog(&mut stream, &catalog).await;
+                        return;
+                    }
+                    let _ = stream.set_zero_linger();
+                });
+            }
+        });
+        port
+    }
+
     async fn fake_daemon(catalog: Value, case: Value) -> u16 {
         use http_body_util::{BodyExt, Full};
         use hyper::body::Bytes;
+        if case["hangup"] == "reset" || case["hangup"] == "tls" {
+            return breaking_daemon(catalog, case["hangup"] == "tls").await;
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -824,8 +933,13 @@ mod tests {
         let url = if case["unreachable"] == true {
             "unix:///nonexistent/kumobad.sock".to_string()
         } else {
+            let scheme = if case["hangup"] == "tls" {
+                "https://localhost"
+            } else {
+                "http://127.0.0.1"
+            };
             format!(
-                "http://127.0.0.1:{}",
+                "{scheme}:{}",
                 fake_daemon(catalog.clone(), case.clone()).await
             )
         };

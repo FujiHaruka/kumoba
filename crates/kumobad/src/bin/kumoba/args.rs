@@ -17,7 +17,7 @@ fn payload(value: &str) -> Result<Payload, String> {
     }
     if let Some(path) = value.strip_prefix('@') {
         std::fs::File::open(path)
-            .map_err(|error| format!("cannot read {}: {error}", said(path)))?;
+            .map_err(|error| format!("cannot read {}: {error}", said_path(path)))?;
         return Ok(Payload::File(path.into()));
     }
     Ok(Payload::Bytes(value.as_bytes().to_vec()))
@@ -121,7 +121,15 @@ pub fn plain(token: &str) -> bool {
             .all(|each| each.is_ascii_alphanumeric() || "_./:-".contains(each))
 }
 
-fn said(token: &str) -> &str {
+pub fn said_path(path: &str) -> &str {
+    let plain = (1..=4096).contains(&path.len())
+        && path
+            .chars()
+            .all(|each| each.is_ascii_alphanumeric() || "_./:-".contains(each));
+    if plain { path } else { "..." }
+}
+
+pub fn said(token: &str) -> &str {
     if plain(token) { token } else { "..." }
 }
 
@@ -218,7 +226,8 @@ fn read_source(value: &str) -> Result<Vec<u8>, String> {
         return Ok(format!("@{literal}").into_bytes());
     }
     if let Some(path) = value.strip_prefix('@') {
-        return std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", said(path)));
+        return std::fs::read(path)
+            .map_err(|error| format!("cannot read {}: {error}", said_path(path)));
     }
     Ok(value.as_bytes().to_vec())
 }
@@ -250,7 +259,14 @@ fn scalar(schema: &Value, raw: &str, name: &str) -> Result<Value, String> {
             if let Some(Value::Array(allowed)) = schema.get("enum")
                 && !allowed.iter().any(|value| value == raw)
             {
-                let names: Vec<String> = allowed.iter().map(ToString::to_string).collect();
+                let names: Vec<String> = allowed
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map_or_else(|| value.to_string(), str::to_string)
+                    })
+                    .collect();
                 return Err(format!("{name} must be one of {}", names.join(", ")));
             }
             Ok(Value::String(raw.to_string()))

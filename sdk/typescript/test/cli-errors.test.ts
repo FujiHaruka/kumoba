@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import type { AddressInfo, Socket } from "node:net";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -18,7 +20,7 @@ type Case = {
   catalog?: boolean;
   bigCatalog?: boolean;
   unreachable?: boolean;
-  hangup?: boolean | "command";
+  hangup?: boolean | "command" | "reset" | "tls";
   response?: { status: number; headers?: Record<string, string>; body: unknown };
   messagePrefix?: string;
   messageSuffix?: string;
@@ -49,10 +51,15 @@ afterEach(async () => {
 });
 
 async function fakeDaemon(test: Case): Promise<string> {
-  const server = createServer((request, response) => {
+  const handler = (request: IncomingMessage, response: ServerResponse) => {
     request.resume();
-    if (test.hangup === true || (test.hangup === "command" && request.url !== "/v1/commands")) {
+    const command = request.url !== "/v1/commands";
+    if (test.hangup === true || (command && (test.hangup === "command" || test.hangup === "tls"))) {
       request.on("end", () => request.socket.destroy());
+      return;
+    }
+    if (command && test.hangup === "reset") {
+      request.on("end", () => (request.socket as Socket).resetAndDestroy());
       return;
     }
     if (request.url === "/v1/commands" && test.catalog !== false) {
@@ -64,10 +71,21 @@ async function fakeDaemon(test: Case): Promise<string> {
     const reply = test.response ?? { status: 500, body: {} };
     response.writeHead(reply.status, reply.headers ?? {});
     response.end(typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body));
-  });
+  };
+  const tls = test.hangup === "tls";
+  const server = tls
+    ? createHttpsServer(
+        {
+          cert: readFileSync(join(fixtures, "tls/server.pem")),
+          key: readFileSync(join(fixtures, "tls/server-key.pem")),
+        },
+        handler
+      )
+    : createServer(handler);
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  return `http://127.0.0.1:${String((server.address() as AddressInfo).port)}`;
+  const port = String((server.address() as AddressInfo).port);
+  return tls ? `https://localhost:${port}` : `http://127.0.0.1:${port}`;
 }
 
 async function attempt(test: Case, args: string[]): Promise<{ code: number; stderr: string }> {

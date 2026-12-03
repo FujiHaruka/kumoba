@@ -17,7 +17,7 @@ first line and indents the rest by two spaces.
       A connection setting is wrong: a bad KUMOBA_URL, http:// to another machine, a TLS variable without an https:// URL, or a TLS file that cannot be read.
       Next: fix the setting the message names; `kumoba help` lists the variables.
   unreachable
-      kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it served its command list, so no command was sent.
+      kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it began to answer the request for its command list, so no command was sent.
       Next: start it with `kumobad`, or point KUMOBA_URL at a running daemon.
   unauthorized
       kumobad refused the token.
@@ -91,6 +91,9 @@ first line and indents the rest by two spaces.
   gateway_timeout
       The app in the sandbox sent no response in time.
       Next: retry once the app in the sandbox answers.
+  host_unavailable (outcome_unknown)
+      From a fleet: the host took the call, but its answer was lost, so the call may or may not have taken effect there.
+      Next: the command may have run; check its effect before running it again.
   host_unavailable (may_exist)
       From a fleet: the host took the create, but its answer was lost, so the sandbox may exist on that host.
       Next: the sandbox may exist on that host; look for it with `kumoba list`, by its labels if it has any, before you try again.

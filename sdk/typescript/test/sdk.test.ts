@@ -345,6 +345,23 @@ describe("running capacity", () => {
     expect(fake.sandboxes.size).toBe(0);
   });
 
+  it("never marks a fleet call that may have taken effect as retryable", async () => {
+    for (const body of [
+      { error: "host_unavailable", message: "lost", mayExist: true },
+      { error: "host_unavailable", reason: "may_exist", message: "lost", mayExist: true },
+      { error: "host_unavailable", reason: "outcome_unknown", message: "lost" },
+    ]) {
+      fake.createRefusal = { status: 503, body };
+      const refused = await kumoba.create().catch((error: unknown) => error);
+      expect(refused).toMatchObject({ status: 503, code: "host_unavailable", retryable: false });
+      expect((refused as KumobaError).reason).toBe(body.reason ?? "may_exist");
+    }
+    fake.createRefusal = { status: 503, body: { error: "host_unavailable", message: "down" } };
+    expect(await kumoba.create().catch((error: unknown) => error)).toMatchObject({
+      retryable: true,
+    });
+  });
+
   it("says when a fleet prune that failed may still have deleted sandboxes", async () => {
     fake.pruneStatus = 503;
     fake.pruneReply = {

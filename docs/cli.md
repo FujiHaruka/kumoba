@@ -98,7 +98,7 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 | 0 | Success |
 | 1 | The daemon rejected the request: unknown sandbox, bad state, invalid value. Also a reply that broke off, or a connection kumobad closed after it took the command (`protocol`, with `reason` `outcome_unknown` unless the command only reads), and `--open` when the browser opener cannot start |
 | 2 | Usage error: unknown command or option, missing argument, wrong type. Also a bad connection setting (`KUMOBA_URL`, a TLS variable or file), and an `-o FILE` that cannot be written |
-| 3 | The daemon cannot be reached or closed the connection before it served its command list, so no command was sent; there is no token yet; or the daemon is too old to describe its commands |
+| 3 | The daemon cannot be reached, or closed the connection before it began to answer the request for its command list, so no command was sent; there is no token yet; or the daemon is too old to describe its commands. A command list that breaks off partway is `protocol`, exit 1 |
 
 ## Errors
 
@@ -125,6 +125,8 @@ An unknown command or argument names the closest match: `kumoba sandbox list` su
 - In the `--` suggestion, every value given before the program shows as `...`, and so do the program's own arguments.
 - JSON that does not parse is reported as `<name>: not valid JSON`, for every argument and for `--args`, with no quote of it.
 - A bare value for a list of objects, as in `secrets=...` without `[`, is refused before anything is sent.
+- A file path, from `-o FILE` or a `key=@file` value, is repeated only when it holds nothing but letters, digits and `_./:-`; a sandbox id goes into a hint only when it is a plain word.
+- A reply that is not JSON is reported as `protocol` without quoting it.
 - A URL in a message shows only its scheme, host and port, never a user name, password, path or query.
 
 The native and the npm CLI print the same message, code, hint and exit status, with two exceptions. The text that the operating system, the runtime or the TLS library adds after a colon can differ: why a socket or file could not be reached, read or written, why a reply or the command list could not be read, and why TLS refused a certificate and key for a reason other than the ones kumoba checks itself (a file with no PEM item or bad base64 in one, an encrypted key, a key that does not match its certificate). And the npm CLI checks a value against its schema's `pattern` before it sends anything, so `kumoba list --label task` is a `usage` error there (exit 2), while the native CLI sends it and kumobad refuses it with `invalid_request` (exit 1).
@@ -138,7 +140,7 @@ kumobad itself reports a request body it cannot read without quoting a value fro
 | `usage` | The command line is wrong: an unknown command, argument or option, a missing argument, or a value of the wrong type | `kumoba <command> --help` shows the arguments |
 | `config_invalid` (`no_token`) | kumoba has no token: `KUMOBA_TOKEN` is unset, and the token file is missing or empty, as before kumobad first ran. Exits 3 | Start kumobad once so it writes the token file, or set `KUMOBA_TOKEN` or `KUMOBA_TOKEN_FILE` |
 | `config_invalid` | A connection setting is wrong: a bad `KUMOBA_URL`, `http://` to another machine, a TLS variable without an `https://` URL, or a TLS file that cannot be read. Exits 2 | Fix the setting the message names; `kumoba help` lists the variables |
-| `unreachable` | kumobad cannot be reached at `KUMOBA_URL`, or it closed the connection before it served its command list, so no command was sent | Start it with `kumobad`, or point `KUMOBA_URL` at a running daemon |
+| `unreachable` | kumobad cannot be reached at `KUMOBA_URL`, or it closed the connection before it began to answer the request for its command list, so no command was sent | Start it with `kumobad`, or point `KUMOBA_URL` at a running daemon |
 | `unauthorized` | kumobad refused the token | The hint names where the token came from (`KUMOBA_TOKEN`, `KUMOBA_TOKEN_FILE` or `$KUMOBA_HOME/token`); it must match the daemon's token file |
 | `not_found` (`sandbox_not_found`) | No sandbox has that id on this daemon | `kumoba list` shows the sandboxes on this daemon |
 | `not_found` | No such sandbox or route. A daemon older than this CLI may not have the route | `kumoba list` shows the sandboxes; `kumoba version` shows both versions |
@@ -163,6 +165,7 @@ kumobad itself reports a request body it cannot read without quoting a value fro
 | `upgrade_required` | This CLI and the daemon do not speak the same version of the call | `kumoba version` shows both versions; upgrade the older one |
 | `bad_gateway` | The app or live view in the sandbox could not be reached | Retry once the app in the sandbox answers |
 | `gateway_timeout` | The app in the sandbox sent no response in time | Retry once the app in the sandbox answers |
+| `host_unavailable` (`outcome_unknown`) | From a fleet: the host took the call, but its answer was lost, so the call may or may not have taken effect there | The command may have run; check its effect before running it again |
 | `host_unavailable` (`may_exist`) | From a fleet: the host took the create, but its answer was lost, so the sandbox may exist on that host | Look for it with `kumoba list`, by its labels if it has any, before you try again |
 | `host_unavailable` | From a fleet: the sandbox's host, or every host that could take it, is unavailable | Retry later |
 | `unavailable` | kumobad is shutting down | Retry once it is back; `kumobad` starts it |

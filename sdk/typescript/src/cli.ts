@@ -14,7 +14,7 @@ import {
   missing,
   type Parsed,
   parseArgs,
-  plain as plainWord,
+  saidPath,
   types,
   UsageError,
 } from "./cli-args.js";
@@ -27,6 +27,7 @@ import {
   hint,
   json as jsonError,
   plain,
+  plainWord,
   VERSION,
 } from "./cli-errors.js";
 import { KumobaError } from "./errors.js";
@@ -483,7 +484,8 @@ async function saveBytes(
     const partial = await lstat(output).catch(() => undefined);
     if (partial?.isFile()) await unlink(output).catch(() => undefined);
     if (error instanceof KumobaError) throw error;
-    throw new Exit(2, "cli_error", `cannot write ${output}: ${(error as Error).message}`);
+    const why = (error as Error).message.split(", ")[0] ?? "";
+    throw new Exit(2, "cli_error", `cannot write ${saidPath(output)}: ${why}`);
   }
   return 0;
 }
@@ -535,7 +537,19 @@ async function invoke(
     Number.MAX_SAFE_INTEGER,
     spec.method === "GET" ? undefined : "outcome_unknown"
   );
-  const value: unknown = bytes.length > 0 ? JSON.parse(bytes.toString("utf8")) : null;
+  let value: unknown = null;
+  if (bytes.length > 0) {
+    try {
+      value = JSON.parse(bytes.toString("utf8"));
+    } catch {
+      throw new Exit(
+        1,
+        "protocol",
+        "kumobad answered with a reply that is not JSON",
+        spec.method === "GET" ? undefined : "outcome_unknown"
+      );
+    }
+  }
   const owed = owedNote(value);
   if (owed) io.stderr(`kumoba: ${owed}\n`);
   if (parsed.quiet) {

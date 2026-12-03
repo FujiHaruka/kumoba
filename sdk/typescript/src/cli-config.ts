@@ -26,6 +26,7 @@ function home(env: NodeJS.ProcessEnv, userHome: () => string): string {
 
 const KNOWN_BLOCKS =
   /-----BEGIN (CERTIFICATE|PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----([^-]*)-----END \1-----/g;
+const BEGIN_LINES = /-----BEGIN (CERTIFICATE|PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----/g;
 const KEY_BLOCK = /-----BEGIN (?:RSA |EC )?PRIVATE KEY-----/;
 const CERT_BLOCK = "-----BEGIN CERTIFICATE-----";
 
@@ -41,6 +42,11 @@ function pem(
     text = readFileSync(file, "utf8");
   } catch (error) {
     throw invalid(`cannot read ${variable} ${file}: I/O error: ${(error as Error).message}`);
+  }
+  for (const begin of text.matchAll(BEGIN_LINES)) {
+    if (!text.includes(`-----END ${begin[1] ?? ""}-----`, begin.index)) {
+      throw invalid(`cannot read ${variable} ${file}: a PEM block has no END line`);
+    }
   }
   for (const [, , body] of text.matchAll(KNOWN_BLOCKS)) {
     const base64 = (body ?? "").replace(/\s/g, "");
