@@ -1025,6 +1025,48 @@
         "message": "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got https://...",
         "hint": "fix the setting the message names; `kumoba help` lists the variables"
       }
+    },
+    {
+      "name": "a password with ? in KUMOBA_URL is never shown",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://user:p?S3CRET@localhost:7788"
+      },
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got https://...",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "a password with @ in KUMOBA_URL is never shown and the host is the real one",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "http://user:p@S3CRET@192.168.1.20:7788"
+      },
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_URL http://192.168.1.20:7788 would send the token unencrypted to another machine: use https://host:port (kumobad serves it with KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY), or http:// only to 127.0.0.1 or localhost",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "a URL that does not parse shows none of its user info",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://user:S3CRET@localhost:notaport"
+      },
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got https://...",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
     }
   ]
 }
