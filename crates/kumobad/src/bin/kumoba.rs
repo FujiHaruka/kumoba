@@ -958,6 +958,26 @@ mod tests {
     }
 
     #[test]
+    fn json_a_command_cannot_parse_is_never_echoed() {
+        let catalog: Value = serde_json::from_str(&read_fixture("commands.json")).unwrap();
+        let command = args::Command::new(find(&catalog, "set-secrets").unwrap());
+        for tokens in [
+            ["sbx-1", r#"secrets=[{"value": s3cret}]"#],
+            [
+                "--args",
+                r#"{"id": "sbx-1", "secrets": [{"value": s3cret}]}"#,
+            ],
+        ] {
+            let tokens: Vec<String> = tokens.iter().map(ToString::to_string).collect();
+            let message = command.parse(&tokens).err().unwrap_or_default().message;
+            assert!(
+                !message.is_empty() && !message.contains("s3cret"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn topic_words_skip_flags_and_the_output_file() {
         let tokens = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
         assert_eq!(

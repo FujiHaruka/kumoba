@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { type Io, LOCAL_HELP, main } from "../src/cli.js";
-import { type CommandSpec, missing, parseArgs } from "../src/cli-args.js";
+import { type CommandSpec, missing, parseArgs, UsageError } from "../src/cli-args.js";
 import { ERROR_TABLE, errorsHelp, hint, VERSION } from "../src/cli-errors.js";
 
 type Case = {
@@ -203,6 +203,21 @@ describe("CLI errors", () => {
       })
     );
     expect(parseArgs(spec, ["--output=x.bin", "--", "ls"]).output).toBe("x.bin");
+  });
+
+  it("never echoes a secret from JSON it cannot parse", () => {
+    const spec = catalog.commands.find((command) => command.name === "set-secrets") as CommandSpec;
+    for (const tokens of [
+      ["sbx-1", 'secrets=[{"value": s3cret}]'],
+      ["--args", '{"id": "sbx-1", "secrets": [{"value": s3cret}]}'],
+    ]) {
+      expect(() => parseArgs(spec, tokens)).toThrow(UsageError);
+      try {
+        parseArgs(spec, tokens);
+      } catch (error) {
+        expect((error as Error).message).not.toContain("s3cret");
+      }
+    }
   });
 
   it("never shows a placeholder when the command had no id", () => {

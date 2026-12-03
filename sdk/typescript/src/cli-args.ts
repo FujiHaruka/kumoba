@@ -155,7 +155,8 @@ function parseJson(raw: string, name: string): unknown {
   try {
     return JSON.parse(raw);
   } catch (error) {
-    throw new UsageError(`${name}: ${(error as Error).message}`);
+    const hidden = secret(name) || (name === "--args" && raw.includes("secrets"));
+    throw new UsageError(`${name}: ${hidden ? "not valid JSON" : (error as Error).message}`);
   }
 }
 
