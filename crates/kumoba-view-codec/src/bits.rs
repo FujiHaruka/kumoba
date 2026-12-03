@@ -235,6 +235,34 @@ proof fn bits_inj(a: u64, b: u64, count: nat)
     }
 }
 
+pub(crate) proof fn a_bit_field_reads_back_as_written(
+    read: u32,
+    written: u32,
+    count: nat,
+    rest: Seq<bool>,
+    remaining: Seq<bool>,
+)
+    requires
+        count <= 32,
+        (read as u64) >> (count as u64) == 0,
+        (written as u64) >> (count as u64) == 0,
+        remaining == bits_of(written as u64, count) + rest,
+        bits_of(read as u64, count) == remaining.take(count as int),
+    ensures
+        count <= remaining.len(),
+        read == written,
+        remaining.skip(count as int) == rest,
+{
+    bits_len(written as u64, count);
+    assert(remaining.take(count as int) =~= bits_of(written as u64, count));
+    assert(remaining.skip(count as int) =~= rest);
+    bits_inj(read as u64, written as u64, count);
+    let c = count as u64;
+    let (a, b) = (read as u64, written as u64);
+    assert(c <= 32 && a >> c == 0 && b >> c == 0 && (c == 0 || a << sub(64, c) == b << sub(64, c)) ==> a == b)
+        by (bit_vector);
+}
+
 proof fn bits_concat(a: u64, b: u64, h: nat, c: nat)
     requires
         c < 64,
