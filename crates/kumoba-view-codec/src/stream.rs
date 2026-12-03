@@ -223,7 +223,7 @@ impl<'a> Reader<'a> {
             final(self).source() == old(self).source(),
             old(self).wf() ==> final(self).wf(),
             match read_varint(old(self).unread(), 0) {
-                Some((value, length)) => value <= MAX_VARINT && r == Some(value as usize) && length <= old(self).unread().len() && final(self).unread() == old(self).unread().skip(length as int),
+                Some((value, length)) => value <= MAX_VARINT && r == Some(value as usize) && 1 <= length && length <= old(self).unread().len() && final(self).unread() == old(self).unread().skip(length as int),
                 None => r is None,
             },
     {

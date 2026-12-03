@@ -369,3 +369,49 @@ fn damaged_frames_are_refused_without_a_crash() {
         }
     }
 }
+
+#[test]
+fn damaged_frames_are_refused_without_panicking() {
+    let (width, height) = (100, 75);
+    let mut random = Random(99);
+    let mut encoder = Encoder::new(width, height).unwrap();
+    let mut frames = Vec::new();
+    let mut frame = page(width, height, &mut random);
+    for step in 0..6 {
+        let mut out = Vec::new();
+        let budget = if step % 2 == 0 {
+            Budget::UNLIMITED
+        } else {
+            TIGHT
+        };
+        encoder.encode(&frame, FULL, &[(0, 2)], budget, &mut out);
+        frames.push(out);
+        frame = scrolled(&frame, width, 2, &mut random);
+        noise(
+            &mut frame,
+            width,
+            Rect {
+                x: 10,
+                y: 10,
+                width: 30,
+                height: 20,
+            },
+            &mut random,
+        );
+    }
+    let mut decoder = Decoder::new(width, height).unwrap();
+    for round in 0..3000 {
+        let mut data = frames[round % frames.len()].clone();
+        for _ in 0..1 + random.below(4) {
+            if data.is_empty() {
+                break;
+            }
+            let at = random.below(data.len());
+            data[at] = random.next() as u8;
+        }
+        data.truncate(random.below(data.len() + 1));
+        let _ = decoder.decode(&data);
+        let noise_bytes: Vec<u8> = (0..random.below(48)).map(|_| random.next() as u8).collect();
+        let _ = decoder.decode(&noise_bytes);
+    }
+}

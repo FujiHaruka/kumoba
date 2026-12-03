@@ -213,18 +213,110 @@ impl Rect {
     }
 }
 
+const TAG_INDEX: u8 = 0x00;
+const TAG_DIFF: u8 = 0x40;
+const TAG_LUMA: u8 = 0x80;
+const TAG_RUN: u8 = 0xc0;
+const TAG_ABOVE: u8 = 0xd0;
+const TAG_SKIP: u8 = 0xe0;
+const TAG_RGB: u8 = 0xf0;
+const RUN_INLINE: usize = 15;
+
+const FLAG_KEY: u8 = 1;
+
+pub(crate) proof fn a_row_fits_the_frame(y: int, x: int, length: int, width: int, height: int)
+    requires
+        0 <= y < height,
+        0 <= x,
+        0 <= length,
+        x + length <= width,
+    ensures
+        0 <= y * width + x,
+        y * width + x + length <= (y + 1) * width,
+        (y + 1) * width <= height * width,
+{
+    assert(y * width + width == (y + 1) * width) by (nonlinear_arith);
+    assert((y + 1) * width <= height * width) by (nonlinear_arith)
+        requires
+            y + 1 <= height,
+            0 <= width,
+    ;
+    assert(0 <= y * width) by (nonlinear_arith)
+        requires
+            0 <= y,
+            0 <= width,
+    ;
 }
 
-pub(crate) const TAG_INDEX: u8 = 0x00;
-pub(crate) const TAG_DIFF: u8 = 0x40;
-pub(crate) const TAG_LUMA: u8 = 0x80;
-pub(crate) const TAG_RUN: u8 = 0xc0;
-pub(crate) const TAG_ABOVE: u8 = 0xd0;
-pub(crate) const TAG_SKIP: u8 = 0xe0;
-pub(crate) const TAG_RGB: u8 = 0xf0;
-pub(crate) const RUN_INLINE: usize = 15;
+#[inline]
+pub(crate) fn cache_slot(pixel: u32) -> (r: usize)
+    ensures
+        r < 64,
+{
+    let slot = pixel.wrapping_mul(0x9e37_79b1) >> 26;
+    assert(pixel.wrapping_mul(0x9e37_79b1) >> 26 < 64) by (bit_vector);
+    slot as usize
+}
 
-pub(crate) const FLAG_KEY: u8 = 1;
+pub(crate) fn apply_moves(pixels: &mut [u32], scratch: &mut Vec<u32>, width: usize, moves: &[Move])
+    ensures
+        final(pixels)@.len() == old(pixels)@.len(),
+{
+    if moves.is_empty() || width == 0 {
+        return;
+    }
+    let height = pixels.len() / width;
+    let ghost total = pixels@.len();
+    assert(total <= usize::MAX);
+    scratch.clear();
+    scratch.extend_from_slice(pixels);
+    let mut index = 0;
+    while index < moves.len()
+        invariant
+            width > 0,
+            height == total / (width as nat),
+            total <= usize::MAX,
+            pixels@.len() == total,
+            scratch@.len() == total,
+        decreases moves@.len() - index,
+    {
+        let step = moves[index];
+        index += 1;
+        if !step.readable(width, height) {
+            continue;
+        }
+        let mut row = 0;
+        while row < step.height
+            invariant
+                width > 0,
+                1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT,
+                height == total / (width as nat),
+                total <= usize::MAX,
+                readable_spec(step, width, height),
+                pixels@.len() == total,
+                scratch@.len() == total,
+            decreases step.height - row,
+        {
+            proof {
+                assert(height * width <= total) by (nonlinear_arith)
+                    requires
+                        height == total / (width as nat),
+                        width > 0,
+                ;
+                a_row_fits_the_frame((step.y + row) as int, step.x as int, step.width as int, width as int, height as int);
+                a_row_fits_the_frame((step.y - step.dy + row) as int, (step.x - step.dx) as int, step.width as int, width as int, height as int);
+            }
+            let to = (step.y + row) * width + step.x;
+            let from_y = (step.y + row).wrapping_add_signed(-(step.dy as isize));
+            let from_x = step.x.wrapping_add_signed(-(step.dx as isize));
+            let from = from_y * width + from_x;
+            pixels[to..to + step.width].copy_from_slice(&scratch[from..from + step.width]);
+            row += 1;
+        }
+    }
+}
+
+}
 
 const LANES: usize = 16;
 
@@ -253,33 +345,6 @@ pub(crate) fn common_prefix(left: &[u32], right: &[u32]) -> usize {
 #[inline]
 pub(crate) fn same(left: &[u32], right: &[u32]) -> bool {
     left.len() == right.len() && common_prefix(left, right) == left.len()
-}
-
-#[inline]
-pub(crate) fn cache_slot(pixel: u32) -> usize {
-    (pixel.wrapping_mul(0x9e37_79b1) >> 26) as usize
-}
-
-pub(crate) fn apply_moves(
-    pixels: &mut [u32],
-    scratch: &mut Vec<u32>,
-    width: usize,
-    moves: &[Move],
-) {
-    if moves.is_empty() {
-        return;
-    }
-    scratch.clear();
-    scratch.extend_from_slice(pixels);
-    for step in moves {
-        for row in 0..step.height {
-            let to = (step.y + row) * width + step.x;
-            let from_y = (step.y + row).wrapping_add_signed(-(step.dy as isize));
-            let from_x = step.x.wrapping_add_signed(-(step.dx as isize));
-            let from = from_y * width + from_x;
-            pixels[to..to + step.width].copy_from_slice(&scratch[from..from + step.width]);
-        }
-    }
 }
 
 #[cfg(test)]
