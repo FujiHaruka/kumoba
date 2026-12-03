@@ -14,16 +14,26 @@ mod frames;
 mod motion;
 mod stream;
 
+use vstd::prelude::*;
+
 pub use decode::{DecodeError, Decoder};
 pub use encode::{Budget, Encoder, FrameStats};
+
+verus! {
 
 pub const BLOCK: usize = 16;
 pub const BAND: usize = 64;
 pub const MAX_WIDTH: usize = 4096;
 pub const MAX_HEIGHT: usize = 4096;
 
-pub fn fits(width: usize, height: usize) -> bool {
-    (1..=MAX_WIDTH).contains(&width) && (1..=MAX_HEIGHT).contains(&height)
+#[allow(clippy::manual_range_contains)]
+pub fn fits(width: usize, height: usize) -> (r: bool)
+    ensures
+        r == (1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT),
+{
+    1 <= width && width <= MAX_WIDTH && 1 <= height && height <= MAX_HEIGHT
+}
+
 }
 
 pub(crate) const TAG_INDEX: u8 = 0x00;

@@ -55,6 +55,7 @@ ring.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }
 time = "0.3"
 x509-parser = "0.18"
+vstd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -68,6 +69,9 @@ dispatch2 = "0.3"
 kumoba-view = { path = "../kumoba-view" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[package.metadata.verus]
+verify = true
 
 [lints]
 workspace = true

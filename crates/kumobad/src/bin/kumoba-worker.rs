@@ -1,3 +1,5 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 #[path = "kumoba-worker/confinement.rs"]
 mod confinement;
 #[cfg(target_os = "macos")]

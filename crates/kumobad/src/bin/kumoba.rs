@@ -1,3 +1,5 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 #[path = "kumoba/args.rs"]
 mod args;
 #[path = "kumoba/client.rs"]

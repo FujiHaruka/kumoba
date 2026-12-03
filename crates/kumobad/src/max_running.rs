@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::{ffi::OsString, ops::RangeInclusive, path::Path};
+use vstd::prelude::*;
 
 const DEFAULT_MAX_RUNNING: usize = 4;
 const DEFAULT_RESERVED_MIB: u64 = 2048;
@@ -365,16 +366,31 @@ pub fn effective_memory(total_bytes: u64, cgroup_bytes: Option<u64>) -> HostMemo
 }
 
 pub fn effective_cpus(available: u64, cgroup_cpus: Option<u64>) -> HostCpus {
-    match cgroup_cpus {
-        Some(limit) if limit < available => HostCpus {
-            count: limit,
-            from: CountedFrom::Cgroup,
-        },
-        _ => HostCpus {
-            count: available,
-            from: CountedFrom::Host,
+    let count = capped(available, cgroup_cpus);
+    HostCpus {
+        count,
+        from: if count < available {
+            CountedFrom::Cgroup
+        } else {
+            CountedFrom::Host
         },
     }
+}
+
+verus! {
+
+fn capped(available: u64, limit: Option<u64>) -> (r: u64)
+    ensures
+        r <= available,
+        limit matches Some(limit) ==> r <= limit,
+        r == available || limit == Some(r),
+{
+    match limit {
+        Some(limit) if limit < available => limit,
+        _ => available,
+    }
+}
+
 }
 
 #[cfg(target_os = "macos")]

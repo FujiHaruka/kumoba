@@ -11,6 +11,10 @@ description = "Screen codec for the kumoba live view: encodes desktop frames in 
 publish = false
 
 [dependencies]
+vstd.workspace = true
+
+[package.metadata.verus]
+verify = true
 
 [lints]
 workspace = true

@@ -723,6 +723,9 @@ dependencies = [
 [[package]]
 name = "kumoba-view-codec"
 version = "0.14.0"
+dependencies = [
+ "vstd",
+]
 
 [[package]]
 name = "kumoba-view-wasm"
@@ -770,6 +773,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "url",
+ "vstd",
  "webpki-roots",
  "x509-parser",
 ]
