@@ -6,7 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
-- The README and docs are easier to scan: a short demo, a 3-step quick start, a comparison with containers and hosted sandboxes, prerequisites and expected output in [Getting started](https://kumoba.dev/getting-started), a diagram on [How it works](https://kumoba.dev/architecture), and a new [FAQ](https://kumoba.dev/faq), in English and Japanese. The installer and docs now say the `default` image needs about 5 GB of disk, not 2 GB.
+- The README and docs are easier to scan: a short demo, a 3-step quick start, a comparison with containers and hosted sandboxes, prerequisites and expected output in [Getting started](https://kumoba.dev/getting-started), a diagram on [How it works](https://kumoba.dev/architecture), and a new [FAQ](https://kumoba.dev/faq), in English and Japanese.
 
 ## [0.15.0] - 2026-12-03
 

@@ -15,7 +15,7 @@ kumoba needs hardware virtualization: an Apple silicon Mac, or Linux with KVM.
 | --- | --- |
 | macOS 14 or later, Apple silicon | Homebrew |
 | Linux, x86_64 or arm64, glibc 2.28 or later (RHEL 8, Ubuntu 20.04 and newer) | Write access to `/dev/kvm`, and `zstd` |
-| Either | About 5 GB of free disk for the `default` image |
+| Either | About 2 GB of free disk for the `default` image |
 
 1. On macOS, install libkrun:
 

@@ -22,7 +22,7 @@ On a cloud VM, check that the instance type supports nested virtualization.
 
 ## The installer could not unpack the image
 
-The disk is too full. The `default` image needs about 5 GB while it unpacks. Free some space and run the installer again; it removes the partial file itself.
+The disk is too full. The `default` image needs about 2 GB while it unpacks. Free some space and run the installer again; it removes the partial file itself.
 
 ## `kumoba: Cannot reach kumobad`
 
