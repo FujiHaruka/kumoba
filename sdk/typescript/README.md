@@ -49,7 +49,7 @@ npx kumoba exec <id> -- ls /workspace
 npx kumoba desktop <id> --user kumoba --open
 ```
 
-See [docs/cli.md](https://github.com/Parassharmaa/kumoba/blob/main/docs/cli.md).
+See [the CLI reference](https://kumoba.dev/cli).
 
 ## Live view in your own page
 

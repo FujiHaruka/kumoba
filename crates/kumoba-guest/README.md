@@ -12,4 +12,4 @@ Every release tarball carries a static build in `bin/kumoba-guest`. To build it 
 RUSTFLAGS='-C linker=rust-lld' cargo install kumoba-guest --target x86_64-unknown-linux-musl --root ./out
 ```
 
-Its protocol version must match the `kumoba` crate on the host, so rebuild images when you upgrade. See [docs/images.md](https://github.com/Parassharmaa/kumoba/blob/main/docs/images.md) in the kumoba repository.
+Its protocol version must match the `kumoba` crate on the host, so rebuild images when you upgrade. See [Images](https://kumoba.dev/images) in the kumoba docs.

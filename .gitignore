@@ -4,7 +4,6 @@ node_modules/
 dist/
 *.raw
 __pycache__/
-docs/node_modules/
-docs/.vitepress/cache/
-docs/.vitepress/dist/
+.vercel
+.env*
 .scratch/
