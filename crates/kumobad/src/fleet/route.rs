@@ -139,21 +139,45 @@ async fn forward(
         .headers_mut()
         .remove(hyper::header::TRANSFER_ENCODING);
     let after = fleet.unhealthy_after;
-    if operation == Operation::Shell {
-        let client = hyper::upgrade::on(&mut request);
-        let response = host.guard(after, upstream.send(request)).await?;
+    let safe = request.method() == hyper::Method::GET;
+    let client = (operation == Operation::Shell).then(|| hyper::upgrade::on(&mut request));
+    let sent = host
+        .guard(after, async { Ok(upstream.send_tracked(request).await) })
+        .await;
+    let response = match sent {
+        Ok(Ok(response)) => response,
+        Ok(Err(failure)) if failure.reached && !safe => return Ok(outcome_unknown(&failure.error)),
+        Ok(Err(failure)) => return Err(failure.error),
+        Err(error) if !safe => return Ok(outcome_unknown(&error)),
+        Err(error) => return Err(error),
+    };
+    if let Some(client) = client {
         return Ok(upstream::splice(response, client));
     }
-    let response = host.guard(after, upstream.send(request)).await?;
-    match operation {
+    let rewritten = match operation {
         Operation::Get | Operation::Update | Operation::Start | Operation::Stop => {
             rewrite_json(&host, after, response, |value| tag(host_id, value, "id")).await
         }
         Operation::Expose | Operation::Desktop => {
             rewrite_json(&host, after, response, |value| fleet.relink(host_id, value)).await
         }
-        _ => Ok(upstream::respond(response)),
+        _ => return Ok(upstream::respond(response)),
+    };
+    match rewritten {
+        Err(error) if !safe && error.code() == "host_unavailable" => Ok(outcome_unknown(&error)),
+        other => other,
     }
+}
+
+fn outcome_unknown(error: &ApiError) -> Response<Body> {
+    json_response(
+        503,
+        json!({
+            "error": "host_unavailable",
+            "reason": "outcome_unknown",
+            "message": format!("{error}; the call may have taken effect on that host, so check before repeating it"),
+        }),
+    )
 }
 
 pub async fn rewrite_json(

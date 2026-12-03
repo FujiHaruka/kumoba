@@ -2394,6 +2394,82 @@ async fn a_create_the_host_read_but_never_answered_is_not_placed_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_call_the_host_read_but_never_answered_may_have_run() {
+    let start = RawHost::new(
+        "dropping",
+        Misbehave::ReadAndDrop,
+        "/v1/sandboxes/sbx-1/start",
+    )
+    .await;
+    let mut fleet = TestFleet::new(&[start.new_host("dropping")]).await;
+    let (status, _, body) = fleet
+        .call("POST", "/v1/sandboxes/dropping.sbx-1/start", Value::Null)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str(), body["reason"].as_str()),
+        (503, Some("host_unavailable"), Some("outcome_unknown")),
+        "{body}"
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("may have taken effect"),
+        "{body}"
+    );
+
+    let read = RawHost::new("reading", Misbehave::ReadAndDrop, "/v1/sandboxes/sbx-1").await;
+    let mut fleet = TestFleet::new(&[read.new_host("reading")]).await;
+    let (status, _, body) = fleet
+        .call("GET", "/v1/sandboxes/reading.sbx-1", Value::Null)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("host_unavailable")),
+        "{body}"
+    );
+    assert!(
+        body.get("reason").is_none(),
+        "a read is safe to retry: {body}"
+    );
+
+    let stalling = RawHost::new(
+        "stalling",
+        Misbehave::HeadersOnly,
+        "/v1/sandboxes/sbx-1/stop",
+    )
+    .await;
+    let fleet = TestFleet::new(&[stalling.new_host("stalling")]).await;
+    let mut sender = connect(fleet.fleet.clone(), Listener::Api).await;
+    let stopping = tokio::spawn(async move {
+        let request = Request::post("/v1/sandboxes/stalling.sbx-1/stop")
+            .header("authorization", format!("Bearer {FLEET_TOKEN}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        reply(&mut sender, request).await
+    });
+    until("the stop never reached the host", || {
+        stalling.posts.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stalling
+        .healthy
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    fleet.poll().await;
+    fleet.poll().await;
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(5), stopping)
+        .await
+        .expect("the stop kept reading a body that never finished")
+        .unwrap();
+    assert_eq!(
+        (status, body["reason"].as_str()),
+        (503, Some("outcome_unknown")),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_create_whose_answer_stalls_after_its_headers_ends_and_may_exist() {
     let stalling = RawHost::new("stalling", Misbehave::HeadersOnly, "/v1/sandboxes").await;
     let fleet = TestFleet::new(&[stalling.new_host("stalling")]).await;
