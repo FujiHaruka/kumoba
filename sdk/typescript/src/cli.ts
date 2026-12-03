@@ -14,22 +14,29 @@ import {
   missing,
   type Parsed,
   parseArgs,
+  saidPath,
   types,
   UsageError,
 } from "./cli-args.js";
+import { connection } from "./cli-config.js";
+import {
+  type Context,
+  closest,
+  errorsHelp,
+  type Failure,
+  hint,
+  json as jsonError,
+  plain,
+  plainWord,
+  VERSION,
+} from "./cli-errors.js";
 import { KumobaError } from "./errors.js";
-import { checkedDownload, Http, readBody } from "./http.js";
-import { resolveOptions } from "./kumoba.js";
+import { checkedDownload, Http, readBody, shownUrl } from "./http.js";
 import { encodeFrame, FrameParser, SHELL_PROTOCOL } from "./terminal.js";
 
-const VERSION: string = (
-  JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
-    version: string;
-  }
-).version;
-
-const LOCAL_HELP = `Local commands:
+export const LOCAL_HELP = `Local commands:
   help [command]       this page, or one command's arguments
+  help errors          every error code, what it means and what to do next
   commands [--json]    every command the daemon serves; --json prints the full schemas
   version              this CLI's version and the daemon's
 
@@ -39,18 +46,24 @@ escapes a literal @. Lists take a,b or repeated flags; maps take repeated key=va
 Everything after -- goes to the command's trailing list, such as the program to run.
 --args '{...}' passes the arguments as one JSON object, -q prints only ids, --json prints
 compact JSON, -o FILE writes binary output to a file, --open opens a returned url in the
-browser (desktop live views and exposed ports).
+browser (desktop live views and exposed ports). These four also work before the command.
 
 Connection: KUMOBA_URL (default unix://$KUMOBA_HOME/kumobad.sock, or https://host:port for a
 daemon on another machine), KUMOBA_TOKEN or KUMOBA_TOKEN_FILE (default $KUMOBA_HOME/token),
 KUMOBA_HOME (default ~/.kumoba). Over https, KUMOBA_CA_FILE trusts a private CA instead of
 the public ones, and KUMOBA_CERT_FILE with KUMOBA_KEY_FILE presents a client certificate.
 
+Errors print \`kumoba: <message> [<code>]\` on stderr and a \`hint:\` line naming the next
+command to run. With --json, an error is one JSON object on stderr instead: {"error":
+{"code", "reason", "message", "hint", "status"}}. \`kumoba help errors\` lists every code.
+
 Exit status: the guest command's own for exec and run, 1 when kumobad rejects a request,
-2 for a usage error, 3 when kumobad cannot be reached.`;
+2 for a usage error, a bad connection setting or an -o FILE that cannot be written, 3 when
+kumobad cannot be reached, has no token yet, or is too old to describe its commands.`;
 
 export type Io = {
   env: NodeJS.ProcessEnv;
+  home?: () => string;
   stdout: (chunk: string | Uint8Array) => void;
   stderr: (chunk: string | Uint8Array) => void;
   stdin: () => Buffer;
@@ -70,49 +83,162 @@ export type TerminalIo = {
 };
 
 const CUT_OFF = 141;
+const CATALOG_LIMIT = 16 * 1024 * 1024;
 let closedPipeStatus = 0;
 
 class Exit extends Error {
   constructor(
-    readonly code: number,
-    message: string
+    readonly exit: number,
+    readonly code: string,
+    message: string,
+    readonly reason?: string
   ) {
     super(message);
   }
 }
 
-function exitFor(error: unknown): Exit {
-  if (error instanceof Exit) return error;
-  if (error instanceof UsageError) return new Exit(2, error.message);
-  if (error instanceof KumobaError) {
-    const unreachable = error.code === "unreachable" || error.code === "config_invalid";
-    const suffix =
-      error.code === "unreachable"
-        ? ". Start it with `kumobad`, or point KUMOBA_URL at a running daemon"
-        : error.status && !unreachable
-          ? ` (HTTP ${String(error.status)})`
-          : "";
-    return new Exit(unreachable ? 3 : 1, `${error.message}${suffix}`);
+const LOCAL_CODES = new Set(["unreachable", "config_invalid", "protocol"]);
+
+function exitFor(error: KumobaError): number {
+  if (error.code === "unreachable") return 3;
+  if (error.code === "config_invalid") return error.reason === "no_token" ? 3 : 2;
+  return 1;
+}
+
+function failureFor(error: unknown): Failure {
+  if (error instanceof Exit) {
+    return {
+      exit: error.exit,
+      code: error.code,
+      message: error.message,
+      ...(error.reason === undefined ? {} : { reason: error.reason }),
+    };
   }
-  return new Exit(1, error instanceof Error ? error.message : String(error));
+  if (error instanceof UsageError) {
+    return {
+      exit: 2,
+      code: "usage",
+      message: error.message,
+      ...(error.suggestion === undefined ? {} : { suggestion: error.suggestion }),
+    };
+  }
+  if (error instanceof KumobaError) {
+    const local = LOCAL_CODES.has(error.code);
+    return {
+      exit: exitFor(error),
+      code: error.code,
+      message: error.message,
+      ...(local || error.status === 0 ? {} : { status: error.status }),
+      ...(error.reason === undefined ? {} : { reason: error.reason }),
+      ...(error.retryAfterSeconds === undefined ? {} : { retryAfter: error.retryAfterSeconds }),
+    };
+  }
+  return {
+    exit: 1,
+    code: "cli_error",
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
+function wantsJson(tokens: readonly string[]): boolean {
+  const split = tokens.indexOf("--");
+  return (split < 0 ? tokens : tokens.slice(0, split)).includes("--json");
+}
+
+function hoist(tokens: readonly string[]): string[] {
+  const globals: string[] = [];
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index] as string;
+    if (token === "--json" || token === "-q" || token === "--quiet" || token === "--open") {
+      globals.push(token);
+      index += 1;
+    } else if ((token === "-o" || token === "--output") && index + 1 < tokens.length) {
+      globals.push(token, tokens[index + 1] as string);
+      index += 2;
+    } else if (token.startsWith("--output=")) {
+      globals.push(token);
+      index += 1;
+    } else break;
+  }
+  if (globals.length === 0) return [...tokens];
+  const command = tokens[index];
+  if (command === undefined) return [];
+  return [command, ...globals, ...tokens.slice(index + 1)];
+}
+
+function words(tokens: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index] as string;
+    if (token === "--") break;
+    if (token === "-o" || token === "--output") index += 1;
+    else if (!token.startsWith("-")) out.push(token);
+  }
+  return out;
+}
+
+function unknownCommand(catalog: Catalog, name: string, next: string | undefined): UsageError {
+  const names = [
+    ...new Set([...catalog.commands.map((command) => command.name), "help", "version"]),
+  ].sort();
+  const guess =
+    (next !== undefined && names.includes(next) ? next : undefined) ??
+    closest(name, names) ??
+    (next === undefined ? undefined : closest(next, names));
+  return new UsageError(
+    plainWord(name) ? `unknown command ${name}` : "unknown command",
+    guess === undefined ? undefined : `did you mean \`kumoba ${guess}\`?`
+  );
+}
+
+async function readAll(response: IncomingMessage, limit: number, reason?: string): Promise<Buffer> {
+  try {
+    return await readBody(response, limit);
+  } catch (error) {
+    const message =
+      error instanceof KumobaError && error.code === "response_too_large"
+        ? `kumobad sent a reply over ${String(limit / 2 ** 20)} MiB`
+        : `reading the kumobad response failed: ${(error as Error).message}`;
+    throw new Exit(1, "protocol", message, reason);
+  }
 }
 
 async function fetchCatalog(http: Http, url: string): Promise<Catalog> {
+  let response: IncomingMessage;
   try {
-    const response = await http.open({ method: "GET", path: "/v1/commands" });
-    return JSON.parse((await readBody(response)).toString("utf8")) as Catalog;
+    response = await http.open({ method: "GET", path: "/v1/commands" });
   } catch (error) {
     if (error instanceof KumobaError && error.status === 404) {
       throw new Exit(
         3,
-        `kumobad at ${url} does not describe its commands; upgrade it to ${VERSION} or later`
+        "upgrade_required",
+        `kumobad at ${url} does not describe its commands; upgrade it to ${VERSION} or later`,
+        "daemon_too_old"
+      );
+    }
+    if (error instanceof KumobaError && error.code === "protocol") {
+      throw new Exit(
+        3,
+        "unreachable",
+        `Cannot reach kumobad at ${url}: it closed the connection before it answered`
       );
     }
     throw error;
   }
+  const body = await readAll(response, CATALOG_LIMIT);
+  try {
+    return JSON.parse(body.toString("utf8")) as Catalog;
+  } catch (error) {
+    throw new Exit(
+      1,
+      "protocol",
+      `kumobad sent an unreadable catalog: ${(error as Error).message}`
+    );
+  }
 }
 
-function overview(io: Io, catalog: Catalog | undefined, url: string, problem?: string): void {
+function overview(io: Io, catalog: Catalog | undefined, url: string, problem?: Failure): void {
   const lines = [
     `kumoba ${VERSION}: command line for a kumobad sandbox daemon`,
     "",
@@ -126,8 +252,9 @@ function overview(io: Io, catalog: Catalog | undefined, url: string, problem?: s
         lines.push(`  ${command.name.padEnd(16)} ${command.summary}`);
     }
   } else {
+    const next = problem === undefined ? undefined : hint(problem, {});
     lines.push(
-      `The command list comes from the daemon, which is not reachable now:\n  ${problem ?? ""}\n`
+      `The command list comes from the daemon, which is not reachable now:\n  ${problem?.message ?? ""}${next === undefined ? "" : `\n  hint: ${next}`}\n`
     );
   }
   lines.push("", LOCAL_HELP);
@@ -239,31 +366,48 @@ function ids(value: unknown): string[] {
 async function streamEvents(io: Io, response: IncomingMessage): Promise<number> {
   closedPipeStatus = CUT_OFF;
   let buffer = "";
-  for await (const chunk of response) {
-    buffer += (chunk as Buffer).toString("utf8");
-    let end = buffer.indexOf("\n");
-    while (end >= 0) {
-      const line = buffer.slice(0, end);
-      buffer = buffer.slice(end + 1);
-      end = buffer.indexOf("\n");
-      let event: Record<string, unknown>;
-      try {
-        event = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      if (event.type === "stdout") io.stdout(Buffer.from(String(event.data), "base64"));
-      else if (event.type === "stderr") io.stderr(Buffer.from(String(event.data), "base64"));
-      else if (event.type === "exit") {
-        if (event.timedOut === true) {
-          io.stderr("kumoba: command timed out\n");
-          return 124;
+  try {
+    for await (const chunk of response) {
+      buffer += (chunk as Buffer).toString("utf8");
+      let end = buffer.indexOf("\n");
+      while (end >= 0) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        end = buffer.indexOf("\n");
+        let event: Record<string, unknown>;
+        try {
+          event = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
         }
-        return typeof event.exitCode === "number" ? event.exitCode : 1;
-      } else if (event.type === "error") throw new Exit(1, String(event.message));
+        if (event.type === "stdout") io.stdout(Buffer.from(String(event.data), "base64"));
+        else if (event.type === "stderr") io.stderr(Buffer.from(String(event.data), "base64"));
+        else if (event.type === "exit") {
+          if (event.timedOut === true) {
+            io.stderr("kumoba: command timed out\n");
+            return 124;
+          }
+          return typeof event.exitCode === "number" ? event.exitCode : 1;
+        } else if (event.type === "error") {
+          throw new Exit(
+            1,
+            typeof event.error === "string" ? event.error : "command_failed",
+            String(event.message),
+            typeof event.reason === "string" ? event.reason : undefined
+          );
+        }
+      }
     }
+  } catch (error) {
+    if (error instanceof Exit) throw error;
+    throw new Exit(
+      1,
+      "protocol",
+      `output stream broke: ${(error as Error).message}`,
+      "outcome_unknown"
+    );
   }
-  throw new Exit(1, "output stream ended before the command exited");
+  throw new Exit(1, "protocol", "output stream ended before the command exited", "outcome_unknown");
 }
 
 async function runTerminal(
@@ -281,7 +425,7 @@ async function runTerminal(
   closedPipeStatus = CUT_OFF;
   const terminal = io.terminal;
   const parser = new FrameParser();
-  return new Promise<number>((resolve) => {
+  return new Promise<number>((resolve, reject) => {
     let done = false;
     const onInput = (chunk: Buffer | string) => {
       socket.write(encodeFrame({ type: "data", data: Buffer.from(chunk) }));
@@ -293,7 +437,7 @@ async function runTerminal(
       const next = terminal.size();
       if (next) socket.write(encodeFrame({ type: "resize", rows: next.rows, cols: next.cols }));
     });
-    const finish = (code: number) => {
+    const finish = (code: number | undefined) => {
       if (done) return;
       done = true;
       terminal.input.off("data", onInput);
@@ -302,7 +446,17 @@ async function runTerminal(
       if (terminal.isTty) terminal.setRaw(false);
       terminal.release();
       socket.destroy();
-      resolve(code);
+      if (code !== undefined) resolve(code);
+      else {
+        reject(
+          new Exit(
+            1,
+            "protocol",
+            "the shell connection ended before the shell exited",
+            "outcome_unknown"
+          )
+        );
+      }
     };
     const handle = (chunk: Buffer) => {
       try {
@@ -311,12 +465,12 @@ async function runTerminal(
           else if (frame.type === "exit") finish(frame.code);
         }
       } catch {
-        finish(1);
+        finish(undefined);
       }
     };
     socket.on("data", handle);
-    socket.on("close", () => finish(1));
-    socket.on("error", () => finish(1));
+    socket.on("close", () => finish(undefined));
+    socket.on("error", () => finish(undefined));
     if (head.length > 0) handle(head);
     if (terminal.isTty) terminal.setRaw(true);
     terminal.input.on("data", onInput);
@@ -339,13 +493,22 @@ async function saveBytes(
   } catch (error) {
     const partial = await lstat(output).catch(() => undefined);
     if (partial?.isFile()) await unlink(output).catch(() => undefined);
-    throw error;
+    if (error instanceof KumobaError) throw error;
+    const why = (error as Error).message.split(", ")[0] ?? "";
+    throw new Exit(2, "cli_error", `cannot write ${saidPath(output)}: ${why}`);
   }
   return 0;
 }
 
-async function invoke(io: Io, http: Http, spec: CommandSpec, tokens: string[]): Promise<number> {
+async function invoke(
+  io: Io,
+  http: Http,
+  spec: CommandSpec,
+  tokens: string[],
+  context: Context
+): Promise<number> {
   const parsed: Parsed = parseArgs(spec, tokens, io.stdin);
+  if (typeof parsed.values.id === "string") context.id = parsed.values.id;
   if (parsed.help) {
     commandHelp(io, spec);
     return 0;
@@ -353,9 +516,7 @@ async function invoke(io: Io, http: Http, spec: CommandSpec, tokens: string[]): 
   if (bytesField(spec) && parsed.bytes === undefined && !io.stdinIsTty) parsed.bytes = io.stdin();
   const absent = missing(spec, parsed);
   if (absent.length > 0) {
-    throw new UsageError(
-      `missing ${absent.map(kebab).join(", ")}; \`kumoba ${spec.name} --help\` shows the arguments`
-    );
+    throw new UsageError(`missing ${absent.map(kebab).join(", ")}`);
   }
   let path = spec.path;
   const query = new URLSearchParams();
@@ -381,8 +542,24 @@ async function invoke(io: Io, http: Http, spec: CommandSpec, tokens: string[]): 
   });
   if (spec.output === "events") return streamEvents(io, response);
   if (spec.output === "bytes") return saveBytes(io, response, parsed.output);
-  const bytes = await readBody(response, Number.MAX_SAFE_INTEGER);
-  const value: unknown = bytes.length > 0 ? JSON.parse(bytes.toString("utf8")) : null;
+  const bytes = await readAll(
+    response,
+    Number.MAX_SAFE_INTEGER,
+    spec.method === "GET" ? undefined : "outcome_unknown"
+  );
+  let value: unknown = null;
+  if (bytes.length > 0) {
+    try {
+      value = JSON.parse(bytes.toString("utf8"));
+    } catch {
+      throw new Exit(
+        1,
+        "protocol",
+        "kumobad answered with a reply that is not JSON",
+        spec.method === "GET" ? undefined : "outcome_unknown"
+      );
+    }
+  }
   const owed = owedNote(value);
   if (owed) io.stderr(`kumoba: ${owed}\n`);
   if (parsed.quiet) {
@@ -394,10 +571,7 @@ async function invoke(io: Io, http: Http, spec: CommandSpec, tokens: string[]): 
   if (parsed.open) {
     const url = value && typeof value === "object" ? (value as { url?: unknown }).url : undefined;
     if (typeof url !== "string") {
-      throw new Exit(
-        1,
-        "kumobad returned no browser URL; start it with KUMOBAD_PREVIEW_LISTEN or KUMOBAD_PREVIEW_URL set"
-      );
+      throw new Exit(1, "no_preview_url", "kumobad returned no browser URL");
     }
     io.open(url);
   }
@@ -405,15 +579,25 @@ async function invoke(io: Io, http: Http, spec: CommandSpec, tokens: string[]): 
 }
 
 export async function main(argv: readonly string[], io: Io): Promise<number> {
-  const tokens = [...argv];
+  const json = wantsJson(argv);
+  const tokens = hoist(argv);
   const first = tokens[0];
+  const named = words(tokens);
+  const topic = named[0];
+  const context: Context = {};
   try {
     if (first === "version" || first === "--version" || first === "-V") {
       io.stdout(`kumoba ${VERSION}\n`);
       try {
-        const { url, token, tls } = resolveOptions({ env: io.env });
-        io.stdout(`kumobad ${(await fetchCatalog(new Http(url, token, tls), url)).version}\n`);
+        const { url, token, tls } = connection(io.env, io.home);
+        io.stdout(
+          `kumobad ${(await fetchCatalog(new Http(url, token, tls, true), shownUrl(url))).version}\n`
+        );
       } catch {}
+      return 0;
+    }
+    if (first === "help" && topic === "errors") {
+      io.stdout(errorsHelp());
       return 0;
     }
     const wantsHelp =
@@ -422,13 +606,14 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     let catalog: Catalog;
     let http: Http;
     try {
-      const resolved = resolveOptions({ env: io.env });
-      url = resolved.url;
-      http = new Http(resolved.url, resolved.token, resolved.tls);
+      const resolved = connection(io.env, io.home);
+      url = shownUrl(resolved.url);
+      context.tokenSource = resolved.tokenSource;
+      http = new Http(resolved.url, resolved.token, resolved.tls, true);
       catalog = await fetchCatalog(http, url);
     } catch (error) {
       if (wantsHelp && tokens.length <= 1) {
-        overview(io, undefined, url, exitFor(error).message);
+        overview(io, undefined, url, failureFor(error));
         return 0;
       }
       throw error;
@@ -437,14 +622,15 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
       first === undefined ||
       first === "--help" ||
       first === "-h" ||
-      (first === "help" && !tokens[1])
+      (first === "help" && topic === undefined)
     ) {
       overview(io, catalog, url);
       return 0;
     }
     if (first === "help") {
-      const spec = catalog.commands.find((command) => command.name === tokens[1]);
-      if (!spec) throw new UsageError(`unknown command ${String(tokens[1])}`);
+      const name = topic as string;
+      const spec = catalog.commands.find((command) => command.name === name);
+      if (!spec) throw unknownCommand(catalog, name, named[1]);
       commandHelp(io, spec);
       return 0;
     }
@@ -457,12 +643,14 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
       return 0;
     }
     const spec = catalog.commands.find((command) => command.name === first);
-    if (!spec) throw new UsageError(`unknown command ${first}; \`kumoba help\` lists them`);
-    return await invoke(io, http, spec, tokens.slice(1));
+    if (!spec) throw unknownCommand(catalog, first, topic);
+    context.command = first;
+    return await invoke(io, http, spec, tokens.slice(1), context);
   } catch (error) {
-    const exit = exitFor(error);
-    io.stderr(`kumoba: ${exit.message}\n`);
-    return exit.code;
+    const failure = failureFor(error);
+    const next = hint(failure, context);
+    io.stderr(json ? jsonError(failure, next) : plain(failure, next));
+    return failure.exit;
   }
 }
 
@@ -490,7 +678,8 @@ if (isEntryPoint()) {
     stdoutIsTty: Boolean(process.stdout.isTTY),
     open: (url) => {
       const opener = process.platform === "darwin" ? "open" : "xdg-open";
-      spawnSync(opener, [url], { stdio: "ignore" });
+      const { error } = spawnSync(opener, [url], { stdio: "ignore" });
+      if (error) throw new Exit(1, "open_failed", `cannot run ${opener}: ${error.message}`);
     },
     terminal: {
       input: process.stdin,

@@ -33,11 +33,24 @@ export type KumobaErrorCode =
 /**
  * Every failure the SDK raises. `status` mirrors the daemon's HTTP status when
  * the error came from kumobad, and `code` is a stable machine-readable tag.
+ * An error kumobad reports inside a `run()` stream, after it answered the
+ * request with 200, has `status` 502 and the stream event's `code` and `reason`.
  */
 export class KumobaError extends Error {
   readonly status: number;
   readonly code: KumobaErrorCode;
   readonly retryable: boolean;
+  /**
+   * A finer, stable tag for the case behind `code` when one code covers
+   * several, such as `not_started` or `busy` for `conflict`, `unknown_image`
+   * or `invalid_cursor` for `invalid_request`, `sandbox_not_found` for
+   * `not_found`, and `may_exist` for a fleet's `host_unavailable` when the
+   * sandbox may exist on the host. Undefined when the daemon sent none, as
+   * older daemons do.
+   */
+  readonly reason?: string;
+  /** Seconds the daemon asked to wait before retrying, from its `Retry-After` header. */
+  readonly retryAfterSeconds?: number;
   readonly diskFullHosts?: string[];
   readonly mayHavePruned?: boolean;
   readonly failedHosts?: PruneFailedHost[];
@@ -48,6 +61,8 @@ export class KumobaError extends Error {
       status?: number;
       code?: KumobaErrorCode;
       retryable?: boolean;
+      reason?: string;
+      retryAfterSeconds?: number;
       cause?: unknown;
       diskFullHosts?: string[];
       mayHavePruned?: boolean;
@@ -59,6 +74,12 @@ export class KumobaError extends Error {
     this.status = options.status ?? 0;
     this.code = options.code ?? "daemon_error";
     this.retryable = options.retryable ?? false;
+    if (options.reason !== undefined) {
+      this.reason = options.reason;
+    }
+    if (options.retryAfterSeconds !== undefined) {
+      this.retryAfterSeconds = options.retryAfterSeconds;
+    }
     if (options.diskFullHosts !== undefined) {
       this.diskFullHosts = options.diskFullHosts;
     }

@@ -683,6 +683,34 @@ mod tests {
     use super::{discover_images, disk_mode, drain_on_start, fatal, log_reload};
 
     #[test]
+    fn every_kumobad_line_a_kumoba_hint_names_is_a_real_subcommand() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../sdk/typescript/test/fixtures/cli-errors-help.txt");
+        let help = std::fs::read_to_string(&path).unwrap();
+        let usage: Vec<&str> = [super::USAGE, super::HOST_USAGE, crate::fleet::USAGE]
+            .iter()
+            .flat_map(|text| text.lines())
+            .map(|line| line.trim_start().trim_start_matches("usage: ").trim_start())
+            .collect();
+        let lines: Vec<&str> = help
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|quoted| *quoted == "kumobad" || quoted.starts_with("kumobad "))
+            .collect();
+        assert!(lines.len() >= 3, "{lines:?}");
+        for line in lines {
+            let served = line == "kumobad"
+                || usage.iter().any(|usage| {
+                    usage
+                        .strip_prefix(line)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                });
+            assert!(served, "kumobad has no subcommand {line}");
+        }
+    }
+
+    #[test]
     fn a_reload_is_routine_unless_it_failed_and_a_fatal_line_is_an_error() {
         log_reload(
             "levels_reloaded",

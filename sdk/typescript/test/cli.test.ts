@@ -130,11 +130,14 @@ describe("argument parsing", () => {
   it("checks strings against the schema's pattern and lists against minItems", () => {
     const parsed = parseArgs(spec("list"), ["--label", "task:fix-tests", "label=url:http://x:1"]);
     expect(parsed.values).toEqual({ label: ["task:fix-tests", "url:http://x:1"] });
-    for (const malformed of ["task=fix-tests", ":v", "task"]) {
+    for (const malformed of [":v", "task"]) {
       expect(() => parseArgs(spec("list"), ["--label", malformed])).toThrow(
-        new RegExp(`^label .*task:fix-tests.*${malformed}$`)
+        new RegExp(`^label must look like task:fix-tests, got ${malformed}$`)
       );
     }
+    expect(() => parseArgs(spec("list"), ["--label", "task=fix-tests"])).toThrow(
+      /^label must look like task:fix-tests$/
+    );
     for (const tokens of [
       ["--label", ""],
       ["--label", " , "],
@@ -273,7 +276,8 @@ describe("kumoba CLI", () => {
       expect(readFileSync(file)).toEqual(Buffer.alloc(10, 1));
       fake.downloadCut = { bytes: 3, finish: "hang" };
       const missing = join(directory, "no-such-dir", "a.bin");
-      expect(await main(["read-file", sandbox.id, "path=/tmp/a.bin", "-o", missing], io())).toBe(1);
+      expect(await main(["read-file", sandbox.id, "path=/tmp/a.bin", "-o", missing], io())).toBe(2);
+      expect(err.join("")).toContain(`kumoba: cannot write ${missing}: `);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -300,6 +304,18 @@ describe("kumoba CLI", () => {
     stdin = Buffer.from("echo hi\n");
     expect(await main(["shell", sandbox.id], io())).toBe(3);
     expect(text()).toBe("ECHO HI\n");
+  });
+
+  it("says a shell may have run when its connection ends before the shell exits", async () => {
+    const sandbox = await new Kumoba({ url: fake.url, token: fake.token }).create({
+      image: "test",
+    });
+    fake.shellDrop = true;
+    stdin = Buffer.from("echo hi\n");
+    expect(await main(["shell", sandbox.id], io())).toBe(1);
+    expect(err.join("")).toContain(
+      "kumoba: the shell connection ended before the shell exited [protocol]\nhint: the command may have run"
+    );
   });
 
   it("relays a shell over https to a daemon that requires a client certificate", async () => {
@@ -336,7 +352,7 @@ describe("kumoba CLI", () => {
     out = [];
     expect(await main(["list", "--label", "task=fix-tests", "-q"], io())).toBe(2);
     expect(text()).toBe("");
-    expect(err.join("")).toContain("task=fix-tests");
+    expect(err.join("")).toContain("label must look like task:fix-tests");
     for (const tokens of [
       ["--label", ""],
       ["--label", "[]"],
@@ -370,7 +386,7 @@ describe("kumoba CLI", () => {
     expect(await main(["get", "missing"], io())).toBe(1);
     const unreachable = io({ KUMOBA_URL: "unix:///nonexistent/kumobad.sock", KUMOBA_TOKEN: "t" });
     expect(await main(["images"], unreachable)).toBe(3);
-    expect(err.join("")).toContain("Start it with `kumobad`");
+    expect(err.join("")).toContain("start it with `kumobad`");
   });
 });
 

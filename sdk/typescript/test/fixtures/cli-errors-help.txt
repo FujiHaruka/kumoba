@@ -1,0 +1,129 @@
+Errors
+
+On failure kumoba prints `kumoba: <message> [<code>]` on stderr, then `hint: <next step>`.
+With --json anywhere before --, it prints one JSON object on stderr instead:
+  {"error":{"code":"...","reason":"...","message":"...","hint":"...","status":404}}
+reason is set when one code covers several cases, and status when kumobad answered.
+A message of several lines, such as a boot failure quoting a log, keeps [<code>] on its
+first line and indents the rest by two spaces.
+
+  usage
+      The command line is wrong: an unknown command, argument or option, a missing argument, or a value of the wrong type.
+      Next: `kumoba <command> --help` shows the arguments.
+  config_invalid (no_token)
+      kumoba has no token: KUMOBA_TOKEN is unset, and the token file is missing or empty, as before kumobad first ran.
+      Next: start kumobad once so it writes the token file, or set KUMOBA_TOKEN or KUMOBA_TOKEN_FILE.
+  config_invalid
+      A connection setting is wrong: a bad KUMOBA_URL, http:// to another machine, a TLS variable without an https:// URL, or a TLS file that cannot be read.
+      Next: fix the setting the message names; `kumoba help` lists the variables.
+  unreachable
+      kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it began to answer the request for its command list, so no command was sent.
+      Next: start it with `kumobad`, or point KUMOBA_URL at a running daemon.
+  unauthorized
+      kumobad refused the token.
+      Next: kumoba sent the token from KUMOBA_TOKEN, KUMOBA_TOKEN_FILE or $KUMOBA_HOME/token; it must match the daemon's token file.
+  not_found (sandbox_not_found)
+      No sandbox has that id on this daemon.
+      Next: `kumoba list` shows the sandboxes on this daemon.
+  not_found
+      No such sandbox or route. A daemon older than this CLI may not have the route.
+      Next: `kumoba list` shows the sandboxes; `kumoba version` shows both versions.
+  invalid_request (unknown_image)
+      The daemon has no image by that name.
+      Next: `kumoba images` lists them.
+  invalid_request (invalid_cursor)
+      The daemon cannot read the cursor, such as one from another daemon.
+      Next: run `kumoba <command>` without --cursor to start from the beginning.
+  invalid_request
+      The daemon refused a value; the message names it.
+      Next: `kumoba <command> --help` shows the arguments.
+  conflict (not_started)
+      The sandbox is stopped, and the call needs it started.
+      Next: start it with `kumoba start <id>`.
+  conflict (busy)
+      Another call holds the sandbox's disk, such as an export, a start or a stop.
+      Next: retry shortly; `kumoba get <id>` shows activeOperations.
+  conflict (no_matching_host)
+      From a fleet: no available host that serves the image has every placement label the call asked for.
+      Next: change or drop --placement; `kumobad fleet list` on the fleet shows each host's labels.
+  conflict
+      The sandbox is in the wrong state for the call.
+      Next: `kumoba get <id>` shows its state.
+  draining
+      The host is draining: its operator stopped it from creating sandboxes, and with --strict from starting them.
+      Next: the host was drained on purpose; create the sandbox on another host, or wait or ask its operator.
+  not_idle
+      A stop with --if-idle-for-ms found the sandbox in use, so it kept running.
+      Next: retry later, or `kumoba stop <id>` stops it anyway.
+  capacity
+      Every running slot is in use.
+      Next: retry after the Retry-After seconds, or `kumoba capacity` shows the slots in use.
+  exceeds_host_memory
+      The sandbox asks for more memory than the host's whole memory budget.
+      Next: ask for less with --memory-mib; `kumoba capacity` shows the budget.
+  disk_full
+      The host is short of free disk for this sandbox.
+      Next: `kumoba prune-stopped --older-than-ms 0 --dry-run` lists stopped sandboxes to delete.
+  guest_error
+      The command or file operation failed inside the sandbox, or the image lacks what the call needs.
+      Next: `kumoba get <id>` shows the sandbox; the message is the guest's.
+  command_failed
+      The command could not run in the sandbox.
+      Next: `kumoba get <id>` shows whether the sandbox is still started.
+  request_timeout
+      The request body did not arrive in time.
+      Next: retry.
+  request_too_large
+      The request body is over its limit.
+      Next: send a smaller body.
+  forbidden
+      This host takes calls only from paired clients, and the connection presented no client certificate.
+      Next: set KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to a client certificate the host's client CA signed, as pairing with a code from `kumobad host pair-code` gives.
+  upgrade_required (daemon_too_old)
+      kumobad is older than this CLI: it does not describe its commands.
+      Next: upgrade kumobad to this CLI's version or later.
+  upgrade_required
+      This CLI and the daemon do not speak the same version of the call.
+      Next: `kumoba version` shows both versions; upgrade the older one.
+  bad_gateway
+      The app or live view in the sandbox could not be reached.
+      Next: retry once the app in the sandbox answers.
+  gateway_timeout
+      The app in the sandbox sent no response in time.
+      Next: retry once the app in the sandbox answers.
+  host_unavailable (outcome_unknown)
+      From a fleet: the host took the call, but its answer was lost, so the call may or may not have taken effect there.
+      Next: the command may have run; check its effect before running it again.
+  host_unavailable (may_exist)
+      From a fleet: the host took the create, but its answer was lost, so the sandbox may exist on that host.
+      Next: the sandbox may exist on that host; look for it with `kumoba list`, by its labels if it has any, before you try again.
+  host_unavailable
+      From a fleet: the sandbox's host, or every host that could take it, is unavailable.
+      Next: retry later.
+  unavailable
+      kumobad is shutting down.
+      Next: retry once it is back; `kumobad` starts it.
+  internal (outcome_unknown)
+      kumobad lost track of the call partway, so it may or may not have taken effect, as when the sandbox's worker ends during a command.
+      Next: the command may have run; check its effect before running it again.
+  internal
+      kumobad failed.
+      Next: retry; the daemon's log has the details.
+  protocol (outcome_unknown)
+      kumobad took the request, then the connection or its reply broke, so the call may or may not have taken effect.
+      Next: the command may have run; check its effect before running it again.
+  protocol
+      The daemon's reply was cut short or could not be read.
+      Next: retry; `kumoba version` shows whether this CLI and the daemon differ.
+  daemon_error
+      The daemon answered with an error that has no code.
+      Next: `kumoba version` shows whether this CLI and the daemon differ.
+  no_preview_url
+      The daemon returned no browser link, since it has no preview listener.
+      Next: start kumobad with KUMOBAD_PREVIEW_LISTEN or KUMOBAD_PREVIEW_URL set.
+  open_failed
+      The CLI could not start the browser opener (open or xdg-open).
+      Next: open the url in the printed JSON yourself.
+  cli_error
+      The CLI itself failed, such as writing -o FILE.
+      Next: the message says what failed.

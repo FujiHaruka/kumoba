@@ -234,7 +234,7 @@ fn read_cursor(text: &str) -> ApiResult<Positions> {
         .decode(text)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or_else(|| ApiError::bad_request("invalid cursor"))
+        .ok_or_else(ApiError::invalid_cursor)
 }
 
 #[cfg(test)]

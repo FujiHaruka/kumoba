@@ -1,6 +1,7 @@
 import {
   type ClientRequest,
   request as httpRequest,
+  type IncomingHttpHeaders,
   type IncomingMessage,
   type RequestOptions,
 } from "node:http";
@@ -8,6 +9,7 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { type Duplex, Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { TLSSocket } from "node:tls";
 import { z } from "zod";
 import { KumobaError } from "./errors.js";
 import type { CallOptions, PruneFailedHost } from "./types.js";
@@ -95,11 +97,31 @@ export function failedHost({
 
 const errorSchema = z.object({
   error: z.string().optional(),
+  reason: z.string().optional(),
   message: z.string().optional(),
   diskFullHosts: z.array(z.string()).optional(),
   mayHavePruned: z.boolean().optional(),
+  mayExist: z.boolean().optional(),
   failedHosts: z.array(failedHostSchema).optional(),
 });
+
+export function shownUrl(url: string): string {
+  if (url.startsWith("unix://")) return url;
+  const split = url.indexOf("://");
+  if (split < 0) return "...";
+  const scheme = url.slice(0, split);
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme)) return "...";
+  const hidden = `${scheme.toLowerCase()}://...`;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return hidden;
+  }
+  const userless = parsed.username === "" && parsed.password === "";
+  if (parsed.hostname === "" || (userless && url.slice(split + 3).includes("@"))) return hidden;
+  return `${parsed.protocol}//${parsed.host}`;
+}
 
 export function parseEndpoint(url: string): Endpoint {
   if (url.startsWith("unix://")) return { socketPath: url.slice("unix://".length) };
@@ -107,7 +129,7 @@ export function parseEndpoint(url: string): Endpoint {
   try {
     parsed = new URL(url);
   } catch {
-    throw new KumobaError(`Invalid kumobad URL: ${url}`, { code: "config_invalid" });
+    throw new KumobaError(`Invalid kumobad URL: ${shownUrl(url)}`, { code: "config_invalid" });
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new KumobaError(
@@ -121,7 +143,7 @@ export function parseEndpoint(url: string): Endpoint {
   if (parsed.protocol === "https:") return { host, port: Number(parsed.port || 443), secure: true };
   if (!loopback(host)) {
     throw new KumobaError(
-      `kumobad URL ${url} would send the token unencrypted to another machine: use https://host:port, or http:// only to 127.0.0.1 or localhost`,
+      `kumobad URL ${shownUrl(url)} would send the token unencrypted to another machine: use https://host:port, or http:// only to 127.0.0.1 or localhost`,
       { code: "config_invalid" }
     );
   }
@@ -207,19 +229,49 @@ function safeJson(text: string): unknown {
   }
 }
 
+const REFUSED_BY_TLS =
+  /^ERR_SSL_(?:SSLV3|TLSV1|TLSV13)_ALERT_(?:BAD_CERTIFICATE|UNSUPPORTED_CERTIFICATE|CERTIFICATE_REVOKED|CERTIFICATE_EXPIRED|CERTIFICATE_UNKNOWN|UNKNOWN_CA|ACCESS_DENIED|CERTIFICATE_REQUIRED|HANDSHAKE_FAILURE)$/;
+
+function connection(outgoing: ClientRequest): () => boolean {
+  let connected = false;
+  outgoing.on("socket", (socket) => {
+    if (!socket.connecting) connected = true;
+    else {
+      socket.once(socket instanceof TLSSocket ? "secureConnect" : "connect", () => {
+        connected = true;
+      });
+    }
+  });
+  return () => connected;
+}
+
+type Stage = "send" | "reply";
+
+async function* watched(body: Body, source: { error?: unknown }): AsyncGenerator<Uint8Array> {
+  try {
+    for await (const chunk of body) yield chunk;
+  } catch (error) {
+    source.error = error;
+    throw error;
+  }
+}
+
 export class Http {
   readonly endpoint: Endpoint;
+  private readonly display: string;
 
   constructor(
     url: string,
     private readonly token: string,
-    private readonly tls: TlsOptions = {}
+    private readonly tls: TlsOptions = {},
+    private readonly forCli = false
   ) {
     this.endpoint = parseEndpoint(url);
+    this.display = shownUrl(url);
     const given = (["ca", "cert", "key"] as const).find((name) => tls[name] !== undefined);
     if (given && !isSecure(this.endpoint)) {
       throw new KumobaError(
-        `\`${given}\` applies only to an https:// kumobad URL, and the URL is ${url}`,
+        `\`${given}\` applies only to an https:// kumobad URL, and the URL is ${this.display}`,
         { code: "config_invalid" }
       );
     }
@@ -227,10 +279,11 @@ export class Http {
 
   private request(options: RequestOptions): ClientRequest {
     const endpoint = this.endpoint;
+    const fresh = this.forCli ? { agent: false } : {};
     if ("socketPath" in endpoint) {
-      return httpRequest({ ...options, socketPath: endpoint.socketPath });
+      return httpRequest({ ...options, ...fresh, socketPath: endpoint.socketPath });
     }
-    const target = { ...options, host: endpoint.host, port: endpoint.port };
+    const target = { ...options, ...fresh, host: endpoint.host, port: endpoint.port };
     if (!endpoint.secure) return httpRequest(target);
     const { ca, cert, key } = this.tls;
     return httpsRequest({
@@ -239,6 +292,19 @@ export class Http {
       ...(cert === undefined ? {} : { cert }),
       ...(key === undefined ? {} : { key }),
     });
+  }
+
+  private sendFailure(
+    cause: unknown,
+    connected: boolean,
+    method: string,
+    signal: AbortSignal | undefined
+  ): KumobaError {
+    if (signal?.aborted) return abortedError(signal);
+    if (cause instanceof KumobaError) return cause;
+    const code = (cause as NodeJS.ErrnoException | undefined)?.code ?? "";
+    if (connected && !REFUSED_BY_TLS.test(code)) return this.lost(cause, method, "send");
+    return wrapTransportError(cause, this.display);
   }
 
   async open(init: HttpInit): Promise<IncomingMessage> {
@@ -257,25 +323,56 @@ export class Http {
     };
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
       const outgoing = this.request(options);
+      const connected = connection(outgoing);
+      const source: { error?: unknown } = {};
+      const fail = (cause: unknown) => {
+        if (init.signal?.aborted) reject(abortedError(init.signal));
+        else if ("error" in source && cause === source.error) reject(cause);
+        else reject(this.sendFailure(cause, connected(), init.method, init.signal));
+      };
       outgoing.on("response", resolve);
-      outgoing.on("error", (cause) => reject(this.failure(cause, init.signal)));
-      if (init.body) {
-        pipeline(Readable.from(init.body), outgoing).catch((cause: unknown) => {
-          reject(init.signal?.aborted ? abortedError(init.signal) : cause);
-        });
-      } else {
-        outgoing.end(payload);
-      }
+      outgoing.on("error", fail);
+      if (init.body) pipeline(Readable.from(watched(init.body, source)), outgoing).catch(fail);
+      else outgoing.end(payload);
     });
     const status = response.statusCode ?? 500;
     if (status < 400) return response;
-    throw responseError(status, await this.body(response, init.signal));
+    const body = await this.body(response, init.signal, init.method);
+    throw responseError(status, body, response.headers);
   }
 
-  failure(cause: unknown, signal: AbortSignal | undefined, stage: "connect" | "lost" = "connect") {
+  lostAfter(cause: unknown, signal: AbortSignal | undefined, method: string): KumobaError {
     if (signal?.aborted) return abortedError(signal);
     if (cause instanceof KumobaError) return cause;
-    return wrapTransportError(cause, this.endpoint, stage);
+    return this.lost(cause, method, "reply");
+  }
+
+  private lost(cause: unknown, method: string, stage: Stage): KumobaError {
+    const safe = method === "GET";
+    const unknown = safe ? {} : { reason: "outcome_unknown" };
+    if (this.forCli) {
+      const detail = (cause instanceof Error ? cause.message : String(cause)).trim();
+      const message =
+        stage === "send"
+          ? `kumobad at ${this.display} closed the connection after it received the request`
+          : `reading the kumobad response failed: ${detail}`;
+      return new KumobaError(message, {
+        status: 502,
+        code: "protocol",
+        retryable: safe,
+        ...unknown,
+        cause,
+      });
+    }
+    const error = wrapTransportError(cause, this.display, "lost");
+    if (safe) return error;
+    return new KumobaError(error.message, {
+      status: error.status,
+      code: error.code,
+      retryable: false,
+      ...unknown,
+      cause,
+    });
   }
 
   async upgrade(
@@ -296,37 +393,43 @@ export class Http {
           upgrade: protocol,
         },
       });
+      const connected = connection(outgoing);
       outgoing.on("upgrade", (_response, socket, head) => resolve({ socket, head }));
       outgoing.on("response", (response) => {
-        this.body(response).then(
-          (body) => reject(responseError(response.statusCode ?? 500, body)),
+        this.body(response, undefined, "POST").then(
+          (body) => reject(responseError(response.statusCode ?? 500, body, response.headers)),
           reject
         );
       });
-      outgoing.on("error", (cause) => reject(wrapTransportError(cause, this.endpoint)));
+      outgoing.on("error", (cause) =>
+        reject(this.sendFailure(cause, connected(), "POST", undefined))
+      );
       outgoing.end(payload);
     });
   }
 
   async json<T>(schema: z.ZodType<T>, init: HttpInit): Promise<T> {
     const response = await this.open(init);
-    const text = (await this.body(response, init.signal)).toString("utf8");
-    const result = schema.safeParse(safeJson(text));
+    const text = (await this.body(response, init.signal, init.method)).toString("utf8");
+    const value = safeJson(text);
+    const result = schema.safeParse(value);
     if (!result.success) {
+      const unknown = value === undefined && init.method !== "GET";
       throw new KumobaError(`kumobad returned an unexpected ${init.method} ${init.path} response`, {
         status: 502,
         code: "protocol",
+        ...(unknown ? { reason: "outcome_unknown" } : {}),
         cause: result.error,
       });
     }
     return result.data;
   }
 
-  async body(response: IncomingMessage, signal?: AbortSignal): Promise<Buffer> {
+  async body(response: IncomingMessage, signal?: AbortSignal, method = "GET"): Promise<Buffer> {
     try {
       return await readBody(response);
     } catch (cause) {
-      throw this.failure(cause, signal, "lost");
+      throw this.lostAfter(cause, signal, method);
     }
   }
 }
@@ -346,19 +449,31 @@ export function abortedError(signal: AbortSignal): KumobaError {
   });
 }
 
-function responseError(status: number, body: Buffer): KumobaError {
+function retryAfter(headers: IncomingHttpHeaders): number | undefined {
+  const value = headers["retry-after"]?.trim();
+  return value !== undefined && /^\d+$/.test(value) ? Number(value) : undefined;
+}
+
+function responseError(status: number, body: Buffer, headers: IncomingHttpHeaders): KumobaError {
   const text = body.toString("utf8");
   const parsed = errorSchema.safeParse(safeJson(text));
   const message = parsed.success
     ? (parsed.data.message ?? parsed.data.error ?? text)
     : text || `kumobad responded ${String(status)}`;
   const code = parsed.success ? (parsed.data.error ?? "daemon_error") : "daemon_error";
-  const retryable = (status === 429 || status >= 500) && code !== "disk_full";
-  const { diskFullHosts, mayHavePruned, failedHosts } = parsed.success ? parsed.data : {};
+  const { diskFullHosts, mayHavePruned, mayExist, failedHosts } = parsed.success ? parsed.data : {};
+  const reason = parsed.success
+    ? (parsed.data.reason ?? (mayExist === true ? "may_exist" : undefined))
+    : undefined;
+  const unknown = reason === "outcome_unknown" || reason === "may_exist";
+  const retryable = (status === 429 || status >= 500) && code !== "disk_full" && !unknown;
+  const seconds = retryAfter(headers);
   return new KumobaError(message, {
     status,
     code,
     retryable,
+    ...(reason === undefined ? {} : { reason }),
+    ...(seconds === undefined ? {} : { retryAfterSeconds: seconds }),
     ...(diskFullHosts === undefined ? {} : { diskFullHosts }),
     ...(mayHavePruned === undefined ? {} : { mayHavePruned }),
     ...(failedHosts === undefined ? {} : { failedHosts: failedHosts.map(failedHost) }),
@@ -367,14 +482,11 @@ function responseError(status: number, body: Buffer): KumobaError {
 
 function wrapTransportError(
   cause: unknown,
-  endpoint: Endpoint,
+  where: string,
   stage: "connect" | "lost" = "connect"
 ): KumobaError {
-  const where =
-    "socketPath" in endpoint
-      ? endpoint.socketPath
-      : `${endpoint.secure ? "https://" : ""}${endpoint.host}:${String(endpoint.port)}`;
-  const detail = (cause instanceof Error ? cause.message : String(cause)).trim();
+  const message = (cause instanceof Error ? cause.message : String(cause)).trim();
+  const detail = message || ((cause as NodeJS.ErrnoException | undefined)?.code ?? "");
   const lead = stage === "connect" ? "Cannot reach" : "Lost the connection to";
   return new KumobaError(`${lead} kumobad at ${where}: ${detail}`, {
     status: 503,

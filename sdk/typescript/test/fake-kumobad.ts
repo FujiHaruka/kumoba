@@ -40,8 +40,17 @@ export type FakeExecCall = {
 
 export type FakeExecReply =
   | { stdout?: string; stderr?: string; exitCode?: number; timedOut?: boolean; signal?: number }
-  | { error: string }
+  | { error: string; code?: string; reason?: string }
   | { stdout?: string; cut: "before" | "hang" | "drop" | "end" };
+
+function errorEvent(reply: { error: string; code?: string; reason?: string }) {
+  return {
+    type: "error",
+    message: reply.error,
+    ...(reply.code === undefined ? {} : { error: reply.code }),
+    ...(reply.reason === undefined ? {} : { reason: reply.reason }),
+  };
+}
 
 export type FakeAccessEntry = {
   sandboxId: string;
@@ -91,6 +100,7 @@ export type FakeKumobad = {
   downloadCut: { bytes: number; finish: "end" | "abort" | "hang" } | undefined;
   downloadsClosed: number;
   imagesCut: boolean;
+  shellDrop: boolean;
   watchLinks: boolean;
   desktop: "linux" | "linux-vnc-only" | "macos";
   desktopRequests: unknown[];
@@ -101,6 +111,9 @@ export type FakeKumobad = {
   maxRunningSource: unknown;
   capacityExtra: Record<string, unknown>;
   createRefusal: { status: number; body: unknown } | undefined;
+  createDrop: boolean;
+  createGarbled: boolean;
+  uploadCut: boolean;
   pruneQueries: string[];
   pruneReply: unknown;
   pruneStatus: number;
@@ -198,6 +211,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     downloadCut: undefined,
     downloadsClosed: 0,
     imagesCut: false,
+    shellDrop: false,
     watchLinks: false,
     desktop: "linux",
     desktopRequests: [],
@@ -208,6 +222,9 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
     maxRunningSource: undefined,
     capacityExtra: {},
     createRefusal: undefined,
+    createDrop: false,
+    createGarbled: false,
+    uploadCut: false,
     pruneQueries: [],
     pruneReply: { dryRun: false, sandboxes: [], freedBytes: 0 },
     pruneStatus: 200,
@@ -228,7 +245,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
   };
 
   const server: Server = createServer((request, response) => {
-    void (async () => {
+    (async () => {
       if (request.headers.authorization !== `Bearer ${fake.token}`) {
         send(response, 401, { error: "unauthorized" });
         return;
@@ -302,7 +319,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         const lines = [
           { type: "sandbox", id: "run" },
           ...("error" in reply
-            ? [{ type: "error", message: reply.error }]
+            ? [errorEvent(reply)]
             : [
                 ...(reply.stdout
                   ? [{ type: "stdout", data: Buffer.from(reply.stdout).toString("base64") }]
@@ -439,6 +456,15 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         }
         if (fake.createRefusal) {
           send(response, fake.createRefusal.status, fake.createRefusal.body);
+          return;
+        }
+        if (fake.createDrop) {
+          response.socket?.destroy();
+          return;
+        }
+        if (fake.createGarbled) {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end("not json");
           return;
         }
         counter += 1;
@@ -650,7 +676,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         }
         response.writeHead(200, { "content-type": "application/x-ndjson" });
         if ("error" in reply) {
-          response.end(`${JSON.stringify({ type: "error", message: reply.error })}\n`);
+          response.end(`${JSON.stringify(errorEvent(reply))}\n`);
           return;
         }
         const lines = [
@@ -691,6 +717,11 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       } else if (action === "files" && method === "PUT") {
         const filePath = url.searchParams.get("path") ?? "";
         sandbox.files.set(filePath, await body(request));
+        if (fake.uploadCut) {
+          response.writeHead(200, { "content-type": "application/json", "content-length": "50" });
+          response.write("{", () => response.destroy());
+          return;
+        }
         send(response, 200, { written: sandbox.files.get(filePath)?.length });
       } else if (action === "files" && method === "GET") {
         const content = sandbox.files.get(url.searchParams.get("path") ?? "");
@@ -714,7 +745,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       } else {
         send(response, 404, { error: "not_found", message: "route not found" });
       }
-    })();
+    })().catch(() => response.destroy());
   });
   server.on("upgrade", (request, socket, head) => {
     if (
@@ -738,7 +769,8 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
             encodeFrame({ type: "data", data: Buffer.from(frame.data.toString().toUpperCase()) })
           );
         } else if (frame.type === "eof") {
-          socket.end(encodeFrame({ type: "exit", code: 3 }));
+          if (fake.shellDrop) socket.destroy();
+          else socket.end(encodeFrame({ type: "exit", code: 3 }));
         }
       }
     };

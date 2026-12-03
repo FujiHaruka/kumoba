@@ -9,7 +9,14 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
 };
 use serde_json::Value;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio_rustls::TlsConnector;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -310,35 +317,6 @@ pub fn splice(
     )
 }
 
-fn refused_by_tls(error: &(dyn std::error::Error + 'static)) -> bool {
-    use rustls::AlertDescription as Alert;
-    let mut next = Some(error);
-    while let Some(current) = next {
-        let rustls = current.downcast_ref::<rustls::Error>().or_else(|| {
-            current
-                .downcast_ref::<std::io::Error>()
-                .and_then(|io| io.get_ref())
-                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-        });
-        if let Some(rustls::Error::AlertReceived(alert)) = rustls {
-            return matches!(
-                alert,
-                Alert::BadCertificate
-                    | Alert::UnsupportedCertificate
-                    | Alert::CertificateRevoked
-                    | Alert::CertificateExpired
-                    | Alert::CertificateUnknown
-                    | Alert::UnknownCA
-                    | Alert::AccessDenied
-                    | Alert::CertificateRequired
-                    | Alert::HandshakeFailure
-            );
-        }
-        next = current.source();
-    }
-    false
-}
-
 impl Upstream {
     pub fn new(
         host_id: &str,
@@ -365,9 +343,19 @@ impl Upstream {
         self.send_tracked(request).await.map_err(ApiError::from)
     }
 
-    pub async fn send_tracked<B>(
+    pub async fn send_tracked<B>(&self, request: Request<B>) -> Result<Response<Incoming>, Failure>
+    where
+        B: hyper::body::Body + Send + 'static,
+        B::Data: Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        self.send_watched(request, &AtomicBool::new(false)).await
+    }
+
+    pub async fn send_watched<B>(
         &self,
         mut request: Request<B>,
+        connected: &AtomicBool,
     ) -> Result<Response<Incoming>, Failure>
     where
         B: hyper::body::Body + Send + 'static,
@@ -392,13 +380,14 @@ impl Upstream {
             .connect()
             .await
             .map_err(|why| unreached(unavailable(&self.host_id, &why)))?;
+        connected.store(true, Ordering::SeqCst);
         sender
             .try_send_request(request)
             .await
             .map_err(|mut failed| {
                 let unsent = failed.take_message().is_some();
                 let error = failed.into_error();
-                if unsent || refused_by_tls(&error) {
+                if unsent || crate::dial::refused_by_tls(&error) {
                     return unreached(unavailable(
                         &self.host_id,
                         &format!("the request did not reach the host: {error}"),

@@ -1,4 +1,6 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpsServer } from "node:https";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -343,6 +345,120 @@ describe("running capacity", () => {
     expect(refused).toMatchObject({ status: 507, code: "disk_full", retryable: false });
     expect((refused as KumobaError).diskFullHosts).toBeUndefined();
     expect(fake.sandboxes.size).toBe(0);
+  });
+
+  it("passes an error from the upload's own source through unchanged", async () => {
+    const sandbox = await kumoba.create();
+    for (let round = 0; round < 3; round += 1) {
+      const missing = await sandbox.files
+        .upload("/nonexistent/kumoba-upload", "/x")
+        .catch((error: unknown) => error);
+      expect(missing).not.toBeInstanceOf(KumobaError);
+      expect((missing as NodeJS.ErrnoException).code).toBe("ENOENT");
+    }
+    const own = new Error("my source broke");
+    const broken = (async function* () {
+      yield* [];
+      throw own;
+    })();
+    expect(await sandbox.files.write("/x", broken).catch((error: unknown) => error)).toBe(own);
+    const later = new Error("my source broke later");
+    const midway = (async function* () {
+      yield Buffer.from("a");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      throw later;
+    })();
+    expect(await sandbox.files.write("/x", midway).catch((error: unknown) => error)).toBe(later);
+  });
+
+  it("flags a write whose reply breaks off, since the write is not a read", async () => {
+    const sandbox = await kumoba.create();
+    fake.uploadCut = true;
+    expect(await sandbox.files.write("/x", "hi").catch((error: unknown) => error)).toMatchObject({
+      code: "unreachable",
+      reason: "outcome_unknown",
+      retryable: false,
+    });
+  });
+
+  it("flags a create answered with something other than JSON", async () => {
+    fake.createGarbled = true;
+    const garbled = await kumoba.create().catch((error: unknown) => error);
+    expect(garbled).toMatchObject({ code: "protocol", reason: "outcome_unknown" });
+  });
+
+  it("does not flag a create that never connected", async () => {
+    const refused = await new Kumoba({ url: "http://127.0.0.1:1", token: "t" })
+      .create()
+      .catch((error: unknown) => error);
+    expect(refused).toMatchObject({ code: "unreachable", retryable: true });
+    expect((refused as KumobaError).reason).toBeUndefined();
+    expect((refused as KumobaError).message).toMatch(/^Cannot reach kumobad/);
+  });
+
+  it("does not flag a create that TLS refused for its client certificate", async () => {
+    const pem = (name: string) =>
+      readFileSync(fileURLToPath(new URL(`./fixtures/tls/${name}`, import.meta.url)));
+    const server = createHttpsServer(
+      {
+        cert: pem("server.pem"),
+        key: pem("server-key.pem"),
+        ca: pem("ca.pem"),
+        requestCert: true,
+        rejectUnauthorized: true,
+        minVersion: "TLSv1.3",
+      },
+      (_request, response) => response.end("{}")
+    );
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const refused = await new Kumoba({
+        url: `https://127.0.0.1:${String(port)}`,
+        token: "t",
+        ca: pem("ca.pem"),
+      })
+        .create()
+        .catch((error: unknown) => error);
+      expect(refused).toMatchObject({ code: "unreachable", retryable: true });
+      expect((refused as KumobaError).reason).toBeUndefined();
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("never marks a create the connection dropped after sending as retryable", async () => {
+    fake.createDrop = true;
+    const lost = await kumoba.create().catch((error: unknown) => error);
+    expect(lost).toMatchObject({
+      code: "unreachable",
+      reason: "outcome_unknown",
+      retryable: false,
+    });
+    fake.createDrop = false;
+    fake.imagesCut = true;
+    expect(await kumoba.images().catch((error: unknown) => error)).toMatchObject({
+      code: "unreachable",
+      retryable: true,
+    });
+  });
+
+  it("never marks a fleet call that may have taken effect as retryable", async () => {
+    for (const body of [
+      { error: "host_unavailable", message: "lost", mayExist: true },
+      { error: "host_unavailable", reason: "may_exist", message: "lost", mayExist: true },
+      { error: "host_unavailable", reason: "outcome_unknown", message: "lost" },
+    ]) {
+      fake.createRefusal = { status: 503, body };
+      const refused = await kumoba.create().catch((error: unknown) => error);
+      expect(refused).toMatchObject({ status: 503, code: "host_unavailable", retryable: false });
+      expect((refused as KumobaError).reason).toBe(body.reason ?? "may_exist");
+    }
+    fake.createRefusal = { status: 503, body: { error: "host_unavailable", message: "down" } };
+    expect(await kumoba.create().catch((error: unknown) => error)).toMatchObject({
+      retryable: true,
+    });
   });
 
   it("says when a fleet prune that failed may still have deleted sandboxes", async () => {
@@ -729,6 +845,23 @@ describe("Sandbox.run", () => {
     expect((failure as Error).message).toMatch(/guest agent unreachable/);
     await expect(kumoba.run("true")).rejects.toMatchObject({ code: "daemon_error" });
   });
+
+  it("carries the code and reason of a stream error event", async () => {
+    fake.onExec = () => ({
+      error: "sandbox is not running",
+      code: "conflict",
+      reason: "not_started",
+    });
+    const sandbox = await kumoba.create();
+    await expect(sandbox.run("sleep 9")).rejects.toMatchObject({
+      code: "conflict",
+      reason: "not_started",
+    });
+    fake.onExec = () => ({ error: "no such program", code: "guest_error" });
+    const failure = await kumoba.run("nope").catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "guest_error" });
+    expect((failure as KumobaError).reason).toBeUndefined();
+  });
 });
 
 describe("run failures", () => {
@@ -777,12 +910,16 @@ describe("run failures", () => {
     });
   });
 
-  it("reports a connection lost mid-run as unreachable and retryable", async () => {
+  it("reports a connection lost mid-run as unreachable, and not retryable since it may have run", async () => {
     fake.onExec = () => ({ stdout: "started\n", cut: "drop" });
     const sandbox = await kumoba.create();
     const seen: string[] = [];
     const lost = await failure(sandbox.run("sleep 99", { onStdout: (text) => seen.push(text) }));
-    expect(lost).toMatchObject({ code: "unreachable", retryable: true });
+    expect(lost).toMatchObject({
+      code: "unreachable",
+      reason: "outcome_unknown",
+      retryable: false,
+    });
     expect(seen).toEqual(["started\n"]);
     expect(await failure(kumoba.run("sleep 99"))).toMatchObject({ code: "unreachable" });
   });
@@ -797,8 +934,9 @@ describe("run failures", () => {
   it("rejects a run whose output ends without an exit status", async () => {
     fake.onExec = () => ({ stdout: "partial", cut: "end" });
     const sandbox = await kumoba.create();
-    expect(await failure(sandbox.run("true"))).toMatchObject({ code: "protocol" });
-    expect(await failure(kumoba.run("true"))).toMatchObject({ code: "protocol" });
+    const ended = { code: "protocol", reason: "outcome_unknown", retryable: false };
+    expect(await failure(sandbox.run("true"))).toMatchObject(ended);
+    expect(await failure(kumoba.run("true"))).toMatchObject(ended);
   });
 
   it("passes an error thrown by an output callback through unchanged", async () => {

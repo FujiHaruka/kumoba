@@ -2,8 +2,8 @@ use crate::{
     client::{Connection, Failure},
     terminal::{Frame, PROTOCOL, read_frame, write_frame},
 };
-use std::io::{IsTerminal, Write};
-use tokio::{io::AsyncReadExt, sync::mpsc};
+use std::io::{IsTerminal, Read, Write};
+use tokio::sync::mpsc;
 
 struct RawMode(Option<libc::termios>);
 
@@ -53,19 +53,18 @@ pub async fn run(connection: &Connection, path: &str, body: Vec<u8>) -> Result<i
     let mut raw = RawMode::enable();
     let (inputs, mut pending) = mpsc::channel::<Frame>(64);
     let stdin_inputs = inputs.clone();
-    tokio::spawn(async move {
-        let mut stdin = tokio::io::stdin();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
         let mut buffer = vec![0u8; 8192];
         loop {
-            match stdin.read(&mut buffer).await {
+            match stdin.read(&mut buffer) {
                 Ok(0) | Err(_) => {
-                    let _ = stdin_inputs.send(Frame::Eof).await;
+                    let _ = stdin_inputs.blocking_send(Frame::Eof);
                     break;
                 }
                 Ok(read) => {
                     if stdin_inputs
-                        .send(Frame::Data(buffer[..read].to_vec()))
-                        .await
+                        .blocking_send(Frame::Data(buffer[..read].to_vec()))
                         .is_err()
                     {
                         break;
@@ -102,12 +101,12 @@ pub async fn run(connection: &Connection, path: &str, body: Vec<u8>) -> Result<i
                         .and_then(|()| stdout.flush())
                         .is_err()
                     {
-                        return 141;
+                        return Some(141);
                     }
                 }
-                Ok(Some(Frame::Exit(code))) => return code,
+                Ok(Some(Frame::Exit(code))) => return Some(code),
                 Ok(Some(_)) => {}
-                Ok(None) | Err(_) => return 1,
+                Ok(None) | Err(_) => return None,
             }
         }
     };
@@ -121,8 +120,16 @@ pub async fn run(connection: &Connection, path: &str, body: Vec<u8>) -> Result<i
     };
     let code = tokio::select! {
         code = output => code,
-        () = input => 1,
+        () = input => None,
     };
     raw.restore();
-    Ok(code)
+    code.ok_or_else(|| {
+        crate::client::maybe_ran(
+            "POST",
+            Failure::failed(
+                "protocol",
+                "the shell connection ended before the shell exited",
+            ),
+        )
+    })
 }

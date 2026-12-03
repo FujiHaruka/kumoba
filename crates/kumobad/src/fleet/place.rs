@@ -21,7 +21,7 @@ const LAST_RETRY: Duration = Duration::from_secs(2);
 pub enum Refusal {
     NoHost,
     ImageUnavailable(String),
-    NoImage(String),
+    NoImage(String, Vec<String>),
     NoMatch(BTreeMap<String, String>),
     AllDraining,
     ExceedsHostMemory(u64),
@@ -42,13 +42,27 @@ impl Refusal {
                     "every host in this fleet that serves image {image} is unavailable"
                 ),
             },
-            Refusal::NoImage(image) => ApiError::bad_request(format!(
-                "unknown image {image}: no available host in this fleet serves it"
-            )),
-            Refusal::NoMatch(labels) => ApiError::Status(
-                409,
-                format!("no available host serving the image matches placement {labels:?}"),
-            ),
+            Refusal::NoImage(image, available) => {
+                let available = if available.is_empty() {
+                    "none".to_string()
+                } else {
+                    available.join(", ")
+                };
+                ApiError::Reasoned {
+                    status: 400,
+                    reason: "unknown_image",
+                    message: format!(
+                        "unknown image {image}: no available host in this fleet serves it; the images here are: {available}"
+                    ),
+                }
+            }
+            Refusal::NoMatch(labels) => ApiError::Reasoned {
+                status: 409,
+                reason: "no_matching_host",
+                message: format!(
+                    "no available host serving the image matches placement {labels:?}"
+                ),
+            },
             Refusal::AllDraining => ApiError::draining(
                 "every host in this fleet that could take the sandbox is draining",
             ),
@@ -87,7 +101,10 @@ pub fn candidates(
         if healthy.is_empty() {
             return Err(Refusal::NoHost);
         }
-        return Err(Refusal::NoImage(image.to_string()));
+        let mut available: Vec<String> = healthy.iter().flat_map(|host| host.images()).collect();
+        available.sort_unstable();
+        available.dedup();
+        return Err(Refusal::NoImage(image.to_string(), available));
     }
     let matching: Vec<&Arc<Host>> = serving
         .into_iter()
@@ -179,16 +196,20 @@ async fn try_host(
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(body.to_string())))
         .map_err(|error| ApiError::Status(500, error.to_string()))?;
+    let connected = std::sync::atomic::AtomicBool::new(false);
     let sent = host
         .guard(unhealthy_after, async {
-            Ok(upstream.send_tracked(request).await)
+            Ok(upstream.send_watched(request, &connected).await)
         })
         .await;
     let response = match sent {
         Ok(Ok(response)) => response,
         Ok(Err(failure)) if !failure.reached => return Ok(Tried::Unavailable(failure.error)),
         Ok(Err(failure)) => return Ok(Tried::Placed(may_exist(failure.error))),
-        Err(error) => return Ok(Tried::Placed(may_exist(error))),
+        Err(error) if connected.load(std::sync::atomic::Ordering::SeqCst) => {
+            return Ok(Tried::Placed(may_exist(error)));
+        }
+        Err(error) => return Ok(Tried::Unavailable(error)),
     };
     let status = response.status().as_u16();
     if status == 503 {
@@ -248,9 +269,10 @@ async fn try_host(
 
 fn may_exist(error: ApiError) -> Response<Body> {
     crate::http::json_response(
-        error.status(),
+        503,
         serde_json::json!({
-            "error": error.code(),
+            "error": "host_unavailable",
+            "reason": "may_exist",
             "message": format!("{error}; the sandbox may exist on that host, so look for it there before trying again"),
             "mayExist": true,
         }),
@@ -490,10 +512,27 @@ where
         .header("content-type", crate::http::ARCHIVE_TYPE)
         .body(body)
         .map_err(|error| ApiError::Status(500, error.to_string()))?;
-    let response = host.guard(unhealthy_after, upstream.send(request)).await?;
+    let connected = std::sync::atomic::AtomicBool::new(false);
+    let sent = host
+        .guard(unhealthy_after, async {
+            Ok(upstream.send_watched(request, &connected).await)
+        })
+        .await;
+    let response = match sent {
+        Ok(Ok(response)) => response,
+        Ok(Err(failure)) if failure.reached => return Ok(may_exist(failure.error)),
+        Ok(Err(failure)) => return Err(failure.error),
+        Err(error) if connected.load(std::sync::atomic::Ordering::SeqCst) => {
+            return Ok(may_exist(error));
+        }
+        Err(error) => return Err(error),
+    };
     let host_id = &host.record.host_id;
-    route::rewrite_json(host, unhealthy_after, response, |value| {
-        route::tag(host_id, value, "id");
-    })
-    .await
+    Ok(
+        route::rewrite_json(host, unhealthy_after, response, |value| {
+            route::tag(host_id, value, "id");
+        })
+        .await
+        .unwrap_or_else(may_exist),
+    )
 }

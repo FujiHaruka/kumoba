@@ -213,7 +213,7 @@ export async function collectRun(
   const stdout = new OutputBuffer(maxBytes, options.onStdout);
   const stderr = new OutputBuffer(maxBytes, options.onStderr);
   let exit: Extract<ExecEvent, { type: "exit" }> | undefined;
-  let failure: string | undefined;
+  let failure: Extract<ExecEvent, { type: "error" }> | undefined;
   await stream((event) => {
     switch (event.type) {
       case "stdout":
@@ -226,16 +226,17 @@ export async function collectRun(
         exit = event;
         break;
       case "error":
-        failure = event.message;
+        failure = event;
         break;
       case "sandbox":
         break;
     }
   });
   if (failure !== undefined) {
-    throw new KumobaError(`kumobad could not run the command: ${failure}`, {
+    throw new KumobaError(`kumobad could not run the command: ${failure.message}`, {
       status: 502,
-      code: "daemon_error",
+      code: failure.error ?? "daemon_error",
+      ...(failure.reason === undefined ? {} : { reason: failure.reason }),
     });
   }
   if (exit === undefined) {
@@ -243,7 +244,8 @@ export async function collectRun(
     throw new KumobaError("kumobad output stream ended before the command exited", {
       status: 502,
       code: "protocol",
-      retryable: true,
+      retryable: false,
+      reason: "outcome_unknown",
     });
   }
   const exitCode = exit.exitCode;

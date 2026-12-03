@@ -42,11 +42,16 @@ pub(crate) fn json_response(status: u16, value: Value) -> Response<Body> {
 
 const CAPACITY_RETRY_SECONDS: &str = "5";
 
+pub(crate) fn unauthorized_body() -> Value {
+    json!({"error": "unauthorized", "message": "the bearer token is missing or does not match this daemon's token"})
+}
+
 pub(crate) fn error_response(error: ApiError) -> Response<Body> {
-    let mut response = json_response(
-        error.status(),
-        json!({"error": error.code(), "message": error.to_string()}),
-    );
+    let mut body = json!({"error": error.code(), "message": error.to_string()});
+    if let Some(reason) = error.reason() {
+        body["reason"] = reason.into();
+    }
+    let mut response = json_response(error.status(), body);
     if error.status() == 429 {
         response.headers_mut().insert(
             hyper::header::RETRY_AFTER,
@@ -54,6 +59,14 @@ pub(crate) fn error_response(error: ApiError) -> Response<Body> {
         );
     }
     response
+}
+
+fn error_event(error: &ApiError) -> Value {
+    let mut event = json!({"type": "error", "error": error.code(), "message": error.to_string()});
+    if let Some(reason) = error.reason() {
+        event["reason"] = reason.into();
+    }
+    event
 }
 
 fn stream_response(content_type: &str, receiver: mpsc::Receiver<Bytes>) -> Response<Body> {
@@ -86,7 +99,35 @@ async fn read_json_within<T: DeserializeOwned>(
     } else {
         bytes
     };
-    serde_json::from_slice(&bytes).map_err(|error| ApiError::bad_request(error.to_string()))
+    serde_json::from_slice(&bytes).map_err(|error| ApiError::bad_request(body_error(&error)))
+}
+
+fn body_error(error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let at = format!(" at line {} column {}", error.line(), error.column());
+    if !matches!(error.classify(), Category::Data) {
+        return format!("the request body is not valid JSON{at}");
+    }
+    let text = error.to_string();
+    let text = text.strip_suffix(&at).unwrap_or(&text);
+    let expected = text
+        .rsplit_once(", expected ")
+        .map(|(_, expected)| format!(", expected {expected}"))
+        .unwrap_or_default();
+    for prefix in ["invalid type: ", "invalid value: "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let kind = rest
+                .split(['`', '"', ','])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            return format!("{prefix}{kind}{expected}{at}");
+        }
+    }
+    if text.starts_with("unknown variant ") {
+        return format!("unknown variant{expected}{at}");
+    }
+    format!("{text}{at}")
 }
 
 pub(crate) fn query(request: &Request<Incoming>) -> Vec<(String, String)> {
@@ -352,10 +393,7 @@ pub async fn handle(
         )));
     }
     if !authorized(&request, &tokens) {
-        return Ok(closing(json_response(
-            401,
-            json!({"error": "unauthorized"}),
-        )));
+        return Ok(closing(json_response(401, unauthorized_body())));
     }
     if request.uri().path() == "/metrics" && request.method() == hyper::Method::GET {
         return Ok(crate::metrics::response(
@@ -472,8 +510,7 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
             let limit = usize::try_from(number("limit", 10_000)?).unwrap_or(usize::MAX);
             let cursor = optional_param(&params, "cursor")
                 .map(|value| {
-                    crate::access_log::Cursor::parse(&value)
-                        .ok_or_else(|| ApiError::Status(400, "invalid cursor".into()))
+                    crate::access_log::Cursor::parse(&value).ok_or_else(ApiError::invalid_cursor)
                 })
                 .transpose()?;
             let page = service
@@ -500,8 +537,7 @@ async fn route(mut request: Request<Incoming>, service: Arc<Service>) -> ApiResu
                 .unwrap_or(crate::events::DEFAULT_PAGE);
             let cursor = optional_param(&params, "cursor")
                 .map(|value| {
-                    crate::events::EventCursor::parse(&value)
-                        .ok_or_else(|| ApiError::bad_request("invalid cursor"))
+                    crate::events::EventCursor::parse(&value).ok_or_else(ApiError::invalid_cursor)
                 })
                 .transpose()?;
             let page = service.events_page(cursor, limit).await?;
@@ -1305,7 +1341,7 @@ async fn exec(
                     json!({"type": "exit", "exitCode": null, "timedOut": true})
                 }
             },
-            Err(error) => json!({"type": "error", "message": error.to_string()}),
+            Err(error) => error_event(&ApiError::Sandbox(error)),
         });
         if ephemeral && let Err(error) = service.delete(&id).await {
             crate::service::log("run_delete_failed", &id, Some(error));
@@ -1901,7 +1937,7 @@ async fn preview(
     let connect = || async {
         if claims.host_view {
             let Some(live) = service.live_socket(&claims.sandbox_id).await? else {
-                return Err(ApiError::Status(409, "sandbox is not started".into()));
+                return Err(ApiError::not_started(&claims.sandbox_id));
             };
             tokio::net::UnixStream::connect(&live).await.map_err(|_| {
                 ApiError::Status(
@@ -1939,6 +1975,41 @@ async fn preview(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_body_error_names_the_field_but_never_a_value() {
+        let error = |body: &str| {
+            super::body_error(
+                &serde_json::from_str::<crate::model::SecretsRequest>(body).expect_err("refused"),
+            )
+        };
+        assert_eq!(
+            error(r#"{"secrets":"S3CRET"}"#),
+            "invalid type: string, expected a sequence at line 1 column 19"
+        );
+        let item = error(r#"{"secrets":["S3CRET"]}"#);
+        assert!(
+            item.starts_with("invalid type: string, expected struct SecretSpec at line 1"),
+            "{item}"
+        );
+        assert_eq!(
+            error(r#"{"secrets":"S3CRET, expected S3CRET"}"#),
+            "invalid type: string, expected a sequence at line 1 column 36"
+        );
+        assert_eq!(
+            error(r#"{"secrets":[{"name":"S3CRET"}]}"#),
+            "missing field `value` at line 1 column 29"
+        );
+        assert!(error(r#"{"secrets":[{"nope":1}]}"#).starts_with("unknown field `nope`, expected"),);
+        assert_eq!(
+            error(r#"{"secrets": S3CRET}"#),
+            "the request body is not valid JSON at line 1 column 13"
+        );
+        assert_eq!(
+            error(r#"{"secrets": ["#),
+            "the request body is not valid JSON at line 1 column 13"
+        );
+    }
+
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full, StreamBody};
     use hyper::{
@@ -2548,6 +2619,27 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn an_exec_error_event_carries_the_reason_behind_its_code() {
+        use crate::service::ApiError;
+        use serde_json::json;
+        let stopped = super::error_event(&ApiError::Sandbox(kumoba::Error::NotRunning));
+        assert_eq!(
+            (&stopped["type"], &stopped["error"], &stopped["reason"]),
+            (&json!("error"), &json!("conflict"), &json!("not_started"))
+        );
+        let lost = super::error_event(&ApiError::Sandbox(kumoba::Error::OutcomeUnknown(
+            "worker exited during execution".into(),
+        )));
+        assert_eq!(
+            (&lost["error"], &lost["reason"]),
+            (&json!("internal"), &json!("outcome_unknown"))
+        );
+        let guest = super::error_event(&ApiError::Sandbox(kumoba::Error::Guest("no".into())));
+        assert_eq!(guest["error"], "guest_error");
+        assert!(guest.get("reason").is_none(), "{guest}");
     }
 
     #[tokio::test]
@@ -3994,11 +4086,52 @@ mod tests {
             let (status, _, body) = reply(&mut sender, json_request("GET", path, "")).await;
             assert_eq!(status, 400, "{path}: {body}");
         }
+        let (_, _, body) = reply(
+            &mut sender,
+            json_request("GET", "/v1/events?cursor=junk", ""),
+        )
+        .await;
+        assert_eq!(
+            (body["error"].as_str(), body["reason"].as_str()),
+            (Some("invalid_request"), Some("invalid_cursor"))
+        );
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("POST", "/v1/sandboxes", r#"{"image":"nope"}"#),
+        )
+        .await;
+        assert_eq!(
+            (status, body["reason"].as_str()),
+            (400, Some("unknown_image")),
+            "{body}"
+        );
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("nope") && message.contains("default"),
+            "{message}"
+        );
+        let (status, _, body) = reply(
+            &mut sender,
+            json_request("GET", "/v1/sandboxes/missing-one", ""),
+        )
+        .await;
+        assert_eq!(
+            (status, body["reason"].as_str(), body["message"].as_str()),
+            (
+                404,
+                Some("sandbox_not_found"),
+                Some("sandbox missing-one not found")
+            )
+        );
         let anonymous = Request::get("/v1/events")
             .body(Full::new(Bytes::new()))
             .unwrap();
-        let (status, _, _) = reply(&mut sender, anonymous).await;
-        assert_eq!(status, 401);
+        let (status, _, body) = reply(&mut sender, anonymous).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (401, Some("unauthorized"))
+        );
+        assert!(body["message"].is_string(), "{body}");
     }
 
     #[tokio::test]
@@ -5429,10 +5562,7 @@ mod tests {
                 status: response.status().as_u16(),
                 headers: response.headers().clone(),
             })
-            .map_err(|error| match error {
-                super::ApiError::Status(status, _) => status,
-                other => panic!("{other:?}"),
-            })
+            .map_err(|error| error.status())
     }
 
     async fn relayed_stream(

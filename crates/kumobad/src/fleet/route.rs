@@ -52,7 +52,7 @@ impl crate::listen::Handler for Fleet {
             ));
         }
         if !crate::http::authorized(&request, &self.tokens) {
-            return closing(json_response(401, json!({"error": "unauthorized"})));
+            return closing(json_response(401, crate::http::unauthorized_body()));
         }
         if path == "/metrics" && request.method() == hyper::Method::GET {
             return super::merge::metrics(&self).await;
@@ -112,13 +112,15 @@ async fn forward(
     operation: Operation,
     id: &str,
 ) -> ApiResult<Response<Body>> {
-    let (host_id, sandbox_id) = split(id).ok_or_else(ApiError::not_found)?;
-    let host = fleet.registry.host(host_id).ok_or_else(|| {
-        ApiError::Status(
-            404,
-            format!("sandbox not found: no host {host_id} in this fleet"),
-        )
-    })?;
+    let (host_id, sandbox_id) = split(id).ok_or_else(|| ApiError::sandbox_not_found(id))?;
+    let host = fleet
+        .registry
+        .host(host_id)
+        .ok_or_else(|| ApiError::Reasoned {
+            status: 404,
+            reason: "sandbox_not_found",
+            message: format!("sandbox {id} not found: no host {host_id} in this fleet"),
+        })?;
     let upstream = host.upstream(fleet.unhealthy_after)?;
     let mut request = request;
     let path = request.uri().path().replacen(
@@ -137,21 +139,49 @@ async fn forward(
         .headers_mut()
         .remove(hyper::header::TRANSFER_ENCODING);
     let after = fleet.unhealthy_after;
-    if operation == Operation::Shell {
-        let client = hyper::upgrade::on(&mut request);
-        let response = host.guard(after, upstream.send(request)).await?;
+    let safe = request.method() == hyper::Method::GET;
+    let client = (operation == Operation::Shell).then(|| hyper::upgrade::on(&mut request));
+    let connected = std::sync::atomic::AtomicBool::new(false);
+    let sent = host
+        .guard(after, async {
+            Ok(upstream.send_watched(request, &connected).await)
+        })
+        .await;
+    let reached = connected.load(std::sync::atomic::Ordering::SeqCst);
+    let response = match sent {
+        Ok(Ok(response)) => response,
+        Ok(Err(failure)) if failure.reached && !safe => return Ok(outcome_unknown(&failure.error)),
+        Ok(Err(failure)) => return Err(failure.error),
+        Err(error) if reached && !safe => return Ok(outcome_unknown(&error)),
+        Err(error) => return Err(error),
+    };
+    if let Some(client) = client {
         return Ok(upstream::splice(response, client));
     }
-    let response = host.guard(after, upstream.send(request)).await?;
-    match operation {
+    let rewritten = match operation {
         Operation::Get | Operation::Update | Operation::Start | Operation::Stop => {
             rewrite_json(&host, after, response, |value| tag(host_id, value, "id")).await
         }
         Operation::Expose | Operation::Desktop => {
             rewrite_json(&host, after, response, |value| fleet.relink(host_id, value)).await
         }
-        _ => Ok(upstream::respond(response)),
+        _ => return Ok(upstream::respond(response)),
+    };
+    match rewritten {
+        Err(error) if !safe => Ok(outcome_unknown(&error)),
+        other => other,
     }
+}
+
+fn outcome_unknown(error: &ApiError) -> Response<Body> {
+    json_response(
+        503,
+        json!({
+            "error": "host_unavailable",
+            "reason": "outcome_unknown",
+            "message": format!("{error}; the call may have taken effect on that host, so check before repeating it"),
+        }),
+    )
 }
 
 pub async fn rewrite_json(
