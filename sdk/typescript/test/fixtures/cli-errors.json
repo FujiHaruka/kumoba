@@ -996,6 +996,35 @@
         "message": "unknown command",
         "hint": "`kumoba help` lists commands"
       }
+    },
+    {
+      "name": "a password with a slash in KUMOBA_URL is never shown, not even in part",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "http://user:pa/S3CRET@192.168.1.20:7788"
+      },
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got http://...",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "a password with # or ? in KUMOBA_URL is never shown",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://user:p#S3CRET@localhost:7788",
+        "KUMOBA_CA_FILE": "/nonexistent/ca.pem"
+      },
+      "neverShows": "S3CRET",
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got https://...",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
     }
   ]
 }

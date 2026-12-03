@@ -182,11 +182,29 @@ pub fn shown_url(url: &str) -> String {
         return url.to_string();
     }
     let Some((scheme, rest)) = url.split_once("://") else {
-        return url.rsplit('@').next().unwrap_or_default().to_string();
+        return "...".into();
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    format!("{scheme}://{host}")
+    let named = scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|each| each.is_ascii_alphanumeric() || "+.-".contains(each));
+    if !named {
+        return "...".into();
+    }
+    let hidden = format!("{}://...", scheme.to_ascii_lowercase());
+    let Ok(parsed) = url::Url::parse(url) else {
+        return hidden;
+    };
+    let userless = parsed.username().is_empty() && parsed.password().is_none();
+    match parsed.host_str() {
+        Some(host) if !host.is_empty() && !(userless && rest.contains('@')) => {
+            match parsed.port() {
+                Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                None => format!("{}://{host}", parsed.scheme()),
+            }
+        }
+        _ => hidden,
+    }
 }
 
 impl Connection {
@@ -933,10 +951,20 @@ mod tests {
                 "unix:///home/me/.kumoba/kumobad.sock",
                 "unix:///home/me/.kumoba/kumobad.sock",
             ),
-            ("user:pw@host", "host"),
+            ("user:pw@host", "..."),
             ("ftp://x", "ftp://x"),
+            ("HTTPS://LOCALHOST:7788", "https://localhost:7788"),
+            ("https://u:p/S3CRET@host:7788", "https://..."),
+            ("https://u:p?S3CRET@host:7788", "https://..."),
+            ("https://u:p#S3CRET@host:7788", "https://..."),
+            ("https://u:p@S3CRET@host:7788", "https://host:7788"),
+            ("https://S3/CRET@host:7788", "https://..."),
+            ("https://u:S3CRET@", "https://..."),
+            ("not a url", "..."),
+            ("s3 cret://u:p@host", "..."),
         ] {
             assert_eq!(super::shown_url(given), shown, "{given}");
+            assert!(!super::shown_url(given).contains("S3"), "{given}");
         }
     }
 

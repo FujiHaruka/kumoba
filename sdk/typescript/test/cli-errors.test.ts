@@ -8,7 +8,8 @@ import { type Io, LOCAL_HELP, main } from "../src/cli.js";
 import { type CommandSpec, missing, parseArgs, UsageError } from "../src/cli-args.js";
 import { connection } from "../src/cli-config.js";
 import { ERROR_TABLE, errorsHelp, hint, VERSION } from "../src/cli-errors.js";
-import { shownUrl } from "../src/http.js";
+import { Http, shownUrl } from "../src/http.js";
+import { resolveOptions } from "../src/kumoba.js";
 
 type Case = {
   name: string;
@@ -253,11 +254,45 @@ describe("CLI errors", () => {
       ["http://127.0.0.1:7788", "http://127.0.0.1:7788"],
       ["https://[fd00::1]:7788/", "https://[fd00::1]:7788"],
       ["unix:///home/me/.kumoba/kumobad.sock", "unix:///home/me/.kumoba/kumobad.sock"],
-      ["user:pw@host", "host"],
+      ["user:pw@host", "..."],
       ["ftp://x", "ftp://x"],
+      ["HTTPS://LOCALHOST:7788", "https://localhost:7788"],
+      ["https://u:p/S3CRET@host:7788", "https://..."],
+      ["https://u:p?S3CRET@host:7788", "https://..."],
+      ["https://u:p#S3CRET@host:7788", "https://..."],
+      ["https://u:p@S3CRET@host:7788", "https://host:7788"],
+      ["https://S3/CRET@host:7788", "https://..."],
+      ["https://u:S3CRET@", "https://..."],
+      ["not a url", "..."],
+      ["s3 cret://u:p@host", "..."],
     ] as const) {
       expect(shownUrl(given), given).toBe(shown);
+      expect(shownUrl(given), given).not.toContain("S3");
     }
+  });
+
+  it("never shows a password from the URL in the SDK's errors", () => {
+    const message = (call: () => unknown) => {
+      try {
+        call();
+      } catch (error) {
+        return (error as Error).message;
+      }
+      return "";
+    };
+    for (const url of ["http://u:p@S3CRET@127.0.0.1:1", "http://u:S3CRET@127.0.0.1:1"]) {
+      const env = { KUMOBA_URL: url, KUMOBA_TOKEN: "t", KUMOBA_CA_FILE: "/x" };
+      const text = message(() => resolveOptions({ env }));
+      expect(text).toContain("the URL is http://127.0.0.1:1:");
+      expect(text).not.toContain("S3");
+    }
+    for (const url of ["http://u:p/S3CRET@x", "http://u:p?S3CRET@x", "http://u:p#S3CRET@x"]) {
+      const text = message(() => new Http(url, "t"));
+      expect(text).toBe("Invalid kumobad URL: http://...");
+    }
+    const far = message(() => new Http("http://u:S3CRET@192.168.1.20:7788", "t"));
+    expect(far).toContain("kumobad URL http://192.168.1.20:7788 would send");
+    expect(far).not.toContain("S3");
   });
 
   it("never shows a placeholder when the command had no id", () => {

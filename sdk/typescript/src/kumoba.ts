@@ -9,6 +9,7 @@ import {
   failedHost,
   isSecure,
   parseEndpoint,
+  shownUrl,
   type TlsOptions,
   withDeadline,
 } from "./http.js";
@@ -136,7 +137,7 @@ export function resolveOptions(options: KumobaOptions): ResolvedOptions {
     const variable = TLS_FILES.find((name) => env[name] !== undefined);
     if (variable) {
       throw new KumobaError(
-        `${variable} is set, but it applies only to an https:// kumobad URL, and the URL is ${url}: use https:// or unset ${variable}`,
+        `${variable} is set, but it applies only to an https:// kumobad URL, and the URL is ${shownUrl(url)}: use https:// or unset ${variable}`,
         { code: "config_invalid" }
       );
     }

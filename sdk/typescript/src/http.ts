@@ -107,9 +107,19 @@ const errorSchema = z.object({
 export function shownUrl(url: string): string {
   if (url.startsWith("unix://")) return url;
   const split = url.indexOf("://");
-  if (split < 0) return url.slice(url.lastIndexOf("@") + 1);
-  const authority = url.slice(split + 3).split(/[/?#]/)[0] ?? "";
-  return `${url.slice(0, split)}://${authority.slice(authority.lastIndexOf("@") + 1)}`;
+  if (split < 0) return "...";
+  const scheme = url.slice(0, split);
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*$/.test(scheme)) return "...";
+  const hidden = `${scheme.toLowerCase()}://...`;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return hidden;
+  }
+  const userless = parsed.username === "" && parsed.password === "";
+  if (parsed.hostname === "" || (userless && url.slice(split + 3).includes("@"))) return hidden;
+  return `${parsed.protocol}//${parsed.host}`;
 }
 
 export function parseEndpoint(url: string): Endpoint {
