@@ -168,7 +168,7 @@ fn seek(file: &File, offset: u64, whence: libc::c_int) -> io::Result<Option<u64>
     u64::try_from(found).map(Some).map_err(io::Error::other)
 }
 
-fn data_runs(file: &File, start: u64, end: u64) -> io::Result<Vec<(u64, u64)>> {
+pub(crate) fn data_runs(file: &File, start: u64, end: u64) -> io::Result<Vec<(u64, u64)>> {
     let mut runs = Vec::new();
     let mut position = start;
     while position < end {
@@ -185,7 +185,7 @@ fn data_runs(file: &File, start: u64, end: u64) -> io::Result<Vec<(u64, u64)>> {
     Ok(runs)
 }
 
-fn punch(file: &File, offset: u64, length: u64) -> io::Result<()> {
+pub(crate) fn punch(file: &File, offset: u64, length: u64) -> io::Result<()> {
     if length == 0 {
         return Ok(());
     }

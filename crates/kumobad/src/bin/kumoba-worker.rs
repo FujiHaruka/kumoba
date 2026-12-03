@@ -15,6 +15,9 @@ mod macos_image;
 #[cfg(target_os = "macos")]
 #[path = "kumoba-worker/macos_screen.rs"]
 mod macos_screen;
+#[cfg(target_os = "macos")]
+#[path = "kumoba-worker/macos_unpack.rs"]
+mod macos_unpack;
 use kumoba::{SANDBOX_MEMORY_MIB, SANDBOX_VCPUS};
 use kumoba_protocol::{AGENT_PORT, DiskFormat, EGRESS_PORT, VERSION, WorkerConfig};
 use libloading::Library;
@@ -30,6 +33,14 @@ fn main() {
     #[cfg(target_os = "macos")]
     if std::env::args().nth(1).as_deref() == Some("macos-image") {
         if let Err(error) = macos_image::main(std::env::args().skip(2).collect()) {
+            eprintln!("kumoba-worker: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some("unpack-image") {
+        if let Err(error) = macos_unpack::main(std::env::args().skip(2).collect()) {
             eprintln!("kumoba-worker: {error}");
             std::process::exit(1);
         }
