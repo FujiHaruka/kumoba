@@ -35,8 +35,8 @@ export const translations = i18n
   });
 
 const copy = {
-  en: { docs: "Docs", cli: "CLI", api: "HTTP API", changelog: "Changelog" },
-  ja: { docs: "ドキュメント", cli: "CLI(英語)", api: "HTTP API(英語)", changelog: "変更履歴(英語)" },
+  en: { docs: "Docs", cli: "CLI", sdk: "SDK", api: "HTTP API", changelog: "Changelog" },
+  ja: { docs: "ドキュメント", cli: "CLI(英語)", sdk: "SDK(英語)", api: "HTTP API(英語)", changelog: "変更履歴(英語)" },
 } satisfies Record<Lang, Record<string, string>>;
 
 export function baseOptions(lang: Lang): BaseLayoutProps {
@@ -60,6 +60,7 @@ export function baseOptions(lang: Lang): BaseLayoutProps {
     links: [
       { text: t.docs, url: localePath(lang, "/getting-started"), active: "none" },
       { text: t.cli, url: "/cli" },
+      { text: t.sdk, url: "/typescript" },
       { text: t.api, url: "/http-api" },
       { text: `${release} · ${t.changelog}`, url: "/changelog", on: "menu" },
     ],

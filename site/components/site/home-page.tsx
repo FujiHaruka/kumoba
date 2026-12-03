@@ -67,6 +67,21 @@ export function HomePage({ lang }: { lang: Lang }) {
         <SceneFigure name="lattice" label={copy.heroAlt} className="k-hero-figure" pad={40} />
       </section>
 
+      <section aria-labelledby="demo" className="border-t py-10 lg:py-14">
+        <h2 id="demo" className="text-2xl font-bold tracking-tight lg:text-3xl">{copy.demoTitle}</h2>
+        <p className="mt-3 max-w-2xl text-[17px] leading-relaxed text-pretty text-fd-muted-foreground">{copy.demoBody}</p>
+        <video
+          className="mt-6 aspect-[2/1] w-full max-w-4xl rounded-xl border bg-fd-muted"
+          src="/demo.mp4"
+          aria-label={copy.demoLabel}
+          autoPlay
+          muted
+          loop
+          playsInline
+          preload="metadata"
+        />
+      </section>
+
       {copy.sections.map((section, index) => (
         <section
           key={section.scene}

@@ -12,6 +12,9 @@ export type HomeCopy = {
   primary: { text: string; url: string };
   secondary: { text: string; url: string };
   heroAlt: string;
+  demoTitle: string;
+  demoBody: string;
+  demoLabel: string;
   sections: Section[];
   sceneLabels: Record<string, string>;
   codeTitle: string;
@@ -32,6 +35,9 @@ export const homeCopy: Record<Lang, HomeCopy> = {
     tagline: "Real VMs that boot in under a second. Run them on your laptop, your servers or your cloud.",
     primary: { text: "Get started", url: "/getting-started" },
     secondary: { text: "CLI reference", url: "/cli" },
+    demoTitle: "See it run",
+    demoBody: "A real session on an Apple silicon Mac: Python in a fresh VM, a sandbox that stays around, and its desktop in the browser.",
+    demoLabel: "A terminal runs Python in a fresh kumoba VM, creates and starts a sandbox, runs commands in it, then opens its desktop in the browser, where a terminal is typed into through the live view",
     heroAlt: "A field of small cubes where one cube at a time rises and lights up, like a sandbox booting, then settles",
     sections: [
       {
@@ -55,8 +61,8 @@ export const homeCopy: Record<Lang, HomeCopy> = {
       {
         scene: "timeline",
         title: "Fast",
-        body: "Create, boot, run and delete in about half a second on an Apple silicon Mac.",
-        alt: "Four blocks labelled create, boot, run and delete filling in one after another",
+        body: "A sandbox boots and runs its first command in about half a second on an Apple silicon Mac.",
+        alt: "Three blocks labelled create, boot and first command filling in one after another",
       },
       {
         scene: "desktop",
@@ -92,6 +98,9 @@ export const homeCopy: Record<Lang, HomeCopy> = {
     tagline: "1秒未満で起動する本物のVMです。ノートPCでも、サーバーでも、クラウドでも動きます。",
     primary: { text: "はじめに", url: "/ja/getting-started" },
     secondary: { text: "CLI(英語)", url: "/cli" },
+    demoTitle: "実際の動き",
+    demoBody: "Apple silicon Macでの実際の操作です。新しいVMでPythonを実行し、残しておくサンドボックスで作業し、そのデスクトップをブラウザで開きます。",
+    demoLabel: "ターミナルで新しいkumobaのVMでPythonを実行し、サンドボックスを作って起動してコマンドを実行し、そのデスクトップをブラウザで開いて、ライブビュー越しにターミナルへ入力する様子",
     heroAlt: "小さな立方体が並び、サンドボックスの起動のように1つずつ持ち上がって光り、元に戻る図",
     sections: [
       {
@@ -115,8 +124,8 @@ export const homeCopy: Record<Lang, HomeCopy> = {
       {
         scene: "timeline",
         title: "高速",
-        body: "作成、起動、実行、削除までがApple silicon Macで約0.5秒です。",
-        alt: "create、boot、run、deleteと書かれた4つの区間が順に満ちていく図",
+        body: "サンドボックスは、Apple silicon Macで約0.5秒で起動し、最初のコマンドを実行します。",
+        alt: "create、boot、first commandと書かれた3つの区間が順に満ちていく図",
       },
       {
         scene: "desktop",
