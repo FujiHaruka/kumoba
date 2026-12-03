@@ -5,7 +5,7 @@
   --vp-font-family-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono",
     "Courier New", monospace;
 
-  --vp-c-brand-1: #0f766e;
+  --vp-c-brand-1: #0e7068;
   --vp-c-brand-2: #0d9488;
   --vp-c-brand-3: #0f766e;
   --vp-c-brand-soft: rgba(20, 184, 166, 0.14);
@@ -444,6 +444,18 @@ html {
 
 html:not(.dark) .vp-doc span[style*="--shiki-light:#6A737D"] {
   color: #57606a;
+}
+
+html:not(.dark) .vp-doc span[style*="--shiki-light:#D73A49"] {
+  color: #cf222e;
+}
+
+html:not(.dark) .vp-doc span[style*="--shiki-light:#22863A"] {
+  color: #116329;
+}
+
+html:not(.dark) .vp-doc span[style*="--shiki-light:#E36209"] {
+  color: #953800;
 }
 
 .dark .vp-doc span[style*="--shiki-dark:#6A737D"] {
