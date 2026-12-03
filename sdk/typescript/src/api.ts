@@ -121,7 +121,12 @@ const execEventSchema = z.discriminatedUnion("type", [
     timedOut: z.boolean(),
     signal: z.number().optional(),
   }),
-  z.object({ type: z.literal("error"), message: z.string() }),
+  z.object({
+    type: z.literal("error"),
+    message: z.string(),
+    error: z.string().optional(),
+    reason: z.string().optional(),
+  }),
   z.object({ type: z.literal("sandbox"), id: z.string() }),
 ]);
 

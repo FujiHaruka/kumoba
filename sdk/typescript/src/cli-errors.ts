@@ -1,3 +1,11 @@
+import { readFileSync } from "node:fs";
+
+export const VERSION: string = (
+  JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    version: string;
+  }
+).version;
+
 export type ErrorEntry = {
   code: string;
   reason: string | undefined;
@@ -16,15 +24,23 @@ export const ERROR_TABLE: ErrorEntry[] = [
   },
   {
     code: "config_invalid",
+    reason: "no_token",
+    meaning:
+      "kumoba has no token: KUMOBA_TOKEN is unset, and the token file is missing or empty, as before kumobad first ran.",
+    next: "start kumobad once so it writes the token file, or set KUMOBA_TOKEN or KUMOBA_TOKEN_FILE",
+  },
+  {
+    code: "config_invalid",
     reason: undefined,
     meaning:
-      "The connection settings are wrong: no token yet, a bad KUMOBA_URL, or a TLS file that cannot be read.",
+      "A connection setting is wrong: a bad KUMOBA_URL, http:// to another machine, a TLS variable without an https:// URL, or a TLS file that cannot be read.",
     next: "fix the setting the message names; `kumoba help` lists the variables",
   },
   {
     code: "unreachable",
     reason: undefined,
-    meaning: "kumobad cannot be reached at KUMOBA_URL, or it closed the connection.",
+    meaning:
+      "kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it answered.",
     next: "start it with `kumobad`, or point KUMOBA_URL at a running daemon",
   },
   {
@@ -79,6 +95,13 @@ export const ERROR_TABLE: ErrorEntry[] = [
   },
   {
     code: "conflict",
+    reason: "no_matching_host",
+    meaning:
+      "From a fleet: no available host that serves the image has every placement label the call asked for.",
+    next: "change or drop --placement; `kumobad fleet list` on the fleet shows each host's labels",
+  },
+  {
+    code: "conflict",
     reason: undefined,
     meaning: "The sandbox is in the wrong state for the call.",
     next: "`kumoba get <id>` shows its state",
@@ -87,8 +110,9 @@ export const ERROR_TABLE: ErrorEntry[] = [
   {
     code: "draining",
     reason: undefined,
-    meaning: "The host is draining: it creates no sandboxes, and with --strict starts none.",
-    next: "use another host, or resume this one with `kumoba undrain`",
+    meaning:
+      "The host is draining: its operator stopped it from creating sandboxes, and with --strict from starting them.",
+    next: "the host was drained on purpose; create the sandbox on another host, or wait or ask its operator",
   },
   {
     code: "not_idle",
@@ -145,9 +169,15 @@ export const ERROR_TABLE: ErrorEntry[] = [
   {
     code: "forbidden",
     reason: undefined,
-    meaning: "A preview token is invalid or expired.",
-    next: "`kumoba expose <id>` makes a new link",
-    withoutId: "make a new link with `kumoba expose`",
+    meaning:
+      "This host takes calls only from paired clients, and the connection presented no client certificate.",
+    next: "set KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to a client certificate the host's client CA signed, as pairing with a code from `kumobad host pair-code` gives",
+  },
+  {
+    code: "upgrade_required",
+    reason: "daemon_too_old",
+    meaning: "kumobad is older than this CLI: it does not describe its commands.",
+    next: "upgrade kumobad to <version> or later",
   },
   {
     code: "upgrade_required",
@@ -178,6 +208,13 @@ export const ERROR_TABLE: ErrorEntry[] = [
     reason: undefined,
     meaning: "kumobad is shutting down.",
     next: "retry once it is back; `kumobad` starts it",
+  },
+  {
+    code: "internal",
+    reason: "outcome_unknown",
+    meaning:
+      "kumobad lost track of the call partway, so it may or may not have taken effect, as when the sandbox's worker ends during a command.",
+    next: "the command may have run; check its effect before running it again",
   },
   {
     code: "internal",
@@ -253,13 +290,20 @@ export function hint(failure: Failure, context: Context): string | undefined {
   else if (template.includes("<command>")) next = "`kumoba help` lists commands";
   else next = template;
   const retry = failure.retryAfter === undefined ? "shortly" : `in ${String(failure.retryAfter)} s`;
-  next = next.replaceAll("<retry>", retry).replaceAll("<token>", context.tokenSource ?? ANY_TOKEN);
+  next = next
+    .replaceAll("<retry>", retry)
+    .replaceAll("<version>", VERSION)
+    .replaceAll("<token>", context.tokenSource ?? ANY_TOKEN);
   if (context.id !== undefined) next = next.replaceAll("<id>", context.id);
   return failure.suggestion === undefined ? next : `${failure.suggestion} ${next}`;
 }
 
 export function plain(failure: Failure, hintText: string | undefined): string {
-  const lines = [`kumoba: ${failure.message} [${failure.code}]`];
+  const [first, ...more] = failure.message.split("\n");
+  const lines = [
+    `kumoba: ${first ?? ""} [${failure.code}]`,
+    ...more.map((line) => (line === "" ? "" : `  ${line}`)),
+  ];
   if (hintText !== undefined) lines.push(`hint: ${hintText}`);
   return `${lines.join("\n")}\n`;
 }
@@ -284,12 +328,15 @@ export function errorsHelp(): string {
     "With --json anywhere before --, it prints one JSON object on stderr instead:",
     '  {"error":{"code":"...","reason":"...","message":"...","hint":"...","status":404}}',
     "reason is set when one code covers several cases, and status when kumobad answered.",
+    "A message of several lines, such as a boot failure quoting a log, keeps [<code>] on its",
+    "first line and indents the rest by two spaces.",
     "",
   ];
   for (const entry of ERROR_TABLE) {
     const name = entry.reason === undefined ? entry.code : `${entry.code} (${entry.reason})`;
     const next = entry.next
       .replaceAll("<retry>", "after the Retry-After seconds")
+      .replaceAll("<version>", "this CLI's version")
       .replaceAll("<token>", ANY_TOKEN);
     lines.push(`  ${name}`, `      ${entry.meaning}`, `      Next: ${next}.`);
   }

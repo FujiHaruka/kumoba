@@ -3,8 +3,6 @@ import { spawnSync } from "node:child_process";
 import { createWriteStream, readFileSync, realpathSync } from "node:fs";
 import { lstat, unlink } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import {
@@ -19,6 +17,7 @@ import {
   types,
   UsageError,
 } from "./cli-args.js";
+import { connection } from "./cli-config.js";
 import {
   type Context,
   closest,
@@ -27,17 +26,11 @@ import {
   hint,
   json as jsonError,
   plain,
+  VERSION,
 } from "./cli-errors.js";
 import { KumobaError } from "./errors.js";
 import { checkedDownload, Http, readBody } from "./http.js";
-import { resolveOptions } from "./kumoba.js";
 import { encodeFrame, FrameParser, SHELL_PROTOCOL } from "./terminal.js";
-
-const VERSION: string = (
-  JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
-    version: string;
-  }
-).version;
 
 export const LOCAL_HELP = `Local commands:
   help [command]       this page, or one command's arguments
@@ -63,7 +56,8 @@ command to run. With --json, an error is one JSON object on stderr instead: {"er
 {"code", "reason", "message", "hint", "status"}}. \`kumoba help errors\` lists every code.
 
 Exit status: the guest command's own for exec and run, 1 when kumobad rejects a request,
-2 for a usage error, 3 when kumobad cannot be reached.`;
+2 for a usage error, a bad connection setting or an -o FILE that cannot be written, 3 when
+kumobad cannot be reached, has no token yet, or is too old to describe its commands.`;
 
 export type Io = {
   env: NodeJS.ProcessEnv;
@@ -92,23 +86,30 @@ class Exit extends Error {
   constructor(
     readonly exit: number,
     readonly code: string,
-    message: string
+    message: string,
+    readonly reason?: string
   ) {
     super(message);
   }
 }
 
-const LOCAL_CODES = new Set([
-  "unreachable",
-  "config_invalid",
-  "protocol",
-  "response_too_large",
-  "timeout",
-  "aborted",
-]);
+const LOCAL_CODES = new Set(["unreachable", "config_invalid", "protocol"]);
+
+function exitFor(error: KumobaError): number {
+  if (error.code === "unreachable") return 3;
+  if (error.code === "config_invalid") return error.reason === "no_token" ? 3 : 2;
+  return 1;
+}
 
 function failureFor(error: unknown): Failure {
-  if (error instanceof Exit) return { exit: error.exit, code: error.code, message: error.message };
+  if (error instanceof Exit) {
+    return {
+      exit: error.exit,
+      code: error.code,
+      message: error.message,
+      ...(error.reason === undefined ? {} : { reason: error.reason }),
+    };
+  }
   if (error instanceof UsageError) {
     return {
       exit: 2,
@@ -120,7 +121,7 @@ function failureFor(error: unknown): Failure {
   if (error instanceof KumobaError) {
     const local = LOCAL_CODES.has(error.code);
     return {
-      exit: error.code === "unreachable" || error.code === "config_invalid" ? 3 : 1,
+      exit: exitFor(error),
       code: error.code,
       message: error.message,
       ...(local || error.status === 0 ? {} : { status: error.status }),
@@ -133,12 +134,6 @@ function failureFor(error: unknown): Failure {
     code: "cli_error",
     message: error instanceof Error ? error.message : String(error),
   };
-}
-
-function tokenSource(env: NodeJS.ProcessEnv): string {
-  if (env.KUMOBA_TOKEN) return "KUMOBA_TOKEN";
-  if (env.KUMOBA_TOKEN_FILE !== undefined) return `KUMOBA_TOKEN_FILE (${env.KUMOBA_TOKEN_FILE})`;
-  return join(env.KUMOBA_HOME ?? join(homedir(), ".kumoba"), "token");
 }
 
 function wantsJson(tokens: readonly string[]): boolean {
@@ -157,12 +152,26 @@ function hoist(tokens: readonly string[]): string[] {
     } else if ((token === "-o" || token === "--output") && index + 1 < tokens.length) {
       globals.push(token, tokens[index + 1] as string);
       index += 2;
+    } else if (token.startsWith("--output=")) {
+      globals.push(token);
+      index += 1;
     } else break;
   }
   if (globals.length === 0) return [...tokens];
   const command = tokens[index];
   if (command === undefined) return [];
   return [command, ...globals, ...tokens.slice(index + 1)];
+}
+
+function words(tokens: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index] as string;
+    if (token === "--") break;
+    if (token === "-o" || token === "--output") index += 1;
+    else if (!token.startsWith("-")) out.push(token);
+  }
+  return out;
 }
 
 function unknownCommand(catalog: Catalog, name: string, next: string | undefined): UsageError {
@@ -182,13 +191,15 @@ function unknownCommand(catalog: Catalog, name: string, next: string | undefined
 async function fetchCatalog(http: Http, url: string): Promise<Catalog> {
   try {
     const response = await http.open({ method: "GET", path: "/v1/commands" });
-    return JSON.parse((await readBody(response)).toString("utf8")) as Catalog;
+    const body = await readBody(response, Number.MAX_SAFE_INTEGER);
+    return JSON.parse(body.toString("utf8")) as Catalog;
   } catch (error) {
     if (error instanceof KumobaError && error.status === 404) {
       throw new Exit(
         3,
         "upgrade_required",
-        `kumobad at ${url} does not describe its commands; upgrade it to ${VERSION} or later`
+        `kumobad at ${url} does not describe its commands; upgrade it to ${VERSION} or later`,
+        "daemon_too_old"
       );
     }
     throw error;
@@ -348,7 +359,8 @@ async function streamEvents(io: Io, response: IncomingMessage): Promise<number> 
         throw new Exit(
           1,
           typeof event.error === "string" ? event.error : "command_failed",
-          String(event.message)
+          String(event.message),
+          typeof event.reason === "string" ? event.reason : undefined
         );
       }
     }
@@ -429,7 +441,8 @@ async function saveBytes(
   } catch (error) {
     const partial = await lstat(output).catch(() => undefined);
     if (partial?.isFile()) await unlink(output).catch(() => undefined);
-    throw error;
+    if (error instanceof KumobaError) throw error;
+    throw new Exit(2, "cli_error", `cannot write ${output}: ${(error as Error).message}`);
   }
   return 0;
 }
@@ -500,13 +513,14 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
   const json = wantsJson(argv);
   const tokens = hoist(argv);
   const first = tokens[0];
-  const topic = tokens.slice(1).find((token) => !token.startsWith("-"));
+  const named = words(tokens);
+  const topic = named[0];
   const context: Context = {};
   try {
     if (first === "version" || first === "--version" || first === "-V") {
       io.stdout(`kumoba ${VERSION}\n`);
       try {
-        const { url, token, tls } = resolveOptions({ env: io.env });
+        const { url, token, tls } = connection(io.env);
         io.stdout(`kumobad ${(await fetchCatalog(new Http(url, token, tls), url)).version}\n`);
       } catch {}
       return 0;
@@ -521,9 +535,9 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     let catalog: Catalog;
     let http: Http;
     try {
-      const resolved = resolveOptions({ env: io.env });
+      const resolved = connection(io.env);
       url = resolved.url;
-      context.tokenSource = tokenSource(io.env);
+      context.tokenSource = resolved.tokenSource;
       http = new Http(resolved.url, resolved.token, resolved.tls);
       catalog = await fetchCatalog(http, url);
     } catch (error) {
@@ -545,10 +559,7 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     if (first === "help") {
       const name = topic as string;
       const spec = catalog.commands.find((command) => command.name === name);
-      if (!spec) {
-        const next = tokens.slice(tokens.indexOf(name) + 1).find((token) => !token.startsWith("-"));
-        throw unknownCommand(catalog, name, next);
-      }
+      if (!spec) throw unknownCommand(catalog, name, named[1]);
       commandHelp(io, spec);
       return 0;
     }

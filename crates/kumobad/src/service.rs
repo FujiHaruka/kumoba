@@ -94,6 +94,7 @@ impl ApiError {
             ApiError::Sandbox(kumoba::Error::NotRunning) => Some("not_started"),
             ApiError::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => Some("busy"),
             ApiError::Sandbox(kumoba::Error::Deleted) => Some("sandbox_not_found"),
+            ApiError::Sandbox(kumoba::Error::OutcomeUnknown(_)) => Some("outcome_unknown"),
             _ => None,
         }
     }
@@ -3568,6 +3569,12 @@ mod tests {
                 404,
                 "not_found",
                 Some("sandbox_not_found"),
+            ),
+            (
+                ApiError::Sandbox(kumoba::Error::OutcomeUnknown("worker exited".into())),
+                500,
+                "internal",
+                Some("outcome_unknown"),
             ),
             (
                 ApiError::sandbox_not_found("sbx-1"),

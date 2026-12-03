@@ -39,6 +39,8 @@ const fn about_a_sandbox(
     }
 }
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub const TABLE: &[Entry] = &[
     entry(
         "usage",
@@ -48,14 +50,20 @@ pub const TABLE: &[Entry] = &[
     ),
     entry(
         "config_invalid",
+        Some("no_token"),
+        "kumoba has no token: KUMOBA_TOKEN is unset, and the token file is missing or empty, as before kumobad first ran.",
+        "start kumobad once so it writes the token file, or set KUMOBA_TOKEN or KUMOBA_TOKEN_FILE",
+    ),
+    entry(
+        "config_invalid",
         None,
-        "The connection settings are wrong: no token yet, a bad KUMOBA_URL, or a TLS file that cannot be read.",
+        "A connection setting is wrong: a bad KUMOBA_URL, http:// to another machine, a TLS variable without an https:// URL, or a TLS file that cannot be read.",
         "fix the setting the message names; `kumoba help` lists the variables",
     ),
     entry(
         "unreachable",
         None,
-        "kumobad cannot be reached at KUMOBA_URL, or it closed the connection.",
+        "kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it answered.",
         "start it with `kumobad`, or point KUMOBA_URL at a running daemon",
     ),
     entry(
@@ -108,6 +116,12 @@ pub const TABLE: &[Entry] = &[
         "retry shortly; `kumoba get <id>` shows activeOperations",
         "retry shortly",
     ),
+    entry(
+        "conflict",
+        Some("no_matching_host"),
+        "From a fleet: no available host that serves the image has every placement label the call asked for.",
+        "change or drop --placement; `kumobad fleet list` on the fleet shows each host's labels",
+    ),
     about_a_sandbox(
         "conflict",
         None,
@@ -118,8 +132,8 @@ pub const TABLE: &[Entry] = &[
     entry(
         "draining",
         None,
-        "The host is draining: it creates no sandboxes, and with --strict starts none.",
-        "use another host, or resume this one with `kumoba undrain`",
+        "The host is draining: its operator stopped it from creating sandboxes, and with --strict from starting them.",
+        "the host was drained on purpose; create the sandbox on another host, or wait or ask its operator",
     ),
     about_a_sandbox(
         "not_idle",
@@ -172,12 +186,17 @@ pub const TABLE: &[Entry] = &[
         "The request body is over its limit.",
         "send a smaller body",
     ),
-    about_a_sandbox(
+    entry(
         "forbidden",
         None,
-        "A preview token is invalid or expired.",
-        "`kumoba expose <id>` makes a new link",
-        "make a new link with `kumoba expose`",
+        "This host takes calls only from paired clients, and the connection presented no client certificate.",
+        "set KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to a client certificate the host's client CA signed, as pairing with a code from `kumobad host pair-code` gives",
+    ),
+    entry(
+        "upgrade_required",
+        Some("daemon_too_old"),
+        "kumobad is older than this CLI: it does not describe its commands.",
+        "upgrade kumobad to <version> or later",
     ),
     entry(
         "upgrade_required",
@@ -208,6 +227,12 @@ pub const TABLE: &[Entry] = &[
         None,
         "kumobad is shutting down.",
         "retry once it is back; `kumobad` starts it",
+    ),
+    entry(
+        "internal",
+        Some("outcome_unknown"),
+        "kumobad lost track of the call partway, so it may or may not have taken effect, as when the sandbox's worker ends during a command.",
+        "the command may have run; check its effect before running it again",
     ),
     entry(
         "internal",
@@ -280,13 +305,16 @@ pub fn hint(failure: &Failure, context: &Context) -> Option<String> {
         || "shortly".to_string(),
         |seconds| format!("in {seconds} s"),
     );
-    let next = next.replace("<retry>", &retry).replace(
-        "<token>",
-        context
-            .token_source
-            .as_deref()
-            .unwrap_or("KUMOBA_TOKEN, KUMOBA_TOKEN_FILE or $KUMOBA_HOME/token"),
-    );
+    let next = next
+        .replace("<retry>", &retry)
+        .replace("<version>", VERSION)
+        .replace(
+            "<token>",
+            context
+                .token_source
+                .as_deref()
+                .unwrap_or("KUMOBA_TOKEN, KUMOBA_TOKEN_FILE or $KUMOBA_HOME/token"),
+        );
     let next = match context.id.as_deref() {
         Some(id) => next.replace("<id>", id),
         None => next,
@@ -298,7 +326,19 @@ pub fn hint(failure: &Failure, context: &Context) -> Option<String> {
 }
 
 pub fn plain(failure: &Failure, hint: Option<&str>) -> String {
-    let mut text = format!("kumoba: {} [{}]\n", failure.message, failure.code);
+    let mut lines = failure.message.split('\n');
+    let mut text = format!(
+        "kumoba: {} [{}]\n",
+        lines.next().unwrap_or_default(),
+        failure.code
+    );
+    for line in lines {
+        if !line.is_empty() {
+            text.push_str("  ");
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
     if let Some(hint) = hint {
         text.push_str(&format!("hint: {hint}\n"));
     }
@@ -327,7 +367,9 @@ pub fn help() -> String {
 On failure kumoba prints `kumoba: <message> [<code>]` on stderr, then `hint: <next step>`.\n\
 With --json anywhere before --, it prints one JSON object on stderr instead:\n  \
 {\"error\":{\"code\":\"...\",\"reason\":\"...\",\"message\":\"...\",\"hint\":\"...\",\"status\":404}}\n\
-reason is set when one code covers several cases, and status when kumobad answered.\n\n",
+reason is set when one code covers several cases, and status when kumobad answered.\n\
+A message of several lines, such as a boot failure quoting a log, keeps [<code>] on its\n\
+first line and indents the rest by two spaces.\n\n",
     );
     for entry in TABLE {
         let name = match entry.reason {
@@ -337,6 +379,7 @@ reason is set when one code covers several cases, and status when kumobad answer
         let next = entry
             .next
             .replace("<retry>", "after the Retry-After seconds")
+            .replace("<version>", "this CLI's version")
             .replace(
                 "<token>",
                 "KUMOBA_TOKEN, KUMOBA_TOKEN_FILE or $KUMOBA_HOME/token",

@@ -273,7 +273,8 @@ describe("kumoba CLI", () => {
       expect(readFileSync(file)).toEqual(Buffer.alloc(10, 1));
       fake.downloadCut = { bytes: 3, finish: "hang" };
       const missing = join(directory, "no-such-dir", "a.bin");
-      expect(await main(["read-file", sandbox.id, "path=/tmp/a.bin", "-o", missing], io())).toBe(1);
+      expect(await main(["read-file", sandbox.id, "path=/tmp/a.bin", "-o", missing], io())).toBe(2);
+      expect(err.join("")).toContain(`kumoba: cannot write ${missing}: `);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

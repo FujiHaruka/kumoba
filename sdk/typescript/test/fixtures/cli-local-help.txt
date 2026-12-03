@@ -22,4 +22,5 @@ command to run. With --json, an error is one JSON object on stderr instead: {"er
 {"code", "reason", "message", "hint", "status"}}. `kumoba help errors` lists every code.
 
 Exit status: the guest command's own for exec and run, 1 when kumobad rejects a request,
-2 for a usage error, 3 when kumobad cannot be reached.
+2 for a usage error, a bad connection setting or an -o FILE that cannot be written, 3 when
+kumobad cannot be reached, has no token yet, or is too old to describe its commands.

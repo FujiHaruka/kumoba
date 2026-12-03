@@ -126,7 +126,7 @@ export function resolveOptions(options: KumobaOptions): ResolvedOptions {
   if (!token)
     throw new KumobaError(
       `No kumobad token: pass { token }, set KUMOBA_TOKEN or KUMOBA_TOKEN_FILE, or start kumobad once so it writes ${tokenFile}`,
-      { code: "config_invalid" }
+      { code: "config_invalid", reason: "no_token" }
     );
   const publicUrl =
     options.publicUrl ?? (options.url === undefined ? env.KUMOBA_PUBLIC_URL : undefined);

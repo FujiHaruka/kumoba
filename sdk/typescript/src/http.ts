@@ -213,7 +213,7 @@ export class Http {
   readonly endpoint: Endpoint;
 
   constructor(
-    url: string,
+    private readonly url: string,
     private readonly token: string,
     private readonly tls: TlsOptions = {}
   ) {
@@ -277,7 +277,7 @@ export class Http {
   failure(cause: unknown, signal: AbortSignal | undefined, stage: "connect" | "lost" = "connect") {
     if (signal?.aborted) return abortedError(signal);
     if (cause instanceof KumobaError) return cause;
-    return wrapTransportError(cause, this.endpoint, stage);
+    return wrapTransportError(cause, this.url, stage);
   }
 
   async upgrade(
@@ -305,7 +305,7 @@ export class Http {
           reject
         );
       });
-      outgoing.on("error", (cause) => reject(wrapTransportError(cause, this.endpoint)));
+      outgoing.on("error", (cause) => reject(wrapTransportError(cause, this.url)));
       outgoing.end(payload);
     });
   }
@@ -377,13 +377,9 @@ function responseError(status: number, body: Buffer, headers: IncomingHttpHeader
 
 function wrapTransportError(
   cause: unknown,
-  endpoint: Endpoint,
+  where: string,
   stage: "connect" | "lost" = "connect"
 ): KumobaError {
-  const where =
-    "socketPath" in endpoint
-      ? endpoint.socketPath
-      : `${endpoint.secure ? "https://" : ""}${endpoint.host}:${String(endpoint.port)}`;
   const detail = (cause instanceof Error ? cause.message : String(cause)).trim();
   const lead = stage === "connect" ? "Cannot reach" : "Lost the connection to";
   return new KumobaError(`${lead} kumobad at ${where}: ${detail}`, {

@@ -4,15 +4,20 @@ On failure kumoba prints `kumoba: <message> [<code>]` on stderr, then `hint: <ne
 With --json anywhere before --, it prints one JSON object on stderr instead:
   {"error":{"code":"...","reason":"...","message":"...","hint":"...","status":404}}
 reason is set when one code covers several cases, and status when kumobad answered.
+A message of several lines, such as a boot failure quoting a log, keeps [<code>] on its
+first line and indents the rest by two spaces.
 
   usage
       The command line is wrong: an unknown command, argument or option, a missing argument, or a value of the wrong type.
       Next: `kumoba <command> --help` shows the arguments.
+  config_invalid (no_token)
+      kumoba has no token: KUMOBA_TOKEN is unset, and the token file is missing or empty, as before kumobad first ran.
+      Next: start kumobad once so it writes the token file, or set KUMOBA_TOKEN or KUMOBA_TOKEN_FILE.
   config_invalid
-      The connection settings are wrong: no token yet, a bad KUMOBA_URL, or a TLS file that cannot be read.
+      A connection setting is wrong: a bad KUMOBA_URL, http:// to another machine, a TLS variable without an https:// URL, or a TLS file that cannot be read.
       Next: fix the setting the message names; `kumoba help` lists the variables.
   unreachable
-      kumobad cannot be reached at KUMOBA_URL, or it closed the connection.
+      kumobad cannot be reached at KUMOBA_URL, or it closed the connection before it answered.
       Next: start it with `kumobad`, or point KUMOBA_URL at a running daemon.
   unauthorized
       kumobad refused the token.
@@ -38,12 +43,15 @@ reason is set when one code covers several cases, and status when kumobad answer
   conflict (busy)
       Another call holds the sandbox's disk, such as an export, a start or a stop.
       Next: retry shortly; `kumoba get <id>` shows activeOperations.
+  conflict (no_matching_host)
+      From a fleet: no available host that serves the image has every placement label the call asked for.
+      Next: change or drop --placement; `kumobad fleet list` on the fleet shows each host's labels.
   conflict
       The sandbox is in the wrong state for the call.
       Next: `kumoba get <id>` shows its state.
   draining
-      The host is draining: it creates no sandboxes, and with --strict starts none.
-      Next: use another host, or resume this one with `kumoba undrain`.
+      The host is draining: its operator stopped it from creating sandboxes, and with --strict from starting them.
+      Next: the host was drained on purpose; create the sandbox on another host, or wait or ask its operator.
   not_idle
       A stop with --if-idle-for-ms found the sandbox in use, so it kept running.
       Next: retry later, or `kumoba stop <id>` stops it anyway.
@@ -69,8 +77,11 @@ reason is set when one code covers several cases, and status when kumobad answer
       The request body is over its limit.
       Next: send a smaller body.
   forbidden
-      A preview token is invalid or expired.
-      Next: `kumoba expose <id>` makes a new link.
+      This host takes calls only from paired clients, and the connection presented no client certificate.
+      Next: set KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to a client certificate the host's client CA signed, as pairing with a code from `kumobad host pair-code` gives.
+  upgrade_required (daemon_too_old)
+      kumobad is older than this CLI: it does not describe its commands.
+      Next: upgrade kumobad to this CLI's version or later.
   upgrade_required
       This CLI and the daemon do not speak the same version of the call.
       Next: `kumoba version` shows both versions; upgrade the older one.
@@ -86,6 +97,9 @@ reason is set when one code covers several cases, and status when kumobad answer
   unavailable
       kumobad is shutting down.
       Next: retry once it is back; `kumobad` starts it.
+  internal (outcome_unknown)
+      kumobad lost track of the call partway, so it may or may not have taken effect, as when the sandbox's worker ends during a command.
+      Next: the command may have run; check its effect before running it again.
   internal
       kumobad failed.
       Next: retry; the daemon's log has the details.

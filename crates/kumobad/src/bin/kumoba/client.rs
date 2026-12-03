@@ -35,8 +35,15 @@ impl Failure {
         Self::new(2, "usage", message)
     }
 
-    pub fn config(exit: i32, message: impl Into<String>) -> Self {
-        Self::new(exit, "config_invalid", message)
+    pub fn config(message: impl Into<String>) -> Self {
+        Self::new(2, "config_invalid", message)
+    }
+
+    pub fn no_token(message: impl Into<String>) -> Self {
+        Self {
+            reason: Some("no_token".into()),
+            ..Self::new(3, "config_invalid", message)
+        }
     }
 
     pub fn unreachable(message: impl Into<String>) -> Self {
@@ -177,9 +184,11 @@ impl Connection {
             Some(token) if !token.is_empty() => (token, "KUMOBA_TOKEN".to_string()),
             _ => {
                 let token = std::fs::read_to_string(&token_file)
+                    .ok()
                     .map(|token| token.trim().to_string())
-                    .map_err(|_| {
-                        Failure::config(3, format!(
+                    .filter(|token| !token.is_empty())
+                    .ok_or_else(|| {
+                        Failure::no_token(format!(
                             "No kumobad token at {}: start kumobad once so it writes one, or set KUMOBA_TOKEN or KUMOBA_TOKEN_FILE",
                             token_file.display()
                         ))
@@ -201,10 +210,10 @@ impl Connection {
 
     fn closed(&self, error: &hyper::Error) -> Failure {
         if !matches!(self.endpoint, Endpoint::Tls { .. }) {
-            return Failure::failed(
-                "unreachable",
-                format!("kumobad closed the connection: {error}"),
-            );
+            return Failure::unreachable(format!(
+                "Cannot reach kumobad at {}: {error}",
+                self.display
+            ));
         }
         let mut reason = error.to_string();
         let mut source = std::error::Error::source(error);
@@ -350,10 +359,10 @@ fn read_pem<T>(
         return Ok(None);
     };
     read(&path).map(Some).map_err(|error| {
-        Failure::config(
-            2,
-            format!("cannot read {variable} {}: {error}", path.display()),
-        )
+        Failure::config(format!(
+            "cannot read {variable} {}: {error}",
+            path.display()
+        ))
     })
 }
 
@@ -370,12 +379,9 @@ fn endpoint(
     lookup: &impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<Endpoint, Failure> {
     let unknown = || {
-        Failure::config(
-            2,
-            format!(
-                "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got {url}"
-            ),
-        )
+        Failure::config(format!(
+            "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got {url}"
+        ))
     };
     let parsed = match url.strip_prefix("unix://") {
         Some(_) => None,
@@ -385,12 +391,9 @@ fn endpoint(
         return tls_endpoint(url, parsed, lookup);
     }
     if let Some(variable) = TLS_FILES.into_iter().find(|name| lookup(name).is_some()) {
-        return Err(Failure::config(
-            2,
-            format!(
-                "{variable} is set, but it applies only to an https:// KUMOBA_URL, and KUMOBA_URL is {url}: use https:// or unset {variable}"
-            ),
-        ));
+        return Err(Failure::config(format!(
+            "{variable} is set, but it applies only to an https:// KUMOBA_URL, and KUMOBA_URL is {url}: use https:// or unset {variable}"
+        )));
     }
     let Some(parsed) = parsed else {
         return Ok(Endpoint::Unix(PathBuf::from(&url["unix://".len()..])));
@@ -405,12 +408,9 @@ fn endpoint(
         url::Host::Ipv6(ip) => ip.is_loopback(),
     };
     if !loopback {
-        return Err(Failure::config(
-            2,
-            format!(
-                "KUMOBA_URL {url} would send the token unencrypted to another machine: use https://host:port (kumobad serves it with KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY), or http:// only to 127.0.0.1 or localhost"
-            ),
-        ));
+        return Err(Failure::config(format!(
+            "KUMOBA_URL {url} would send the token unencrypted to another machine: use https://host:port (kumobad serves it with KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY), or http:// only to 127.0.0.1 or localhost"
+        )));
     }
     Ok(Endpoint::Tcp(format!(
         "{host}:{}",
@@ -424,10 +424,9 @@ fn tls_endpoint(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<Endpoint, Failure> {
     let invalid = || {
-        Failure::config(
-            2,
-            format!("KUMOBA_URL {url} is not a valid https://host:port URL"),
-        )
+        Failure::config(format!(
+            "KUMOBA_URL {url} is not a valid https://host:port URL"
+        ))
     };
     let host = parsed.host().ok_or_else(invalid)?;
     let name = crate::dial::server_name(&host).ok_or_else(invalid)?;
@@ -437,10 +436,7 @@ fn tls_endpoint(
             let mut roots = RootCertStore::empty();
             let (added, _) = roots.add_parsable_certificates(certificates);
             if added == 0 {
-                return Err(Failure::config(
-                    2,
-                    "KUMOBA_CA_FILE holds no PEM certificate",
-                ));
+                return Err(Failure::config("KUMOBA_CA_FILE holds no PEM certificate"));
             }
             roots
         }
@@ -455,22 +451,18 @@ fn tls_endpoint(
         (None, None) => None,
         _ => {
             return Err(Failure::config(
-                2,
                 "set both KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to present a client certificate",
             ));
         }
     };
     let paired = identity.is_some();
-    let verifier = crate::dial::roots_verifier(roots).map_err(|error| Failure::config(2, error))?;
+    let verifier = crate::dial::roots_verifier(roots).map_err(Failure::config)?;
     let connector = crate::dial::connector(verifier, identity).map_err(|error| {
-        Failure::config(
-            2,
-            if paired {
-                format!("KUMOBA_CERT_FILE and KUMOBA_KEY_FILE do not form a usable pair: {error}")
-            } else {
-                error
-            },
-        )
+        Failure::config(if paired {
+            format!("KUMOBA_CERT_FILE and KUMOBA_KEY_FILE do not form a usable pair: {error}")
+        } else {
+            error
+        })
     })?;
     Ok(Endpoint::Tls {
         address,

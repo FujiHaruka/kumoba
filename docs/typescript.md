@@ -183,13 +183,13 @@ Failures throw `KumobaError` with a `code`, a `retryable` flag and an HTTP-style
 | `timeout` | The `timeoutMs` you passed ran out before the call finished. | `true` |
 | `unreachable` | kumobad could not be reached, or the connection broke before the reply was complete, for example because kumobad restarted. | `true` |
 | `protocol` | kumobad sent something the SDK does not understand, a download ended early, or a command's output ended without an exit status. | `true` when a download or a command's output ended early, otherwise `false` |
-| `daemon_error` | kumobad started the request but could not run the command, for example because the guest agent did not answer. | `false` |
+| `daemon_error` | kumobad started the request but could not run the command and named no code, as a kumobad from 0.14 or earlier does. A newer one sends the code, such as `guest_error`. | `false` |
 | `command_failed` | A shell helper such as `files.mkdir()`, `files.remove()` or a `desktop` method exited non-zero. For `mkdir` and `remove`, `result` holds the command's `RunResult`. | `false` |
 | `invalid_request` | The SDK refused the arguments before asking kumobad, such as an empty command. | `false` |
 
 Other codes, such as `not_found`, `capacity` or `guest_error`, are the daemon's own and come with its HTTP status (see the [HTTP API](/http-api)). An error reply without a code is `daemon_error`. Errors from the daemon are retryable when the status is 429 or 5xx.
 
-When one daemon code covers several cases, `reason` tells them apart: `not_started` or `busy` with `conflict`, `unknown_image` or `invalid_cursor` with `invalid_request`, and `sandbox_not_found` with `not_found`. It is `undefined` against a kumobad from 0.14 or earlier. `retryAfterSeconds` holds the daemon's `Retry-After`, as on a 429 `capacity`.
+When one daemon code covers several cases, `reason` tells them apart: `not_started`, `busy` or (from a fleet) `no_matching_host` with `conflict`, `unknown_image` or `invalid_cursor` with `invalid_request`, `sandbox_not_found` with `not_found`, and `outcome_unknown` with `internal`, when kumobad lost track of the call and it may or may not have taken effect. It is `undefined` against a kumobad from 0.14 or earlier. A missing token throws `config_invalid` with `reason` `no_token`. When `run()` fails before the command exits, the error carries the code and `reason` of the stream's `error` event, such as `guest_error`, or `conflict` with `not_started` for a sandbox stopped meanwhile; it is `daemon_error` against a kumobad from 0.14 or earlier, which sends no code there. `retryAfterSeconds` holds the daemon's `Retry-After`, as on a 429 `capacity`.
 
 A `run()` that fails with `unreachable` or `protocol` after kumobad accepted it may have started the command, so retry only commands that are safe to run twice. The same holds for `timeout`: kumobad may have done what the call asked, such as a desktop click, before the time ran out.
 

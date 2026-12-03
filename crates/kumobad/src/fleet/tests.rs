@@ -645,8 +645,8 @@ async fn placement_follows_labels_images_and_drains() {
         )
         .await;
     assert_eq!(
-        (status, body["error"].as_str()),
-        (409, Some("conflict")),
+        (status, body["error"].as_str(), body["reason"].as_str()),
+        (409, Some("conflict"), Some("no_matching_host")),
         "{body}"
     );
     let (status, _, body) = fleet

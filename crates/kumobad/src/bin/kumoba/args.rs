@@ -110,6 +110,62 @@ pub fn camel(name: &str) -> String {
     out
 }
 
+fn secret(name: &str) -> bool {
+    name == "secrets" || name.starts_with("secrets.")
+}
+
+fn shown(name: &str, value: &str) -> String {
+    if secret(name) {
+        format!("{name}=...")
+    } else {
+        format!("{name}={value}")
+    }
+}
+
+pub fn quote(token: &str) -> String {
+    let plain = !token.is_empty()
+        && token
+            .chars()
+            .all(|each| each.is_ascii_alphanumeric() || "_@%+=:,./-".contains(each));
+    if plain {
+        token.to_string()
+    } else {
+        format!("'{}'", token.replace('\'', "'\\''"))
+    }
+}
+
+fn masked(tokens: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut hide_next: Option<bool> = None;
+    for token in tokens {
+        if let Some(always) = hide_next.take()
+            && (always || token.contains("secrets"))
+        {
+            out.push("...".to_string());
+            continue;
+        }
+        let shape = match token.strip_prefix("--") {
+            Some(flag) => match flag.split_once('=') {
+                Some((key, value)) => format!("--{}", shown(key, value)),
+                None => {
+                    hide_next = if secret(flag) {
+                        Some(true)
+                    } else {
+                        (flag == "args").then_some(false)
+                    };
+                    token.clone()
+                }
+            },
+            None => match token.split_once('=') {
+                Some((key, value)) => shown(key, value),
+                None => token.clone(),
+            },
+        };
+        out.push(shape);
+    }
+    out
+}
+
 pub fn kebab(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
     for character in name.chars() {
@@ -237,6 +293,9 @@ fn coerce(schema: &Value, raw: &str, name: &str, current: Option<&Value>) -> Res
                 return serde_json::from_str(&raw).map_err(|error| format!("{name}: {error}"));
             }
             let Some((key, value)) = raw.split_once('=') else {
+                if secret(name) {
+                    return Err(format!("{name} takes JSON or key=value pairs"));
+                }
                 return Err(format!("{name} takes JSON or key=value pairs, got {raw}"));
             };
             let mut map = match current {
@@ -360,17 +419,42 @@ impl<'a> Command<'a> {
             .map(|name| format!("did you mean `{}`?", shape(name)))
     }
 
-    fn extra_positional(&self, token: &str, positional: &[&str], parsed: &Parsed) -> Mistake {
+    fn extra_positional(
+        &self,
+        tokens: &[String],
+        at: usize,
+        positional: &[&str],
+        parsed: &Parsed,
+    ) -> Mistake {
+        let token = &tokens[at];
         let command = self.spec["name"].as_str().unwrap_or("");
+        let rest = self.spec["rest"].as_str();
+        let trailing = rest
+            .filter(|_| !tokens.iter().any(|each| each == "--"))
+            .map(|_| {
+                let mut line = vec!["kumoba".to_string(), command.to_string()];
+                line.extend(masked(&tokens[..at]));
+                line.push("--".into());
+                line.extend(tokens[at..].iter().cloned());
+                let line: Vec<String> = line.iter().map(|each| quote(each)).collect();
+                format!("did you mean `{}`?", line.join(" "))
+            });
         if !positional.is_empty() {
             let takes: Vec<String> = positional.iter().map(|name| format!("<{name}>")).collect();
-            return format!(
-                "unexpected argument {token}: {command} takes only {}",
-                takes.join(" ")
-            )
-            .into();
+            return Mistake {
+                message: format!(
+                    "unexpected argument {token}: {command} takes only {}",
+                    takes.join(" ")
+                ),
+                suggestion: trailing,
+            };
         }
-        let rest = self.spec["rest"].as_str();
+        if trailing.is_some() {
+            return Mistake {
+                message: format!("{command} takes no positional value, got {token}"),
+                suggestion: trailing,
+            };
+        }
         let guess = self.schema["required"]
             .as_array()
             .into_iter()
@@ -383,7 +467,7 @@ impl<'a> Command<'a> {
             });
         Mistake {
             message: format!("{command} takes no positional value, got {token}"),
-            suggestion: guess.map(|name| format!("did you mean `{}={token}`?", kebab(name))),
+            suggestion: guess.map(|name| format!("did you mean `{}`?", shown(&kebab(name), token))),
         }
     }
 
@@ -442,6 +526,10 @@ impl<'a> Command<'a> {
                 }
                 _ => {}
             }
+            if let Some(file) = token.strip_prefix("--output=") {
+                parsed.output = Some(file.to_string());
+                continue;
+            }
             if let Some(flag) = token.strip_prefix("--") {
                 let (key, inline) = match flag.split_once('=') {
                     Some((key, value)) => (key, Some(value.to_string())),
@@ -487,10 +575,10 @@ impl<'a> Command<'a> {
                 {
                     return Err(Mistake {
                         message: format!("unknown argument {key}"),
-                        suggestion: self.unknown_key(key, |name| format!("{name}={value}")),
+                        suggestion: self.unknown_key(key, |name| shown(name, value)),
                     });
                 }
-                return Err(self.extra_positional(token, &positional, &parsed));
+                return Err(self.extra_positional(tokens, index - 1, &positional, &parsed));
             };
             next_positional += 1;
             self.set(&mut parsed, &[(*name).to_string()], token)?;
@@ -688,6 +776,42 @@ mod tests {
             mistake.suggestion.as_deref(),
             Some("did you mean `--timeout-ms`?")
         );
+    }
+
+    #[test]
+    fn a_stray_program_suggests_dash_dash_without_echoing_secrets() {
+        let spec = json!({
+            "name": "run",
+            "positional": [],
+            "rest": "argv",
+            "in": {"argv": "body", "secrets": "body", "env": "body"},
+            "inputSchema": {"type": "object", "required": ["argv"], "properties": {
+                "argv": {"type": "array", "items": {"type": "string"}},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                "secrets": {"type": "array", "items": {"type": "object"}}
+            }}
+        });
+        let tokens: Vec<String> = [
+            "--secrets",
+            r#"[{"value":"s3cret"}]"#,
+            "env=A=1",
+            "--output=out",
+            "echo",
+            "it's",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let mistake = Command::new(&spec).parse(&tokens).err().unwrap_or_default();
+        assert_eq!(mistake.message, "run takes no positional value, got echo");
+        assert_eq!(
+            mistake.suggestion.as_deref(),
+            Some(
+                "did you mean `kumoba run --secrets ... env=A=1 --output=out -- echo 'it'\\''s'`?"
+            )
+        );
+        let parsed = parse(&["sbx-1", "--output=x.bin", "--", "ls"]).unwrap();
+        assert_eq!(parsed.output.as_deref(), Some("x.bin"));
     }
 
     #[test]

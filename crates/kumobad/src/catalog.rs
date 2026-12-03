@@ -675,9 +675,8 @@ mod tests {
             text.push('\n');
             std::fs::write(&path, text).unwrap();
         }
-        let Ok(fixture) = std::fs::read_to_string(&path) else {
-            return;
-        };
+        let fixture = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
         let fixture: Value = serde_json::from_str(&fixture).unwrap();
         assert_eq!(
             fixture, current,

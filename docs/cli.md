@@ -96,9 +96,9 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 | --- | --- |
 | The guest's own | `run` and `exec` exit with the command's exit code, 124 when it timed out; `shell` with the shell's |
 | 0 | Success |
-| 1 | The daemon rejected the request: unknown sandbox, bad state, invalid value |
-| 2 | Usage error: unknown command or option, missing argument, wrong type |
-| 3 | The daemon cannot be reached, has no token yet, or is too old to describe its commands |
+| 1 | The daemon rejected the request: unknown sandbox, bad state, invalid value. Also `--open` when the browser opener cannot start |
+| 2 | Usage error: unknown command or option, missing argument, wrong type. Also a bad connection setting (`KUMOBA_URL`, a TLS variable or file), and an `-o FILE` that cannot be written |
+| 3 | The daemon cannot be reached or closed the connection before it answered, there is no token yet, or the daemon is too old to describe its commands |
 
 ## Errors
 
@@ -110,6 +110,8 @@ kumoba: sandbox sbx-1 is not started [conflict]
 hint: start it with `kumoba start sbx-1`
 ```
 
+A message of several lines, such as a boot failure that quotes the worker's log, keeps `[<code>]` on its first line and indents the rest by two spaces, so the `hint:` line is always the last unindented one.
+
 With `--json` anywhere before `--`, the error is one JSON object on stderr instead, so a script or an agent can branch on `code` and `reason` and run the hint. `reason` is there when one code covers several cases, and `status` when kumobad answered; fields without a value are left out:
 
 ```
@@ -117,15 +119,16 @@ $ kumoba get sbx-404 --json
 {"error":{"code":"not_found","reason":"sandbox_not_found","message":"sandbox sbx-404 not found","hint":"`kumoba list` shows the sandboxes on this daemon","status":404}}
 ```
 
-An unknown command or argument names the closest match: `kumoba sandbox list` suggests `kumoba list`, `memory=2048` suggests `memory-mib=2048`, and `kumoba create default` suggests `image=default`. `--json`, `-q`, `-o FILE` and `--open` work before the command name too.
+An unknown command or argument names the closest match: `kumoba sandbox list` suggests `kumoba list`, `memory=2048` suggests `memory-mib=2048`, and `kumoba create default` suggests `image=default`. A program given to `exec` or `run` without `--`, as in `kumoba exec sbx-1 ls -la`, suggests `kumoba exec sbx-1 -- ls -la`. A suggestion never repeats a value meant for `secrets`; it shows `secrets=...` instead. `--json`, `-q`, `-o FILE` (or `--output=FILE`) and `--open` work before the command name too.
 
 `kumoba help errors` prints this table offline, for the installed version:
 
 | Code (reason) | Meaning | Next |
 | --- | --- | --- |
 | `usage` | The command line is wrong: an unknown command, argument or option, a missing argument, or a value of the wrong type | `kumoba <command> --help` shows the arguments |
-| `config_invalid` | The connection settings are wrong: no token yet, a bad `KUMOBA_URL`, or a TLS file that cannot be read | Fix the setting the message names; `kumoba help` lists the variables |
-| `unreachable` | kumobad cannot be reached at `KUMOBA_URL`, or it closed the connection | Start it with `kumobad`, or point `KUMOBA_URL` at a running daemon |
+| `config_invalid` (`no_token`) | kumoba has no token: `KUMOBA_TOKEN` is unset, and the token file is missing or empty, as before kumobad first ran. Exits 3 | Start kumobad once so it writes the token file, or set `KUMOBA_TOKEN` or `KUMOBA_TOKEN_FILE` |
+| `config_invalid` | A connection setting is wrong: a bad `KUMOBA_URL`, `http://` to another machine, a TLS variable without an `https://` URL, or a TLS file that cannot be read. Exits 2 | Fix the setting the message names; `kumoba help` lists the variables |
+| `unreachable` | kumobad cannot be reached at `KUMOBA_URL`, or it closed the connection before it answered | Start it with `kumobad`, or point `KUMOBA_URL` at a running daemon |
 | `unauthorized` | kumobad refused the token | The hint names where the token came from (`KUMOBA_TOKEN`, `KUMOBA_TOKEN_FILE` or `$KUMOBA_HOME/token`); it must match the daemon's token file |
 | `not_found` (`sandbox_not_found`) | No sandbox has that id on this daemon | `kumoba list` shows the sandboxes on this daemon |
 | `not_found` | No such sandbox or route. A daemon older than this CLI may not have the route | `kumoba list` shows the sandboxes; `kumoba version` shows both versions |
@@ -134,8 +137,9 @@ An unknown command or argument names the closest match: `kumoba sandbox list` su
 | `invalid_request` | The daemon refused a value; the message names it | `kumoba <command> --help` shows the arguments |
 | `conflict` (`not_started`) | The sandbox is stopped, and the call needs it started | `kumoba start <id>` |
 | `conflict` (`busy`) | Another call holds the sandbox's disk, such as an export, a start or a stop | Retry shortly; `kumoba get <id>` shows `activeOperations` |
+| `conflict` (`no_matching_host`) | From a fleet: no available host that serves the image has every placement label the call asked for | Change or drop `--placement`; `kumobad fleet list` on the fleet shows each host's labels |
 | `conflict` | The sandbox is in the wrong state for the call | `kumoba get <id>` shows its state |
-| `draining` | The host is draining: it creates no sandboxes, and with `--strict` starts none | Use another host, or resume this one with `kumoba undrain` |
+| `draining` | The host is draining: its operator stopped it from creating sandboxes, and with `--strict` from starting them | The host was drained on purpose; create the sandbox on another host, or wait or ask its operator |
 | `not_idle` | A stop with `--if-idle-for-ms` found the sandbox in use, so it kept running | Retry later, or `kumoba stop <id>` stops it anyway |
 | `capacity` | Every running slot is in use | Retry after the `Retry-After` seconds, or `kumoba capacity` shows the slots in use |
 | `exceeds_host_memory` | The sandbox asks for more memory than the host's whole memory budget | Ask for less with `--memory-mib`; `kumoba capacity` shows the budget |
@@ -144,18 +148,20 @@ An unknown command or argument names the closest match: `kumoba sandbox list` su
 | `command_failed` | The command could not run in the sandbox | `kumoba get <id>` shows whether the sandbox is still started |
 | `request_timeout` | The request body did not arrive in time | Retry |
 | `request_too_large` | The request body is over its limit | Send a smaller body |
-| `forbidden` | A preview token is invalid or expired | `kumoba expose <id>` makes a new link |
+| `forbidden` | This host takes calls only from paired clients, and the connection presented no client certificate | Set `KUMOBA_CERT_FILE` and `KUMOBA_KEY_FILE` to a client certificate the host's client CA signed, as pairing with a code from `kumobad host pair-code` gives |
+| `upgrade_required` (`daemon_too_old`) | kumobad is older than this CLI: it does not describe its commands. Exits 3 | Upgrade kumobad to this CLI's version or later |
 | `upgrade_required` | This CLI and the daemon do not speak the same version of the call | `kumoba version` shows both versions; upgrade the older one |
 | `bad_gateway` | The app or live view in the sandbox could not be reached | Retry once the app in the sandbox answers |
 | `gateway_timeout` | The app in the sandbox sent no response in time | Retry once the app in the sandbox answers |
 | `host_unavailable` | From a fleet: the sandbox's host, or every host that could take it, is unavailable | Retry later |
 | `unavailable` | kumobad is shutting down | Retry once it is back; `kumobad` starts it |
+| `internal` (`outcome_unknown`) | kumobad lost track of the call partway, so it may or may not have taken effect, as when the sandbox's worker ends during a command | The command may have run; check its effect before running it again |
 | `internal` | kumobad failed | Retry; the daemon's log has the details |
 | `protocol` | The daemon's reply was cut short or could not be read | Retry; `kumoba version` shows whether this CLI and the daemon differ |
 | `daemon_error` | The daemon answered with an error that has no code | `kumoba version` shows whether this CLI and the daemon differ |
 | `no_preview_url` | `--open` got no browser link, since the daemon has no preview listener | Start kumobad with `KUMOBAD_PREVIEW_LISTEN` or `KUMOBAD_PREVIEW_URL` set |
 | `open_failed` | The CLI could not start the browser opener (`open` or `xdg-open`) | Open the `url` in the printed JSON yourself |
-| `cli_error` | The CLI itself failed, such as writing `-o FILE` | The message says what failed |
+| `cli_error` | The CLI itself failed, such as writing `-o FILE` (exits 2) | The message says what failed |
 
 A daemon older than this CLI sends no `reason`, so its errors get the hint of the code alone. The daemon's HTTP error codes are listed in the [HTTP API](/http-api).
 

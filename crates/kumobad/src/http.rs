@@ -61,6 +61,14 @@ pub(crate) fn error_response(error: ApiError) -> Response<Body> {
     response
 }
 
+fn error_event(error: &ApiError) -> Value {
+    let mut event = json!({"type": "error", "error": error.code(), "message": error.to_string()});
+    if let Some(reason) = error.reason() {
+        event["reason"] = reason.into();
+    }
+    event
+}
+
 fn stream_response(content_type: &str, receiver: mpsc::Receiver<Bytes>) -> Response<Body> {
     let stream =
         ReceiverStream::new(receiver).map(|bytes| Ok::<_, std::io::Error>(Frame::data(bytes)));
@@ -1305,10 +1313,7 @@ async fn exec(
                     json!({"type": "exit", "exitCode": null, "timedOut": true})
                 }
             },
-            Err(error) => {
-                let error = ApiError::Sandbox(error);
-                json!({"type": "error", "error": error.code(), "message": error.to_string()})
-            }
+            Err(error) => error_event(&ApiError::Sandbox(error)),
         });
         if ephemeral && let Err(error) = service.delete(&id).await {
             crate::service::log("run_delete_failed", &id, Some(error));
@@ -2551,6 +2556,27 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn an_exec_error_event_carries_the_reason_behind_its_code() {
+        use crate::service::ApiError;
+        use serde_json::json;
+        let stopped = super::error_event(&ApiError::Sandbox(kumoba::Error::NotRunning));
+        assert_eq!(
+            (&stopped["type"], &stopped["error"], &stopped["reason"]),
+            (&json!("error"), &json!("conflict"), &json!("not_started"))
+        );
+        let lost = super::error_event(&ApiError::Sandbox(kumoba::Error::OutcomeUnknown(
+            "worker exited during execution".into(),
+        )));
+        assert_eq!(
+            (&lost["error"], &lost["reason"]),
+            (&json!("internal"), &json!("outcome_unknown"))
+        );
+        let guest = super::error_event(&ApiError::Sandbox(kumoba::Error::Guest("no".into())));
+        assert_eq!(guest["error"], "guest_error");
+        assert!(guest.get("reason").is_none(), "{guest}");
     }
 
     #[tokio::test]

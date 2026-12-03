@@ -49,6 +49,42 @@ export class UsageError extends Error {
   }
 }
 
+const secret = (name: string): boolean => name === "secrets" || name.startsWith("secrets.");
+
+const shown = (name: string, value: string): string =>
+  secret(name) ? `${name}=...` : `${name}=${value}`;
+
+export function quote(token: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(token)) return token;
+  return `'${token.replaceAll("'", "'\\''")}'`;
+}
+
+function masked(tokens: readonly string[]): string[] {
+  const out: string[] = [];
+  let hideNext: boolean | undefined;
+  for (const token of tokens) {
+    const always = hideNext;
+    hideNext = undefined;
+    if (always !== undefined && (always || token.includes("secrets"))) {
+      out.push("...");
+      continue;
+    }
+    if (token.startsWith("--")) {
+      const flag = token.slice(2);
+      const eq = flag.indexOf("=");
+      if (eq >= 0) out.push(`--${shown(flag.slice(0, eq), flag.slice(eq + 1))}`);
+      else {
+        hideNext = secret(flag) ? true : flag === "args" ? false : undefined;
+        out.push(token);
+      }
+      continue;
+    }
+    const eq = token.indexOf("=");
+    out.push(eq >= 0 ? shown(token.slice(0, eq), token.slice(eq + 1)) : token);
+  }
+  return out;
+}
+
 export const camel = (name: string): string =>
   name.replace(/-([a-z0-9])/g, (_, letter: string) => letter.toUpperCase());
 
@@ -133,7 +169,13 @@ function coerce(
   const kind = primary(schema);
   if (kind === "object" && !raw.startsWith("@") && !raw.trimStart().startsWith("{")) {
     const split = raw.indexOf("=");
-    if (split < 0) throw new UsageError(`${name} takes JSON or key=value pairs, got ${raw}`);
+    if (split < 0) {
+      throw new UsageError(
+        secret(name)
+          ? `${name} takes JSON or key=value pairs`
+          : `${name} takes JSON or key=value pairs, got ${raw}`
+      );
+    }
     const base = current && typeof current === "object" ? (current as Record<string, unknown>) : {};
     return {
       ...base,
@@ -216,10 +258,26 @@ function unknownKey(spec: CommandSpec, key: string, shape: (name: string) => str
   return name === undefined ? undefined : `did you mean \`${shape(name)}\`?`;
 }
 
-function extraPositional(spec: CommandSpec, token: string, parsed: Parsed): UsageError {
+function extraPositional(
+  spec: CommandSpec,
+  tokens: readonly string[],
+  at: number,
+  parsed: Parsed
+): UsageError {
+  const token = tokens[at] as string;
+  const trailing =
+    spec.rest && !tokens.includes("--")
+      ? `did you mean \`${["kumoba", spec.name, ...masked(tokens.slice(0, at)), "--", ...tokens.slice(at)].map(quote).join(" ")}\`?`
+      : undefined;
   if (spec.positional.length > 0) {
     const takes = spec.positional.map((name) => `<${name}>`).join(" ");
-    return new UsageError(`unexpected argument ${token}: ${spec.name} takes only ${takes}`);
+    return new UsageError(
+      `unexpected argument ${token}: ${spec.name} takes only ${takes}`,
+      trailing
+    );
+  }
+  if (trailing !== undefined) {
+    return new UsageError(`${spec.name} takes no positional value, got ${token}`, trailing);
   }
   const bytes = bytesField(spec);
   const guess = (spec.inputSchema.required ?? []).find(
@@ -227,7 +285,7 @@ function extraPositional(spec: CommandSpec, token: string, parsed: Parsed): Usag
   );
   return new UsageError(
     `${spec.name} takes no positional value, got ${token}`,
-    guess === undefined ? undefined : `did you mean \`${kebab(guess)}=${token}\`?`
+    guess === undefined ? undefined : `did you mean \`${shown(kebab(guess), token)}\`?`
   );
 }
 
@@ -268,6 +326,7 @@ export function parseArgs(
     else if (token === "--json") parsed.json = true;
     else if (token === "--open") parsed.open = true;
     else if (token === "--output" || token === "-o") parsed.output = next();
+    else if (token.startsWith("--output=")) parsed.output = token.slice("--output=".length);
     else if (token === "--args") {
       const object = parseJson(readSource(next(), stdin).toString("utf8"), "--args");
       if (!object || typeof object !== "object" || Array.isArray(object)) {
@@ -307,10 +366,10 @@ export function parseArgs(
             const value = token.slice(eq + 1);
             throw new UsageError(
               `unknown argument ${key}`,
-              unknownKey(spec, key, (known) => `${known}=${value}`)
+              unknownKey(spec, key, (known) => shown(known, value))
             );
           }
-          throw extraPositional(spec, token, parsed);
+          throw extraPositional(spec, tokens, index, parsed);
         }
         positional += 1;
         set([name], token);

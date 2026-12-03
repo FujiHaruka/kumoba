@@ -25,7 +25,10 @@
       "args": ["get", "sbx-404"],
       "response": {
         "status": 404,
-        "body": { "error": "not_found", "message": "sandbox not found" }
+        "body": {
+          "error": "not_found",
+          "message": "sandbox not found"
+        }
       },
       "exit": 1,
       "error": {
@@ -139,8 +142,13 @@
       "args": ["create", "image=default", "--start"],
       "response": {
         "status": 429,
-        "headers": { "retry-after": "5" },
-        "body": { "error": "capacity", "message": "running sandbox capacity exhausted" }
+        "headers": {
+          "retry-after": "5"
+        },
+        "body": {
+          "error": "capacity",
+          "message": "running sandbox capacity exhausted"
+        }
       },
       "exit": 1,
       "error": {
@@ -262,10 +270,308 @@
       "name": "an unreachable daemon says how to start one",
       "args": ["list"],
       "unreachable": true,
+      "messagePrefix": "Cannot reach kumobad at unix:///nonexistent/kumobad.sock: ",
       "exit": 3,
       "error": {
         "code": "unreachable",
         "hint": "start it with `kumobad`, or point KUMOBA_URL at a running daemon"
+      }
+    },
+    {
+      "name": "help with a flag before the topic still suggests the second word",
+      "args": ["help", "-q", "sandbox", "list"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown command sandbox",
+        "hint": "did you mean `kumoba list`? `kumoba help` lists commands"
+      }
+    },
+    {
+      "name": "an -o file before the command is not taken for the next word",
+      "args": ["-o", "out.bin", "sandbox", "list"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown command sandbox",
+        "hint": "did you mean `kumoba list`? `kumoba help` lists commands"
+      }
+    },
+    {
+      "name": "a stray positional before the program suggests --",
+      "args": ["exec", "sbx-1", "ls", "-la"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unexpected argument ls: exec takes only <id>",
+        "hint": "did you mean `kumoba exec sbx-1 -- ls -la`? `kumoba exec --help` shows the arguments"
+      },
+      "jsonHint": "did you mean `kumoba exec --json sbx-1 -- ls -la`? `kumoba exec --help` shows the arguments"
+    },
+    {
+      "name": "a run without -- suggests it",
+      "args": ["run", "python3", "-c", "print(1)"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "run takes no positional value, got python3",
+        "hint": "did you mean `kumoba run -- python3 -c 'print(1)'`? `kumoba run --help` shows the arguments"
+      },
+      "jsonHint": "did you mean `kumoba run --json -- python3 -c 'print(1)'`? `kumoba run --help` shows the arguments"
+    },
+    {
+      "name": "the -- suggestion never echoes secrets",
+      "args": ["exec", "sbx-1", "--args", "{\"secrets\":[{\"value\":\"s3cret\"}]}", "ls"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unexpected argument ls: exec takes only <id>",
+        "hint": "did you mean `kumoba exec sbx-1 --args ... -- ls`? `kumoba exec --help` shows the arguments"
+      },
+      "jsonHint": "did you mean `kumoba exec --json sbx-1 --args ... -- ls`? `kumoba exec --help` shows the arguments"
+    },
+    {
+      "name": "a suggestion for the secrets field never echoes the value",
+      "args": ["set-secrets", "sbx-1", "secret=[{\"value\":\"s3cret\"}]"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown argument secret",
+        "hint": "did you mean `secrets=...`? `kumoba set-secrets --help` shows the arguments"
+      }
+    },
+    {
+      "name": "a bad KUMOBA_URL is a config error, exit 2",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "ftp://x"
+      },
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_URL must be unix:///path/to/kumobad.sock, http://127.0.0.1:port or https://host:port, got ftp://x",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "plain http to another machine is a config error, exit 2",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "http://192.168.1.20:7788"
+      },
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_URL http://192.168.1.20:7788 would send the token unencrypted to another machine: use https://host:port (kumobad serves it with KUMOBAD_TLS_CERT and KUMOBAD_TLS_KEY), or http:// only to 127.0.0.1 or localhost",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "a TLS variable without an https URL is a config error, exit 2",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "unix:///nonexistent/kumobad.sock",
+        "KUMOBA_CA_FILE": "/nonexistent/ca.pem"
+      },
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "message": "KUMOBA_CA_FILE is set, but it applies only to an https:// KUMOBA_URL, and KUMOBA_URL is unix:///nonexistent/kumobad.sock: use https:// or unset KUMOBA_CA_FILE",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "an unreadable TLS file is a config error, exit 2",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_URL": "https://localhost:7788",
+        "KUMOBA_CA_FILE": "/nonexistent/ca.pem"
+      },
+      "messagePrefix": "cannot read KUMOBA_CA_FILE /nonexistent/ca.pem: I/O error: ",
+      "exit": 2,
+      "error": {
+        "code": "config_invalid",
+        "hint": "fix the setting the message names; `kumoba help` lists the variables"
+      }
+    },
+    {
+      "name": "no token yet is exit 3 with reason no_token",
+      "args": ["list"],
+      "env": {
+        "KUMOBA_TOKEN": null,
+        "KUMOBA_HOME": "/nonexistent",
+        "KUMOBA_TOKEN_FILE": "/nonexistent/token"
+      },
+      "exit": 3,
+      "error": {
+        "code": "config_invalid",
+        "reason": "no_token",
+        "message": "No kumobad token at /nonexistent/token: start kumobad once so it writes one, or set KUMOBA_TOKEN or KUMOBA_TOKEN_FILE",
+        "hint": "start kumobad once so it writes the token file, or set KUMOBA_TOKEN or KUMOBA_TOKEN_FILE"
+      }
+    },
+    {
+      "name": "a daemon that hangs up is unreachable, exit 3",
+      "args": ["list"],
+      "hangup": true,
+      "messagePrefix": "Cannot reach kumobad at http://127.0.0.1:",
+      "exit": 3,
+      "error": {
+        "code": "unreachable",
+        "hint": "start it with `kumobad`, or point KUMOBA_URL at a running daemon"
+      }
+    },
+    {
+      "name": "a daemon without a catalog says which version to upgrade it to",
+      "args": ["list"],
+      "catalog": false,
+      "response": {
+        "status": 404,
+        "body": {
+          "error": "not_found",
+          "message": "route not found"
+        }
+      },
+      "messagePrefix": "kumobad at http://127.0.0.1:",
+      "exit": 3,
+      "error": {
+        "code": "upgrade_required",
+        "reason": "daemon_too_old",
+        "hint": "upgrade kumobad to <version> or later"
+      }
+    },
+    {
+      "name": "an -o file that cannot be written is exit 2",
+      "args": ["read-file", "sbx-1", "--path", "/etc/hosts", "-o", "/nonexistent/dir/out"],
+      "response": {
+        "status": 200,
+        "body": "bytes"
+      },
+      "messagePrefix": "cannot write /nonexistent/dir/out: ",
+      "exit": 2,
+      "error": {
+        "code": "cli_error",
+        "hint": "the message says what failed"
+      }
+    },
+    {
+      "name": "--output=FILE works before the command",
+      "args": ["--output=/nonexistent/dir/out", "read-file", "sbx-1", "--path", "/etc/hosts"],
+      "response": {
+        "status": 200,
+        "body": "bytes"
+      },
+      "messagePrefix": "cannot write /nonexistent/dir/out: ",
+      "exit": 2,
+      "error": {
+        "code": "cli_error",
+        "hint": "the message says what failed"
+      }
+    },
+    {
+      "name": "a sandbox stopped mid-exec gets the not_started hint from the stream",
+      "args": ["exec", "sbx-1", "--", "sleep", "9"],
+      "response": {
+        "status": 200,
+        "body": "{\"type\":\"error\",\"error\":\"conflict\",\"reason\":\"not_started\",\"message\":\"sandbox is not running\"}\n"
+      },
+      "exit": 1,
+      "error": {
+        "code": "conflict",
+        "reason": "not_started",
+        "message": "sandbox is not running",
+        "hint": "start it with `kumoba start sbx-1`"
+      }
+    },
+    {
+      "name": "a command whose outcome is unknown is not to be retried blindly",
+      "args": ["exec", "sbx-1", "--", "make", "deploy"],
+      "response": {
+        "status": 200,
+        "body": "{\"type\":\"error\",\"error\":\"internal\",\"reason\":\"outcome_unknown\",\"message\":\"worker exited during execution\"}\n"
+      },
+      "exit": 1,
+      "error": {
+        "code": "internal",
+        "reason": "outcome_unknown",
+        "message": "worker exited during execution",
+        "hint": "the command may have run; check its effect before running it again"
+      }
+    },
+    {
+      "name": "a host that takes only paired clients says how to present a certificate",
+      "args": ["list"],
+      "catalog": false,
+      "response": {
+        "status": 403,
+        "body": {
+          "error": "forbidden",
+          "message": "this connection has no client certificate, so it may only call POST /v1/pair"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "forbidden",
+        "message": "this connection has no client certificate, so it may only call POST /v1/pair",
+        "hint": "set KUMOBA_CERT_FILE and KUMOBA_KEY_FILE to a client certificate the host's client CA signed, as pairing with a code from `kumobad host pair-code` gives",
+        "status": 403
+      }
+    },
+    {
+      "name": "a draining host is not undrained by the hint",
+      "args": ["create", "image=default"],
+      "response": {
+        "status": 409,
+        "body": {
+          "error": "draining",
+          "message": "kumobad is draining and creates no sandboxes"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "draining",
+        "message": "kumobad is draining and creates no sandboxes",
+        "hint": "the host was drained on purpose; create the sandbox on another host, or wait or ask its operator",
+        "status": 409
+      }
+    },
+    {
+      "name": "a fleet with no host matching the placement points at the labels",
+      "args": ["create", "image=default", "--placement", "zone=c"],
+      "response": {
+        "status": 409,
+        "body": {
+          "error": "conflict",
+          "reason": "no_matching_host",
+          "message": "no available host serving the image matches placement {\"zone\": \"c\"}"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "conflict",
+        "reason": "no_matching_host",
+        "message": "no available host serving the image matches placement {\"zone\": \"c\"}",
+        "hint": "change or drop --placement; `kumobad fleet list` on the fleet shows each host's labels",
+        "status": 409
+      }
+    },
+    {
+      "name": "a message of several lines keeps the code on its first line and indents the rest",
+      "args": ["start", "sbx-1"],
+      "response": {
+        "status": 500,
+        "body": {
+          "error": "internal",
+          "message": "worker exited with exit code 125; the last lines of its log:\nkumoba-worker: the hypervisor refused\n\nlibkrun: no KVM"
+        }
+      },
+      "stderr": "kumoba: worker exited with exit code 125; the last lines of its log: [internal]\n  kumoba-worker: the hypervisor refused\n\n  libkrun: no KVM\nhint: retry; the daemon's log has the details\n",
+      "exit": 1,
+      "error": {
+        "code": "internal",
+        "message": "worker exited with exit code 125; the last lines of its log:\nkumoba-worker: the hypervisor refused\n\nlibkrun: no KVM",
+        "hint": "retry; the daemon's log has the details",
+        "status": 500
       }
     }
   ]

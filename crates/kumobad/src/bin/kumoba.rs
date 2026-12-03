@@ -59,7 +59,8 @@ command to run. With --json, an error is one JSON object on stderr instead: {\"e
 {\"code\", \"reason\", \"message\", \"hint\", \"status\"}}. `kumoba help errors` lists every code.
 
 Exit status: the guest command's own for exec and run, 1 when kumobad rejects a request,
-2 for a usage error, 3 when kumobad cannot be reached.";
+2 for a usage error, a bad connection setting or an -o FILE that cannot be written, 3 when
+kumobad cannot be reached, has no token yet, or is too old to describe its commands.";
 
 fn main() {
     let tokens: Vec<String> = std::env::args().skip(1).collect();
@@ -108,6 +109,10 @@ fn hoist(tokens: Vec<String>) -> Vec<String> {
                 globals.extend_from_slice(&tokens[index..index + 2]);
                 index += 2;
             }
+            token if token.starts_with("--output=") => {
+                globals.push(tokens[index].clone());
+                index += 1;
+            }
             _ => break,
         }
     }
@@ -126,14 +131,17 @@ fn hoist(tokens: Vec<String>) -> Vec<String> {
 async fn catalog(connection: &Connection) -> Result<Value, Failure> {
     let response = match connection.send("GET", "/v1/commands", None).await {
         Err(failure) if failure.status == Some(404) => {
-            return Err(Failure::new(
-                3,
-                "upgrade_required",
-                format!(
-                    "kumobad at {} does not describe its commands; upgrade it to {VERSION} or later",
-                    connection.display
-                ),
-            ));
+            return Err(Failure {
+                reason: Some("daemon_too_old".into()),
+                ..Failure::new(
+                    3,
+                    "upgrade_required",
+                    format!(
+                        "kumobad at {} does not describe its commands; upgrade it to {VERSION} or later",
+                        connection.display
+                    ),
+                )
+            });
         }
         other => other?,
     };
@@ -171,6 +179,22 @@ fn unknown_command(catalog: &Value, name: &str, next: Option<&str>) -> Failure {
         .suggest(guess.map(|guess| format!("did you mean `kumoba {guess}`?")))
 }
 
+fn words(tokens: &[String]) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut index = 1;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        index += 1;
+        match token {
+            "--" => break,
+            "-o" | "--output" => index += 1,
+            _ if token.starts_with('-') => {}
+            _ => words.push(token),
+        }
+    }
+    words
+}
+
 async fn run(
     tokens: Vec<String>,
     context: &mut Context,
@@ -178,11 +202,8 @@ async fn run(
 ) -> Result<i32, Failure> {
     let tokens = hoist(tokens);
     let first = tokens.first().map(String::as_str);
-    let topic = tokens
-        .iter()
-        .skip(1)
-        .find(|token| !token.starts_with('-'))
-        .map(String::as_str);
+    let words = words(&tokens);
+    let topic = words.first().copied();
     if matches!(first, Some("version" | "--version" | "-V")) {
         say!("kumoba {VERSION}");
         if let Ok(connection) = Connection::from_lookup(&lookup)
@@ -224,14 +245,8 @@ async fn run(
         }
         Some("help") => match topic {
             Some(name) => {
-                let command = find(&catalog, name).ok_or_else(|| {
-                    let next = tokens
-                        .iter()
-                        .skip(2)
-                        .find(|token| !token.starts_with('-'))
-                        .map(String::as_str);
-                    unknown_command(&catalog, name, next)
-                })?;
+                let command = find(&catalog, name)
+                    .ok_or_else(|| unknown_command(&catalog, name, words.get(1).copied()))?;
                 print_command(command);
                 Ok(0)
             }
@@ -665,10 +680,13 @@ async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Resu
                     return Ok(i32::try_from(code).unwrap_or(1));
                 }
                 Some("error") => {
-                    return Err(Failure::failed(
-                        event["error"].as_str().unwrap_or("command_failed"),
-                        event["message"].as_str().unwrap_or("command failed"),
-                    ));
+                    return Err(Failure {
+                        reason: event["reason"].as_str().map(str::to_string),
+                        ..Failure::failed(
+                            event["error"].as_str().unwrap_or("command_failed"),
+                            event["message"].as_str().unwrap_or("command failed"),
+                        )
+                    });
                 }
                 _ => {}
             }
@@ -682,7 +700,10 @@ async fn stream_events(response: hyper::Response<hyper::body::Incoming>) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::{Context, LOCAL_HELP, errors, hoist, owed_note, report, run, truncated_note};
+    use super::{
+        Context, LOCAL_HELP, args, errors, find, hoist, owed_note, report, run, truncated_note,
+        words,
+    };
     use serde_json::Value;
     use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 
@@ -690,8 +711,10 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/typescript/test/fixtures")
     }
 
-    fn read_fixture(name: &str) -> Option<String> {
-        std::fs::read_to_string(fixtures().join(name)).ok()
+    fn read_fixture(name: &str) -> String {
+        let path = fixtures().join(name);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
     }
 
     async fn fake_daemon(catalog: Value, case: Value) -> u16 {
@@ -699,8 +722,13 @@ mod tests {
         use hyper::body::Bytes;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let hangs_up = case["hangup"] == true;
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                if hangs_up {
+                    drop(stream);
+                    continue;
+                }
                 let catalog = catalog.clone();
                 let case = case.clone();
                 tokio::spawn(async move {
@@ -755,8 +783,16 @@ mod tests {
                 fake_daemon(catalog.clone(), case.clone()).await
             )
         };
-        let env: HashMap<&str, OsString> =
-            HashMap::from([("KUMOBA_URL", url.into()), ("KUMOBA_TOKEN", "t".into())]);
+        let mut env: HashMap<String, OsString> = HashMap::from([
+            ("KUMOBA_URL".to_string(), url.into()),
+            ("KUMOBA_TOKEN".to_string(), "t".into()),
+        ]);
+        for (name, value) in case["env"].as_object().into_iter().flatten() {
+            match value.as_str() {
+                Some(value) => env.insert(name.clone(), value.into()),
+                None => env.remove(name),
+            };
+        }
         let mut context = Context::default();
         match run(tokens, &mut context, |name| env.get(name).cloned()).await {
             Ok(code) => (code, String::new()),
@@ -764,17 +800,24 @@ mod tests {
         }
     }
 
+    fn versioned(value: &Value) -> Value {
+        match value {
+            Value::String(text) => Value::String(text.replace("<version>", errors::VERSION)),
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(key, value)| (key.clone(), versioned(value)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
     #[tokio::test]
     async fn errors_match_the_shared_fixture() {
-        let (Some(cases), Some(catalog)) = (
-            read_fixture("cli-errors.json"),
-            read_fixture("commands.json"),
-        ) else {
-            return;
-        };
-        let cases: Value = serde_json::from_str(&cases).unwrap();
-        let catalog: Value = serde_json::from_str(&catalog).unwrap();
+        let cases: Value = serde_json::from_str(&read_fixture("cli-errors.json")).unwrap();
+        let catalog: Value = serde_json::from_str(&read_fixture("commands.json")).unwrap();
         for case in cases["cases"].as_array().unwrap() {
+            let case = &versioned(case);
             let name = case["name"].as_str().unwrap();
             let args: Vec<String> = case["args"]
                 .as_array()
@@ -783,24 +826,33 @@ mod tests {
                 .map(|arg| arg.as_str().unwrap().to_string())
                 .collect();
             let expected = &case["error"];
+            let prefix = case["messagePrefix"].as_str();
             let exit = i32::try_from(case["exit"].as_i64().unwrap()).unwrap();
             let (code, plain) = attempt(&catalog, case, args.clone(), false).await;
             assert_eq!(code, exit, "{name}: {plain}");
-            let lines: Vec<&str> = plain.lines().collect();
-            let tag = format!(" [{}]", expected["code"].as_str().unwrap());
-            match expected["message"].as_str() {
-                Some(message) => assert_eq!(lines[0], format!("kumoba: {message}{tag}"), "{name}"),
-                None => assert!(
-                    lines[0].starts_with("kumoba: ") && lines[0].ends_with(&tag),
-                    "{name}: {plain}"
-                ),
+            if let Some(stderr) = case["stderr"].as_str() {
+                assert_eq!(plain, stderr, "{name}");
+            } else {
+                let lines: Vec<&str> = plain.lines().collect();
+                let tag = format!(" [{}]", expected["code"].as_str().unwrap());
+                match (expected["message"].as_str(), prefix) {
+                    (Some(message), _) => {
+                        assert_eq!(lines[0], format!("kumoba: {message}{tag}"), "{name}");
+                    }
+                    (None, Some(prefix)) => assert!(
+                        lines[0].starts_with(&format!("kumoba: {prefix}"))
+                            && lines[0].ends_with(&tag),
+                        "{name}: {plain}"
+                    ),
+                    (None, None) => panic!("{name}: give message, messagePrefix or stderr"),
+                }
+                assert_eq!(
+                    lines.get(1).copied(),
+                    Some(format!("hint: {}", expected["hint"].as_str().unwrap()).as_str()),
+                    "{name}"
+                );
+                assert_eq!(lines.len(), 2, "{name}: {plain}");
             }
-            assert_eq!(
-                lines.get(1).copied(),
-                Some(format!("hint: {}", expected["hint"].as_str().unwrap()).as_str()),
-                "{name}"
-            );
-            assert_eq!(lines.len(), 2, "{name}: {plain}");
             let mut flagged = vec!["--json".to_string()];
             flagged.extend(args);
             let (code, json) = attempt(&catalog, case, flagged, true).await;
@@ -810,8 +862,20 @@ mod tests {
                 "{name}: {json}"
             );
             let mut printed: Value = serde_json::from_str(&json).unwrap();
-            if expected.get("message").is_none() {
-                printed["error"].as_object_mut().unwrap().remove("message");
+            if let Some(prefix) = prefix {
+                let message = printed["error"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("message")
+                    .unwrap();
+                assert!(
+                    message.as_str().unwrap().starts_with(prefix),
+                    "{name}: {message}"
+                );
+            }
+            let mut expected = expected.clone();
+            if let Some(hint) = case.get("jsonHint") {
+                expected["hint"] = hint.clone();
             }
             assert_eq!(printed, serde_json::json!({"error": expected}), "{name}");
         }
@@ -827,47 +891,80 @@ mod tests {
             if std::env::var_os("UPDATE_FIXTURES").is_some() {
                 std::fs::write(fixtures().join(name), &text).unwrap();
             }
-            let Some(fixture) = read_fixture(name) else {
-                return;
-            };
             assert_eq!(
-                fixture, text,
+                read_fixture(name),
+                text,
                 "{name} is stale; rerun with UPDATE_FIXTURES=1"
             );
         }
     }
 
+    fn hinted_command_lines(text: &str) -> Vec<String> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|quoted| quoted.starts_with("kumoba "))
+            .map(|quoted| {
+                quoted
+                    .replace("<command>", "events")
+                    .replace("<id>", "sbx-1")
+            })
+            .collect()
+    }
+
     #[test]
-    fn every_command_a_hint_names_exists() {
-        let Some(catalog) = read_fixture("commands.json") else {
-            return;
-        };
-        let catalog: Value = serde_json::from_str(&catalog).unwrap();
-        let mut known: Vec<&str> = catalog["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|command| command["name"].as_str())
-            .collect();
-        known.extend(["help", "version", "<command>"]);
-        let help = errors::help();
-        let mut named = 0;
-        for text in errors::TABLE
-            .iter()
-            .flat_map(|entry| [Some(entry.next), entry.without_id])
-            .flatten()
-            .chain([help.as_str()])
-        {
-            for (index, _) in text.match_indices("`kumoba ") {
-                let word = text[index + 8..]
-                    .split([' ', '`'])
-                    .next()
-                    .unwrap_or_default();
-                assert!(known.contains(&word), "a hint names kumoba {word}: {text}");
-                named += 1;
+    fn every_command_line_a_hint_names_parses_on_a_host_and_on_a_fleet() {
+        let catalog: Value = serde_json::from_str(&read_fixture("commands.json")).unwrap();
+        let refused_by_a_fleet = ["info", "drain", "undrain"];
+        let mut texts = vec![errors::help()];
+        for entry in errors::TABLE {
+            let mut failure = super::Failure::failed(entry.code, "x");
+            failure.reason = entry.reason.map(str::to_string);
+            for id in [Some("sbx-1".to_string()), None] {
+                let context = Context {
+                    command: Some("events".into()),
+                    id,
+                    token_source: Some("KUMOBA_TOKEN".into()),
+                };
+                texts.push(errors::hint(&failure, &context).unwrap());
             }
         }
-        assert!(named > 10);
+        let mut checked = 0;
+        for text in &texts {
+            for line in hinted_command_lines(text) {
+                let tokens: Vec<String> = line.split(' ').skip(1).map(str::to_string).collect();
+                let name = tokens[0].as_str();
+                checked += 1;
+                if ["help", "version"].contains(&name) {
+                    continue;
+                }
+                assert!(
+                    !refused_by_a_fleet.contains(&name),
+                    "a fleet refuses {line}: {text}"
+                );
+                let spec = find(&catalog, name).unwrap_or_else(|| panic!("no command {line}"));
+                let command = args::Command::new(spec);
+                let parsed = command
+                    .parse(&tokens[1..])
+                    .unwrap_or_else(|mistake| panic!("{line}: {}", mistake.message));
+                assert!(
+                    parsed.help || command.missing(&parsed).is_empty(),
+                    "{line} misses {:?}",
+                    command.missing(&parsed)
+                );
+            }
+        }
+        assert!(checked > 20, "{checked}");
+    }
+
+    #[test]
+    fn topic_words_skip_flags_and_the_output_file() {
+        let tokens = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            words(&tokens("help --json -o out sandbox list")),
+            ["sandbox", "list"]
+        );
+        assert_eq!(words(&tokens("exec sbx-1 --output=x -- ls")), ["sbx-1"]);
     }
 
     #[test]
@@ -904,6 +1001,10 @@ mod tests {
         assert_eq!(
             hoist(tokens("exec sbx-1 -- ls --json")),
             tokens("exec sbx-1 -- ls --json")
+        );
+        assert_eq!(
+            hoist(tokens("--output=out.png read-file sbx-1")),
+            tokens("read-file --output=out.png sbx-1")
         );
         assert!(hoist(tokens("--json")).is_empty());
     }

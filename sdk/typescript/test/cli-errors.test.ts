@@ -4,22 +4,30 @@ import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { type Io, LOCAL_HELP, main } from "../src/cli.js";
-import { ERROR_TABLE, errorsHelp, hint } from "../src/cli-errors.js";
+import { type CommandSpec, missing, parseArgs } from "../src/cli-args.js";
+import { ERROR_TABLE, errorsHelp, hint, VERSION } from "../src/cli-errors.js";
 
 type Case = {
   name: string;
   args: string[];
+  env?: Record<string, string | null>;
   catalog?: boolean;
   unreachable?: boolean;
+  hangup?: boolean;
   response?: { status: number; headers?: Record<string, string>; body: unknown };
+  messagePrefix?: string;
+  stderr?: string;
   exit: number;
   error: { code: string; reason?: string; message?: string; hint: string; status?: number };
+  jsonHint?: string;
 };
 
 const fixture = (name: string) =>
   readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
-const catalog = JSON.parse(fixture("commands.json")) as { commands: { name: string }[] };
-const cases = (JSON.parse(fixture("cli-errors.json")) as { cases: Case[] }).cases;
+const catalog = JSON.parse(fixture("commands.json")) as { commands: CommandSpec[] };
+const cases = (
+  JSON.parse(fixture("cli-errors.json").replaceAll("<version>", VERSION)) as { cases: Case[] }
+).cases;
 
 let servers: Server[] = [];
 
@@ -33,6 +41,10 @@ afterEach(async () => {
 async function fakeDaemon(test: Case): Promise<string> {
   const server = createServer((request, response) => {
     request.resume();
+    if (test.hangup) {
+      request.socket.destroy();
+      return;
+    }
     if (request.url === "/v1/commands" && test.catalog !== false) {
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ version: "fake", ...catalog }));
@@ -49,9 +61,14 @@ async function fakeDaemon(test: Case): Promise<string> {
 
 async function attempt(test: Case, args: string[]): Promise<{ code: number; stderr: string }> {
   const url = test.unreachable ? "unix:///nonexistent/kumobad.sock" : await fakeDaemon(test);
+  const env: NodeJS.ProcessEnv = { KUMOBA_URL: url, KUMOBA_TOKEN: "t" };
+  for (const [name, value] of Object.entries(test.env ?? {})) {
+    if (value === null) delete env[name];
+    else env[name] = value;
+  }
   const stderr: string[] = [];
   const io: Io = {
-    env: { KUMOBA_URL: url, KUMOBA_TOKEN: "t" },
+    env,
     stdout: () => {},
     stderr: (chunk) => stderr.push(String(chunk)),
     stdin: () => Buffer.alloc(0),
@@ -76,22 +93,36 @@ describe("CLI errors", () => {
     it(test.name, async () => {
       const plain = await attempt(test, test.args);
       expect(plain.code).toBe(test.exit);
-      const lines = plain.stderr.split("\n").filter(Boolean);
-      const tag = ` [${test.error.code}]`;
-      if (test.error.message === undefined) {
-        expect(lines[0]?.startsWith("kumoba: ") && lines[0].endsWith(tag)).toBe(true);
+      if (test.stderr !== undefined) {
+        expect(plain.stderr).toBe(test.stderr);
       } else {
-        expect(lines[0]).toBe(`kumoba: ${test.error.message}${tag}`);
+        const lines = plain.stderr.split("\n");
+        const tag = ` [${test.error.code}]`;
+        if (test.error.message !== undefined) {
+          expect(lines[0]).toBe(`kumoba: ${test.error.message}${tag}`);
+        } else if (test.messagePrefix !== undefined) {
+          expect(lines[0]?.startsWith(`kumoba: ${test.messagePrefix}`), plain.stderr).toBe(true);
+          expect(lines[0]?.endsWith(tag), plain.stderr).toBe(true);
+        } else {
+          throw new Error("give message, messagePrefix or stderr");
+        }
+        expect(lines.slice(1)).toEqual([`hint: ${test.error.hint}`, ""]);
       }
-      expect(lines.slice(1)).toEqual([`hint: ${test.error.hint}`]);
 
       const flagged = await attempt(test, ["--json", ...test.args]);
       expect(flagged.code).toBe(test.exit);
       expect(flagged.stderr.startsWith('{"error":{"code":')).toBe(true);
       expect(flagged.stderr.endsWith("}}\n")).toBe(true);
       const printed = JSON.parse(flagged.stderr) as { error: Record<string, unknown> };
-      if (test.error.message === undefined) delete printed.error.message;
-      expect(printed).toEqual({ error: test.error });
+      if (test.messagePrefix !== undefined) {
+        expect(String(printed.error.message).startsWith(test.messagePrefix)).toBe(true);
+        delete printed.error.message;
+      }
+      const expected = {
+        ...test.error,
+        ...(test.jsonHint === undefined ? {} : { hint: test.jsonHint }),
+      };
+      expect(printed).toEqual({ error: expected });
     });
   }
 
@@ -100,22 +131,78 @@ describe("CLI errors", () => {
     expect(errorsHelp()).toBe(fixture("cli-errors-help.txt"));
   });
 
-  it("names only commands that exist in its hints", () => {
-    const known = new Set([
-      ...catalog.commands.map((command) => command.name),
-      "help",
-      "version",
-      "<command>",
-    ]);
-    let named = 0;
-    const texts = ERROR_TABLE.flatMap((entry) => [entry.next, entry.withoutId ?? ""]);
-    for (const text of [...texts, errorsHelp()]) {
-      for (const match of text.matchAll(/`kumoba ([^ `]+)/g)) {
-        expect(known, text).toContain(match[1]);
-        named += 1;
+  it("names only command lines that parse, on a host and on a fleet", () => {
+    const refusedByAFleet = ["info", "drain", "undrain"];
+    const texts = [errorsHelp()];
+    for (const entry of ERROR_TABLE) {
+      const failure = {
+        exit: 1,
+        code: entry.code,
+        message: "x",
+        ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+      };
+      for (const id of ["sbx-1", undefined]) {
+        texts.push(
+          hint(failure, {
+            command: "events",
+            tokenSource: "KUMOBA_TOKEN",
+            ...(id === undefined ? {} : { id }),
+          }) ?? ""
+        );
       }
     }
-    expect(named).toBeGreaterThan(10);
+    let checked = 0;
+    for (const text of texts) {
+      const quoted = text.split("`").filter((_, index) => index % 2 === 1);
+      for (const line of quoted.filter((each) => each.startsWith("kumoba "))) {
+        const tokens = line
+          .replaceAll("<command>", "events")
+          .replaceAll("<id>", "sbx-1")
+          .split(" ")
+          .slice(1);
+        const name = tokens[0] as string;
+        checked += 1;
+        if (name === "help" || name === "version") continue;
+        expect(refusedByAFleet, `a fleet refuses ${line}`).not.toContain(name);
+        const spec = catalog.commands.find((command) => command.name === name);
+        expect(spec, line).toBeDefined();
+        const parsed = parseArgs(spec as CommandSpec, tokens.slice(1), () => Buffer.alloc(0));
+        if (!parsed.help) expect(missing(spec as CommandSpec, parsed), line).toEqual([]);
+      }
+    }
+    expect(checked).toBeGreaterThan(20);
+  });
+
+  it("suggests -- for a stray program without echoing secrets", () => {
+    const spec = {
+      name: "run",
+      summary: "",
+      method: "POST",
+      path: "/v1/run",
+      positional: [],
+      rest: "argv",
+      input: "json",
+      output: "events",
+      in: { argv: "body", secrets: "body", env: "body" },
+      inputSchema: {
+        type: "object",
+        required: ["argv"],
+        properties: {
+          argv: { type: "array", items: { type: "string" } },
+          env: { type: "object", additionalProperties: { type: "string" } },
+          secrets: { type: "array", items: { type: "object" } },
+        },
+      },
+    } satisfies CommandSpec;
+    const tokens = ["--secrets", '[{"value":"s3cret"}]', "env=A=1", "--output=out", "echo", "it's"];
+    expect(() => parseArgs(spec, tokens)).toThrow(
+      expect.objectContaining({
+        message: "run takes no positional value, got echo",
+        suggestion:
+          "did you mean `kumoba run --secrets ... env=A=1 --output=out -- echo 'it'\\''s'`?",
+      })
+    );
+    expect(parseArgs(spec, ["--output=x.bin", "--", "ls"]).output).toBe("x.bin");
   });
 
   it("never shows a placeholder when the command had no id", () => {

@@ -56,10 +56,13 @@ impl Refusal {
                     ),
                 }
             }
-            Refusal::NoMatch(labels) => ApiError::Status(
-                409,
-                format!("no available host serving the image matches placement {labels:?}"),
-            ),
+            Refusal::NoMatch(labels) => ApiError::Reasoned {
+                status: 409,
+                reason: "no_matching_host",
+                message: format!(
+                    "no available host serving the image matches placement {labels:?}"
+                ),
+            },
             Refusal::AllDraining => ApiError::draining(
                 "every host in this fleet that could take the sandbox is draining",
             ),

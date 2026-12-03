@@ -40,8 +40,17 @@ export type FakeExecCall = {
 
 export type FakeExecReply =
   | { stdout?: string; stderr?: string; exitCode?: number; timedOut?: boolean; signal?: number }
-  | { error: string }
+  | { error: string; code?: string; reason?: string }
   | { stdout?: string; cut: "before" | "hang" | "drop" | "end" };
+
+function errorEvent(reply: { error: string; code?: string; reason?: string }) {
+  return {
+    type: "error",
+    message: reply.error,
+    ...(reply.code === undefined ? {} : { error: reply.code }),
+    ...(reply.reason === undefined ? {} : { reason: reply.reason }),
+  };
+}
 
 export type FakeAccessEntry = {
   sandboxId: string;
@@ -302,7 +311,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         const lines = [
           { type: "sandbox", id: "run" },
           ...("error" in reply
-            ? [{ type: "error", message: reply.error }]
+            ? [errorEvent(reply)]
             : [
                 ...(reply.stdout
                   ? [{ type: "stdout", data: Buffer.from(reply.stdout).toString("base64") }]
@@ -650,7 +659,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
         }
         response.writeHead(200, { "content-type": "application/x-ndjson" });
         if ("error" in reply) {
-          response.end(`${JSON.stringify({ type: "error", message: reply.error })}\n`);
+          response.end(`${JSON.stringify(errorEvent(reply))}\n`);
           return;
         }
         const lines = [

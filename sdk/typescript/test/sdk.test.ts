@@ -729,6 +729,23 @@ describe("Sandbox.run", () => {
     expect((failure as Error).message).toMatch(/guest agent unreachable/);
     await expect(kumoba.run("true")).rejects.toMatchObject({ code: "daemon_error" });
   });
+
+  it("carries the code and reason of a stream error event", async () => {
+    fake.onExec = () => ({
+      error: "sandbox is not running",
+      code: "conflict",
+      reason: "not_started",
+    });
+    const sandbox = await kumoba.create();
+    await expect(sandbox.run("sleep 9")).rejects.toMatchObject({
+      code: "conflict",
+      reason: "not_started",
+    });
+    fake.onExec = () => ({ error: "no such program", code: "guest_error" });
+    const failure = await kumoba.run("nope").catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "guest_error" });
+    expect((failure as KumobaError).reason).toBeUndefined();
+  });
 });
 
 describe("run failures", () => {
