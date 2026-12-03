@@ -15,7 +15,7 @@ kumobaにはハードウェア仮想化が必要です。Apple silicon Mac、ま
 | --- | --- |
 | macOS 14以降(Apple silicon) | Homebrew |
 | Linux(x86_64またはarm64、glibc 2.28以降。RHEL 8、Ubuntu 20.04以降) | `/dev/kvm`への書き込み権限と`zstd` |
-| 共通 | `default`イメージ用に約2GBの空きディスク容量 |
+| 共通 | `default`イメージ用に約5GBの空きディスク容量 |
 
 1. macOSの場合は、libkrunをインストールします:
 
@@ -94,7 +94,7 @@ kumoba delete "$id"
 
 - `kumoba --version`は`kumoba @version@`と表示します。
 - `kumobad`はイベントごとにJSONを1行ずつターミナルに出力します。`"event":"ready"`の行が出れば、リクエストを受け付けています。
-- `kumoba run`は`Linux-`で始まる行を表示します。Macで実行しても、サンドボックス自身のLinuxカーネルの情報が表示されます。
+- `kumoba run`は、Macで実行してもサンドボックス自身のLinuxカーネルの情報を表示します。たとえば`Linux-6.12.109-aarch64-with-glibc2.41`です。カーネルのバージョンはlibkrunfwによって変わります。
 - `kumoba create -q`は新しいサンドボックスのIDを表示します。後のコマンドはこのIDを使います。
 - `kumoba desktop --open`はブラウザでサンドボックスのxfceデスクトップを開きます。
 

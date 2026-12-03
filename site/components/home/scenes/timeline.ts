@@ -1,9 +1,9 @@
 import { alpha, box, ease, glow, glowDefs, iso, label, mix, type Op, type Scene } from "./iso";
 
-const names = ["create", "boot", "run", "delete"];
+const names = ["create", "boot", "first command"];
 const L = 1.5;
 const gap = 0.18;
-const total = 4 * L + 3 * gap;
+const total = names.length * L + (names.length - 1) * gap;
 const cycle = 3600;
 
 export const timeline: Scene = {
@@ -20,9 +20,9 @@ export const timeline: Scene = {
     const ph = Math.min(1, (t % cycle) / 2400);
     const ops: Op[] = [];
     const text: Op[] = [];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < names.length; i++) {
       const x0 = -total / 2 + i * (L + gap);
-      const f = ease(Math.max(0, Math.min(1, ph * 4 - i)));
+      const f = ease(Math.max(0, Math.min(1, ph * names.length - i)));
       ops.push(...box(x0, -0.35, 0, L, 0.7, 0.16, s, ox, oy, { top: "var(--k-top)", left: "var(--k-left)", right: "var(--k-right)" }, alpha("line", 1)));
       const shown = f > 0.01;
       const [gx, gy] = iso(x0 + L * Math.max(f, 0.01), 0, 0.3, s, ox, oy);

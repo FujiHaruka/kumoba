@@ -13,11 +13,13 @@ Each sandbox is a real VM that boots in under a second, on your laptop, your ser
 [![npm](https://img.shields.io/npm/v/kumoba?label=npm)](https://www.npmjs.com/package/kumoba)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
+<img src="docs/assets/demo.gif" alt="A terminal runs Python in a fresh kumoba VM, creates and starts a sandbox, runs commands in it, then opens its desktop in the browser, where a terminal is typed into through the live view" width="820">
+
 </div>
 
 ## Why kumoba
 
-- **Real VMs that start fast.** Each sandbox is a hardware-isolated VM with its own kernel, not a shared one. Create, boot, run and delete takes about half a second on an Apple silicon Mac.
+- **Real VMs that start fast.** Each sandbox is a hardware-isolated VM with its own kernel, not a shared one. A sandbox boots and runs its first command in about half a second on an Apple silicon Mac.
 - **Runs where you are.** One daemon on your laptop, your servers or your cloud. No account and no hosted service.
 - **Safe by default.** Egress allowlists, secrets that never enter the VM, and a log of every connection.
 - **Live desktop.** Watch and drive a sandbox's desktop from your browser, with kumoba's own viewer.

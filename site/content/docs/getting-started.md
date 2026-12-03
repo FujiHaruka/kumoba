@@ -15,7 +15,7 @@ kumoba needs hardware virtualization: an Apple silicon Mac, or Linux with KVM.
 | --- | --- |
 | macOS 14 or later, Apple silicon | Homebrew |
 | Linux, x86_64 or arm64, glibc 2.28 or later (RHEL 8, Ubuntu 20.04 and newer) | Write access to `/dev/kvm`, and `zstd` |
-| Either | About 2 GB of free disk for the `default` image |
+| Either | About 5 GB of free disk for the `default` image |
 
 1. On macOS, install libkrun:
 
@@ -42,7 +42,7 @@ If the machine your code runs on has neither, run kumobad on one that does and [
 
 - `kumoba --version` prints `kumoba @version@`.
 - `kumobad` prints one JSON line per event to the terminal. The line with `"event":"ready"` means it serves requests.
-- `kumoba run` prints a line that starts with `Linux-`: the platform of the sandbox's own Linux kernel, also on a Mac.
+- `kumoba run` prints the platform of the sandbox's own Linux kernel, also on a Mac, such as `Linux-6.12.109-aarch64-with-glibc2.41`. The kernel version depends on your libkrunfw.
 - `kumoba create -q` prints the new sandbox's id, which the commands after it use.
 - `kumoba desktop --open` opens a page in your browser with the sandbox's xfce desktop, which you can use with the keyboard and mouse.
 
