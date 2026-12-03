@@ -351,6 +351,7 @@ fn disk_mode(requested: Option<DiskMode>, bases: &Path) -> Result<DiskMode> {
             "the state directory's filesystem cannot clone files".into(),
         )),
         Some(mode) => Ok(mode),
+        None if cfg!(target_os = "macos") => Ok(DiskMode::Layer),
         None if reflinks => Ok(DiskMode::Reflink),
         None if cfg!(target_os = "linux") => Ok(DiskMode::Layer),
         None => Ok(DiskMode::Copy),
@@ -894,6 +895,28 @@ pub(crate) fn remove_trash(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn auto_gives_macos_layers_and_linux_clones_where_it_can() {
+        let root = tempfile::tempdir().unwrap();
+        let reflinks = crate::disk_copy::clones_in(root.path()) == Some(true);
+        let picked = disk_mode(None, root.path()).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(picked, DiskMode::Layer);
+        } else if reflinks {
+            assert_eq!(picked, DiskMode::Reflink);
+        } else {
+            assert_eq!(picked, DiskMode::Layer);
+        }
+        assert_eq!(
+            disk_mode(Some(DiskMode::Copy), root.path()).unwrap(),
+            DiskMode::Copy
+        );
+        assert_eq!(
+            disk_mode(Some(DiskMode::Reflink), root.path()).is_ok(),
+            reflinks
+        );
+    }
 
     #[tokio::test]
     async fn a_base_on_another_filesystem_is_copied_instead_of_linked() {

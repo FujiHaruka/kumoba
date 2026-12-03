@@ -6,6 +6,7 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ### Changed
 
+- On a Mac, a new sandbox's disk is a copy-on-write layer over the shared copy of its image (`diskMode` `layer`), as on ext4, instead of an APFS clone. On APFS the first write into a fresh clone of the 4.7 GB `default` image and freeing a clone the guest wrote to took about 0.2 s each and ran one at a time across the volume. On an M3 Pro with the `default` image, `kumoba run -- true` now takes about 0.3 s instead of 0.76 s, a delete about 50 ms instead of 280 ms, and ten `kumoba run` at once finish in about 1 s, as with the 5 MB `test` image, instead of 6.6 s. Guest disk reads and writes are as fast or faster, and the shared copy is still an APFS clone of the image, so it takes no space of its own. Sandboxes created by an earlier kumobad keep their clones and work as before, and kumobad 0.15 starts the new layer sandboxes too, so going back to it needs nothing. On a Mac whose state directory is not on APFS, `auto` now picks layers too instead of a full copy for every sandbox. `KUMOBAD_DISK_MODE=copy` still makes full copies. Linux is unchanged.
 - The README and docs are easier to scan: a short demo, a 3-step quick start, a comparison with containers and hosted sandboxes, prerequisites and expected output in [Getting started](https://kumoba.dev/getting-started), a diagram on [How it works](https://kumoba.dev/architecture), and a new [FAQ](https://kumoba.dev/faq), in English and Japanese.
 
 ### Fixed
