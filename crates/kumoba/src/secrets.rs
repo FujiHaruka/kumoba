@@ -8,6 +8,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod scrub;
+
 const TOKEN_PREFIX: &str = "kmb_secret_";
 const MAX_SECRETS: usize = 1024;
 const MIN_SECRET_BYTES: usize = 8;
@@ -538,22 +540,37 @@ impl RequestSecrets {
     }
 
     pub(crate) fn substitute(&self, bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
-        transform(bytes, limit, self.substitutions.as_ref(), |index| {
-            self.authorized[index].value.0.as_bytes()
-        })
+        let values: Vec<&[u8]> = self
+            .authorized
+            .iter()
+            .map(|record| record.value.0.as_bytes())
+            .collect();
+        transform(bytes, limit, self.substitutions.as_ref(), &values)
     }
 
     pub(crate) fn scrub(&self, bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
-        transform(bytes, limit, self.scrubber.as_ref(), |index| {
-            self.bound[index].metadata.placeholder.as_bytes()
-        })
+        transform(bytes, limit, self.scrubber.as_ref(), &self.placeholders())
+    }
+
+    fn values(&self) -> Vec<&[u8]> {
+        self.bound
+            .iter()
+            .map(|record| record.value.0.as_bytes())
+            .collect()
+    }
+
+    fn placeholders(&self) -> Vec<&[u8]> {
+        self.bound
+            .iter()
+            .map(|record| record.metadata.placeholder.as_bytes())
+            .collect()
     }
 }
 
 pub(crate) struct StreamScrubber {
     secrets: Arc<RequestSecrets>,
     pending: Zeroizing<Vec<u8>>,
-    prefixes: Vec<Vec<usize>>,
+    prefixes: Vec<scrub::Borders>,
 }
 
 impl StreamScrubber {
@@ -561,21 +578,7 @@ impl StreamScrubber {
         let prefixes = secrets
             .bound
             .iter()
-            .map(|record| {
-                let value = record.value.0.as_bytes();
-                let mut table = vec![0; value.len()];
-                for i in 1..value.len() {
-                    let mut matched = table[i - 1];
-                    while matched > 0 && value[i] != value[matched] {
-                        matched = table[matched - 1];
-                    }
-                    if value[i] == value[matched] {
-                        matched += 1;
-                    }
-                    table[i] = matched;
-                }
-                table
-            })
+            .map(|record| scrub::Borders::new(record.value.0.as_bytes()))
             .collect();
         Self {
             secrets,
@@ -589,52 +592,16 @@ impl StreamScrubber {
             return Err(invalid("secret stream chunk exceeds limit"));
         }
         self.pending.extend_from_slice(chunk);
-        let input = &self.pending;
-        let mut retained = 0;
-        for (record, table) in self.secrets.bound.iter().zip(&self.prefixes) {
-            let pattern = record.value.0.as_bytes();
-            let mut matched = 0;
-            for byte in input.iter() {
-                while matched > 0 && *byte != pattern[matched] {
-                    matched = table[matched - 1];
-                }
-                if *byte == pattern[matched] {
-                    matched += 1;
-                }
-                if matched == pattern.len() {
-                    matched = table[matched - 1];
-                }
-            }
-            retained = retained.max(matched);
-        }
-        let boundary = input.len() - retained;
-        let mut output = Vec::new();
-        let mut append = |bytes: &[u8]| -> Result<()> {
-            if bytes.len() > limit.saturating_sub(output.len()) {
-                return Err(invalid("secret stream output exceeds limit"));
-            }
-            output.extend_from_slice(bytes);
-            Ok(())
-        };
-        let mut cursor = 0;
-        if let Some(matcher) = &self.secrets.scrubber {
-            for found in matcher.find_iter(input) {
-                if found.start() >= boundary {
-                    break;
-                }
-                append(&input[cursor..found.start()])?;
-                append(
-                    self.secrets.bound[found.pattern().as_usize()]
-                        .metadata
-                        .placeholder
-                        .as_bytes(),
-                )?;
-                cursor = found.end();
-            }
-        }
-        let consumed = boundary.max(cursor);
-        append(&input[cursor..consumed])?;
-        self.pending = Zeroizing::new(input[consumed..].to_vec());
+        let (output, consumed) = scrub::scan(
+            self.secrets.scrubber.as_ref(),
+            &self.secrets.values(),
+            &self.prefixes,
+            &self.secrets.placeholders(),
+            &self.pending,
+            limit,
+        )
+        .ok_or_else(|| invalid("secret stream output exceeds limit"))?;
+        self.pending = Zeroizing::new(self.pending[consumed..].to_vec());
         Ok(output)
     }
 
@@ -643,30 +610,14 @@ impl StreamScrubber {
     }
 }
 
-fn transform<'a>(
+fn transform(
     bytes: &[u8],
     limit: usize,
     matcher: Option<&AhoCorasick>,
-    replacement: impl Fn(usize) -> &'a [u8],
+    replacements: &[&[u8]],
 ) -> Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(bytes.len().min(limit));
-    let mut append = |part: &[u8]| -> Result<()> {
-        if part.len() > limit.saturating_sub(output.len()) {
-            return Err(invalid("secret transformation exceeds output limit"));
-        }
-        output.extend_from_slice(part);
-        Ok(())
-    };
-    let mut cursor = 0;
-    if let Some(matcher) = matcher {
-        for matched in matcher.find_iter(bytes) {
-            append(&bytes[cursor..matched.start()])?;
-            append(replacement(matched.pattern().as_usize()))?;
-            cursor = matched.end();
-        }
-    }
-    append(&bytes[cursor..])?;
-    Ok(output)
+    scrub::replace(matcher, replacements, bytes, limit)
+        .ok_or_else(|| invalid("secret transformation exceeds output limit"))
 }
 
 #[cfg(test)]
