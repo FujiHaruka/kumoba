@@ -66,17 +66,34 @@ mkdir -p "$home/images"
 rm -rf "${home:?}/bin" "${home:?}/lib"
 zstd -dc "$work/$tarball" | tar -xf - -C "$home"
 
+# APFS turns most of the holes zstd --sparse leaves into allocated zeros (a 1.5 GB image took
+# 4.7 GB), so on macOS kumoba-worker writes the image and punches its zero blocks out again, and
+# punches them out of an image installed before. An older kumoba-worker has neither command and
+# fails the empty probe, so zstd unpacks instead.
+punches=false
+if [[ "$platform" == macos-* ]] && "$home/bin/kumoba-worker" unpack-image "$work/probe" < /dev/null 2>/dev/null; then
+  punches=true
+fi
+unpack() {
+  if $punches; then zstd -dc "$1" | "$home/bin/kumoba-worker" unpack-image "$2"
+  else zstd -d -q -f --sparse "$1" -o "$2"
+  fi
+}
+
 if [[ "$image" != none ]]; then
   marker="$home/images/$image.raw.version"
   if [[ -f "$home/images/$image.raw" && "$(cat "$marker" 2>/dev/null)" == "$version" ]]; then
     say "Image $image $version is already installed"
+    if $punches && ! "$home/bin/kumoba-worker" sparsify-image "$home/images/$image.raw"; then
+      say "Could not free the unused space in the $image image; it still works as it is"
+    fi
   else
     asset="kumoba-image-$image-$version-$arch.raw.zst"
     say "Downloading the $image image"
     fetch "$asset"
     partial="$home/images/$image.raw.next"
     trap 'rm -rf "$work" "$partial"' EXIT
-    if ! zstd -d -q -f --sparse "$work/$asset" -o "$partial"; then
+    if ! unpack "$work/$asset" "$partial"; then
       free=$(df -Pk "$home/images" | awk 'NR == 2 { printf "%.1f GB", $4 / 1048576 }')
       fail "could not unpack the $image image into $home/images ($free free). It needs about 2 GB for default and a few MB for test; free some space and run the installer again"
     fi

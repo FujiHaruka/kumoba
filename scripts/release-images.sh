@@ -20,3 +20,4 @@ for pair in "test=$test_image" "default=$default_image"; do
   zstd -T0 -12 -q -f "${pair#*=}" -o "$out"
   printf '%s %s\n' "$(du -h "$out" | cut -f1)" "$out"
 done
+bash scripts/check-image-size.sh "$default_image" "$output_dir/kumoba-image-default-$version-$image_arch.raw.zst"
