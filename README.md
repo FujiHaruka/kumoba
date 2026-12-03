@@ -111,7 +111,7 @@ await sandbox.delete();
 | | kumoba | Containers (Docker) | Hosted sandboxes (such as E2B) |
 | --- | --- | --- | --- |
 | Isolation | A VM with its own kernel | Containers share one kernel | Varies by provider; E2B uses Firecracker VMs |
-| Where it runs | Your laptop, your servers or your cloud | Anywhere Docker runs | The provider's cloud; E2B can also be self-hosted |
+| Where it runs | Your laptop, your servers or your cloud | Anywhere Docker runs | The provider's cloud; E2B can also be self-hosted on a Linux host with KVM or in your own cloud |
 | Needs an account | No | No | Yes, for the hosted service |
 | Live desktop in the browser | Built in, for Linux and macOS | Not built in | Some offer one, such as E2B Desktop |
 | macOS sandboxes | Yes, on Apple silicon | No | Not on E2B |
