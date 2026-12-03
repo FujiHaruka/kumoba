@@ -1,5 +1,6 @@
-import { readFileSync } from "node:fs";
-import { defineConfig } from "vitepress";
+import { copyFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { type DefaultTheme, defineConfigWithTheme, type HeadConfig } from "vitepress";
 
 const cargo = readFileSync(new URL("../../Cargo.toml", import.meta.url), "utf8");
 const version = /^\[workspace\.package\][^[]*?^version = "((\d+)\.(\d+)\.\d+[^"]*)"/m.exec(cargo);
@@ -8,6 +9,16 @@ const release = `v${version[2]}.${version[3]}`;
 const fullVersion = version[1];
 
 const repo = "https://github.com/Parassharmaa/kumoba";
+const site = "https://kumoba.dev";
+const ogImage = `${site}/og.png`;
+
+function pagePath(relativePath: string): string {
+  return relativePath.replace(/(^|\/)index\.md$/, "$1").replace(/\.md$/, "").replace(/\/$/, "");
+}
+
+function pageUrl(path: string): string {
+  return path ? `${site}/${path}` : `${site}/`;
+}
 const repoFiles: Record<string, string> = {
   LICENSE: `${repo}/blob/main/LICENSE`,
   NOTICE: `${repo}/blob/main/NOTICE`,
@@ -26,14 +37,57 @@ function siteLink(href: string): string {
   return hash ? `${target}#${hash}` : target;
 }
 
-export default defineConfig({
+export default defineConfigWithTheme<DefaultTheme.Config & { release: string }>({
   title: "kumoba",
   description: "Fast sandboxes for AI agents: real VMs that boot in under a second",
-  base: "/kumoba/",
+  base: "/",
   cleanUrls: true,
   lastUpdated: true,
-  head: [["link", { rel: "icon", href: "/kumoba/favicon.svg" }]],
+  metaChunk: true,
+  head: [
+    ["link", { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" }],
+    ["meta", { name: "theme-color", content: "#ffffff", media: "(prefers-color-scheme: light)" }],
+    ["meta", { name: "theme-color", content: "#0b0f12", media: "(prefers-color-scheme: dark)" }],
+    ["meta", { property: "og:type", content: "website" }],
+    ["meta", { property: "og:site_name", content: "kumoba" }],
+    ["meta", { property: "og:image", content: ogImage }],
+    ["meta", { property: "og:image:width", content: "1200" }],
+    ["meta", { property: "og:image:height", content: "630" }],
+    ["meta", { property: "og:image:alt", content: "kumoba: fast sandboxes for AI agents" }],
+    ["meta", { name: "twitter:card", content: "summary_large_image" }],
+    ["meta", { name: "twitter:image", content: ogImage }],
+  ],
   srcExclude: ["README.md"],
+  sitemap: {
+    hostname: site,
+    transformItems: (items) => items.map((item) => ({ ...item, url: item.url.replace(/(.)\/$/, "$1") })),
+  },
+  transformHead({ pageData, siteConfig, title, description }) {
+    const path = pagePath(pageData.relativePath);
+    const english = path.replace(/^ja(\/|$)/, "");
+    const japanese = english ? `ja/${english}` : "ja";
+    const pages = new Set(siteConfig.pages.map(pagePath));
+    const head: HeadConfig[] = [
+      ["link", { rel: "canonical", href: pageUrl(path) }],
+      ["meta", { property: "og:url", content: pageUrl(path) }],
+      ["meta", { property: "og:title", content: title }],
+      ["meta", { property: "og:description", content: description }],
+      ["meta", { property: "og:locale", content: path === "ja" || path.startsWith("ja/") ? "ja_JP" : "en_US" }],
+      ["meta", { name: "twitter:title", content: title }],
+      ["meta", { name: "twitter:description", content: description }],
+    ];
+    if (pages.has(english) && pages.has(japanese)) {
+      head.push(
+        ["link", { rel: "alternate", hreflang: "en", href: pageUrl(english) }],
+        ["link", { rel: "alternate", hreflang: "ja", href: pageUrl(japanese) }],
+        ["link", { rel: "alternate", hreflang: "x-default", href: pageUrl(english) }],
+      );
+    }
+    return head;
+  },
+  buildEnd(siteConfig) {
+    copyFileSync(new URL("../../scripts/install.sh", import.meta.url), join(siteConfig.outDir, "install.sh"));
+  },
   markdown: {
     config(md) {
       md.core.ruler.push("kumoba-version", (state) => {
@@ -205,7 +259,8 @@ export default defineConfig({
     },
   },
   themeConfig: {
-    logo: { src: "/favicon.svg", width: 22, height: 22 },
+    release,
+    logo: { src: "/favicon.svg", width: 22, height: 22, alt: "" },
     socialLinks: [{ icon: "github", link: repo }],
     search: {
       provider: "local",

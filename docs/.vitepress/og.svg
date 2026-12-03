@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <radialGradient id="glow" cx="0.82" cy="0.3" r="0.7">
+      <stop offset="0" stop-color="#2dd4bf" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#2dd4bf" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="0.05" cy="0" r="0.5">
+      <stop offset="0" stop-color="#14b8a6" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#14b8a6" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#ffffff" stroke-opacity="0.035"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="630" fill="#0b0f12"/>
+  <rect width="1200" height="630" fill="url(#grid)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <rect width="1200" height="630" fill="url(#glow2)"/>
+
+  <g transform="translate(80 84)">
+    <rect width="52" height="52" rx="14" fill="#0f766e"/>
+    <rect x="14" y="14" width="24" height="24" rx="5" fill="none" stroke="#ffffff" stroke-width="4"/>
+    <circle cx="26" cy="26" r="4.5" fill="#ffffff"/>
+    <text x="72" y="38" fill="#e6edf3" font-family="-apple-system, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="36" font-weight="650" letter-spacing="-0.5">kumoba</text>
+  </g>
+
+  <g font-family="-apple-system, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" fill="#f5f7f8">
+    <text x="80" y="268" font-size="76" font-weight="750" letter-spacing="-3">Fast sandboxes</text>
+    <text x="80" y="352" font-size="76" font-weight="750" letter-spacing="-3">for AI agents</text>
+    <text x="80" y="420" font-size="28" font-weight="400" fill="#9aa7b2">Real VMs that boot in under a second.</text>
+    <text x="80" y="458" font-size="28" font-weight="400" fill="#9aa7b2">On your laptop, your servers or your cloud.</text>
+  </g>
+
+  <g transform="translate(80 520)" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="24">
+    <rect x="0" y="0" width="760" height="56" rx="12" fill="#070a0c" stroke="#1f2a30"/>
+    <text x="22" y="36"><tspan fill="#2dd4bf">$</tspan><tspan fill="#e6edf3"> curl -fsSL https://kumoba.dev/install.sh | bash</tspan></text>
+  </g>
+
+  <text x="1120" y="556" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="24" fill="#5eead4">kumoba.dev</text>
+</svg>

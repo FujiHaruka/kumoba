@@ -88,7 +88,10 @@ kumoba create --args '{"image":"default","labels":{"team":"qa"}}'
 
 `--open` opens a returned `url` in your browser. That is how `kumoba desktop <id> --open` shows the desktop live, on a Linux or a macOS sandbox, and `kumoba expose <id> --port 3000 --ttl-seconds 600 --open` opens a web app running in the sandbox. Those links point at the daemon's preview listener, which the zero-config daemon starts on `127.0.0.1:7789`, apart from its API. A daemon configured by hand needs `KUMOBAD_PREVIEW_LISTEN`, and behind a reverse proxy `KUMOBAD_PREVIEW_URL`.
 
-![The default image's desktop in the browser, opened with kumoba desktop --open](public/desktop-live-view.png)
+<picture>
+  <source srcset="/desktop-live-view.webp" type="image/webp">
+  <img src="/desktop-live-view.png" alt="The default image's desktop in the browser, opened with kumoba desktop --open" width="1280" height="577" loading="lazy" decoding="async">
+</picture>
 
 ## Exit status
 
