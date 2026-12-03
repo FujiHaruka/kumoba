@@ -111,7 +111,24 @@ pub fn camel(name: &str) -> String {
 }
 
 fn secret(name: &str) -> bool {
-    name == "secrets" || name.starts_with("secrets.")
+    ["secrets", "env"].iter().any(|field| {
+        name == *field
+            || name
+                .strip_prefix(field)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+fn hidden_json(name: &str, raw: &str) -> bool {
+    secret(name) || (name == "--args" && (raw.contains("secrets") || raw.contains("env")))
+}
+
+fn json_error(name: &str, raw: &str, error: &serde_json::Error) -> String {
+    if hidden_json(name, raw) {
+        format!("{name}: not valid JSON")
+    } else {
+        format!("{name}: {error}")
+    }
 }
 
 fn shown(name: &str, value: &str) -> String {
@@ -136,11 +153,9 @@ pub fn quote(token: &str) -> String {
 
 fn masked(tokens: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(tokens.len());
-    let mut hide_next: Option<bool> = None;
+    let mut hide_next = false;
     for token in tokens {
-        if let Some(always) = hide_next.take()
-            && (always || token.contains("secrets"))
-        {
+        if std::mem::take(&mut hide_next) {
             out.push("...".to_string());
             continue;
         }
@@ -148,11 +163,7 @@ fn masked(tokens: &[String]) -> Vec<String> {
             Some(flag) => match flag.split_once('=') {
                 Some((key, value)) => format!("--{}", shown(key, value)),
                 None => {
-                    hide_next = if secret(flag) {
-                        Some(true)
-                    } else {
-                        (flag == "args").then_some(false)
-                    };
+                    hide_next = flag == "args" || secret(flag);
                     token.clone()
                 }
             },
@@ -272,7 +283,7 @@ fn coerce(schema: &Value, raw: &str, name: &str, current: Option<&Value>) -> Res
     match primary(schema) {
         "array" => {
             if raw.trim_start().starts_with('[') {
-                return serde_json::from_str(&raw).map_err(|error| format!("{name}: {error}"));
+                return serde_json::from_str(&raw).map_err(|error| json_error(name, &raw, &error));
             }
             let items = schema.get("items").cloned().unwrap_or(Value::Null);
             let mut values = match current {
@@ -290,7 +301,7 @@ fn coerce(schema: &Value, raw: &str, name: &str, current: Option<&Value>) -> Res
         }
         "object" => {
             if raw.trim_start().starts_with('{') {
-                return serde_json::from_str(&raw).map_err(|error| format!("{name}: {error}"));
+                return serde_json::from_str(&raw).map_err(|error| json_error(name, &raw, &error));
             }
             let Some((key, value)) = raw.split_once('=') else {
                 if secret(name) {
@@ -435,7 +446,10 @@ impl<'a> Command<'a> {
                 let mut line = vec!["kumoba".to_string(), command.to_string()];
                 line.extend(masked(&tokens[..at]));
                 line.push("--".into());
-                line.extend(tokens[at..].iter().cloned());
+                line.push(token.clone());
+                if at + 1 < tokens.len() {
+                    line.push("...".into());
+                }
                 let line: Vec<String> = line.iter().map(|each| quote(each)).collect();
                 format!("did you mean `{}`?", line.join(" "))
             });
@@ -516,8 +530,8 @@ impl<'a> Command<'a> {
                 "--args" => {
                     let raw = text(before.get(index).ok_or("--args needs a JSON object")?)?;
                     index += 1;
-                    let Value::Object(object) =
-                        serde_json::from_str(&raw).map_err(|error| format!("--args: {error}"))?
+                    let Value::Object(object) = serde_json::from_str(&raw)
+                        .map_err(|error| json_error("--args", &raw, &error))?
                     else {
                         return Err("--args must be a JSON object".into());
                     };
@@ -575,7 +589,9 @@ impl<'a> Command<'a> {
                 {
                     return Err(Mistake {
                         message: format!("unknown argument {key}"),
-                        suggestion: self.unknown_key(key, |name| shown(name, value)),
+                        suggestion: self.unknown_key(key, |name| {
+                            shown(name, if secret(key) { "..." } else { value })
+                        }),
                     });
                 }
                 return Err(self.extra_positional(tokens, index - 1, &positional, &parsed));
@@ -779,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stray_program_suggests_dash_dash_without_echoing_secrets() {
+    fn a_stray_program_suggests_dash_dash_without_echoing_values() {
         let spec = json!({
             "name": "run",
             "positional": [],
@@ -806,9 +822,7 @@ mod tests {
         assert_eq!(mistake.message, "run takes no positional value, got echo");
         assert_eq!(
             mistake.suggestion.as_deref(),
-            Some(
-                "did you mean `kumoba run --secrets ... env=A=1 --output=out -- echo 'it'\\''s'`?"
-            )
+            Some("did you mean `kumoba run --secrets ... env=... --output=out -- echo ...`?")
         );
         let parsed = parse(&["sbx-1", "--output=x.bin", "--", "ls"]).unwrap();
         assert_eq!(parsed.output.as_deref(), Some("x.bin"));

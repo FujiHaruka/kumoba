@@ -304,9 +304,9 @@
       "error": {
         "code": "usage",
         "message": "unexpected argument ls: exec takes only <id>",
-        "hint": "did you mean `kumoba exec sbx-1 -- ls -la`? `kumoba exec --help` shows the arguments"
+        "hint": "did you mean `kumoba exec sbx-1 -- ls ...`? `kumoba exec --help` shows the arguments"
       },
-      "jsonHint": "did you mean `kumoba exec --json sbx-1 -- ls -la`? `kumoba exec --help` shows the arguments"
+      "jsonHint": "did you mean `kumoba exec --json sbx-1 -- ls ...`? `kumoba exec --help` shows the arguments"
     },
     {
       "name": "a run without -- suggests it",
@@ -315,9 +315,9 @@
       "error": {
         "code": "usage",
         "message": "run takes no positional value, got python3",
-        "hint": "did you mean `kumoba run -- python3 -c 'print(1)'`? `kumoba run --help` shows the arguments"
+        "hint": "did you mean `kumoba run -- python3 ...`? `kumoba run --help` shows the arguments"
       },
-      "jsonHint": "did you mean `kumoba run --json -- python3 -c 'print(1)'`? `kumoba run --help` shows the arguments"
+      "jsonHint": "did you mean `kumoba run --json -- python3 ...`? `kumoba run --help` shows the arguments"
     },
     {
       "name": "the -- suggestion never echoes secrets",
@@ -572,6 +572,72 @@
         "message": "worker exited with exit code 125; the last lines of its log:\nkumoba-worker: the hypervisor refused\n\nlibkrun: no KVM",
         "hint": "retry; the daemon's log has the details",
         "status": 500
+      }
+    },
+    {
+      "name": "the -- suggestion never echoes --args, env or anything after the program",
+      "args": [
+        "exec",
+        "sbx-1",
+        "--args",
+        "{\"cwd\":\"/w\",\"env\":{\"API_KEY\":\"s3cret\"}}",
+        "--env",
+        "TOKEN=s3cret",
+        "curl",
+        "-H",
+        "Authorization: Bearer s3cret"
+      ],
+      "neverShows": "s3cret",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unexpected argument curl: exec takes only <id>",
+        "hint": "did you mean `kumoba exec sbx-1 --args ... --env ... -- curl ...`? `kumoba exec --help` shows the arguments"
+      },
+      "jsonHint": "did you mean `kumoba exec --json sbx-1 --args ... --env ... -- curl ...`? `kumoba exec --help` shows the arguments"
+    },
+    {
+      "name": "a suggestion for the env field never echoes the value",
+      "args": ["exec", "sbx-1", "envs=API_KEY=s3cret", "--", "ls"],
+      "neverShows": "s3cret",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown argument envs",
+        "hint": "did you mean `env=...`? `kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "an env value that is not key=value is not echoed",
+      "args": ["exec", "sbx-1", "env=s3cret", "--", "ls"],
+      "neverShows": "s3cret",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "env takes JSON or key=value pairs",
+        "hint": "`kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "env JSON that does not parse is not echoed",
+      "args": ["exec", "sbx-1", "env={\"API_KEY\": s3cret}", "--", "ls"],
+      "neverShows": "s3cret",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "env: not valid JSON",
+        "hint": "`kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "--args JSON with env that does not parse is not echoed",
+      "args": ["exec", "sbx-1", "--args", "{\"env\": s3cret}", "--", "ls"],
+      "neverShows": "s3cret",
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "--args: not valid JSON",
+        "hint": "`kumoba exec --help` shows the arguments"
       }
     }
   ]

@@ -49,7 +49,11 @@ export class UsageError extends Error {
   }
 }
 
-const secret = (name: string): boolean => name === "secrets" || name.startsWith("secrets.");
+const secret = (name: string): boolean =>
+  ["secrets", "env"].some((field) => name === field || name.startsWith(`${field}.`));
+
+const hiddenJson = (name: string, raw: string): boolean =>
+  secret(name) || (name === "--args" && (raw.includes("secrets") || raw.includes("env")));
 
 const shown = (name: string, value: string): string =>
   secret(name) ? `${name}=...` : `${name}=${value}`;
@@ -61,11 +65,10 @@ export function quote(token: string): string {
 
 function masked(tokens: readonly string[]): string[] {
   const out: string[] = [];
-  let hideNext: boolean | undefined;
+  let hideNext = false;
   for (const token of tokens) {
-    const always = hideNext;
-    hideNext = undefined;
-    if (always !== undefined && (always || token.includes("secrets"))) {
+    if (hideNext) {
+      hideNext = false;
       out.push("...");
       continue;
     }
@@ -74,7 +77,7 @@ function masked(tokens: readonly string[]): string[] {
       const eq = flag.indexOf("=");
       if (eq >= 0) out.push(`--${shown(flag.slice(0, eq), flag.slice(eq + 1))}`);
       else {
-        hideNext = secret(flag) ? true : flag === "args" ? false : undefined;
+        hideNext = flag === "args" || secret(flag);
         out.push(token);
       }
       continue;
@@ -155,8 +158,9 @@ function parseJson(raw: string, name: string): unknown {
   try {
     return JSON.parse(raw);
   } catch (error) {
-    const hidden = secret(name) || (name === "--args" && raw.includes("secrets"));
-    throw new UsageError(`${name}: ${hidden ? "not valid JSON" : (error as Error).message}`);
+    throw new UsageError(
+      `${name}: ${hiddenJson(name, raw) ? "not valid JSON" : (error as Error).message}`
+    );
   }
 }
 
@@ -268,7 +272,16 @@ function extraPositional(
   const token = tokens[at] as string;
   const trailing =
     spec.rest && !tokens.includes("--")
-      ? `did you mean \`${["kumoba", spec.name, ...masked(tokens.slice(0, at)), "--", ...tokens.slice(at)].map(quote).join(" ")}\`?`
+      ? `did you mean \`${[
+          "kumoba",
+          spec.name,
+          ...masked(tokens.slice(0, at)),
+          "--",
+          token,
+          ...(at + 1 < tokens.length ? ["..."] : []),
+        ]
+          .map(quote)
+          .join(" ")}\`?`
       : undefined;
   if (spec.positional.length > 0) {
     const takes = spec.positional.map((name) => `<${name}>`).join(" ");
@@ -367,7 +380,7 @@ export function parseArgs(
             const value = token.slice(eq + 1);
             throw new UsageError(
               `unknown argument ${key}`,
-              unknownKey(spec, key, (known) => shown(known, value))
+              unknownKey(spec, key, (known) => shown(known, secret(key) ? "..." : value))
             );
           }
           throw extraPositional(spec, tokens, index, parsed);

@@ -119,7 +119,7 @@ $ kumoba get sbx-404 --json
 {"error":{"code":"not_found","reason":"sandbox_not_found","message":"sandbox sbx-404 not found","hint":"`kumoba list` shows the sandboxes on this daemon","status":404}}
 ```
 
-An unknown command or argument names the closest match: `kumoba sandbox list` suggests `kumoba list`, `memory=2048` suggests `memory-mib=2048`, and `kumoba create default` suggests `image=default`. A program given to `exec` or `run` without `--`, as in `kumoba exec sbx-1 ls -la`, suggests `kumoba exec sbx-1 -- ls -la`. A suggestion never repeats a value meant for `secrets`; it shows `secrets=...` instead. `--json`, `-q`, `-o FILE` (or `--output=FILE`) and `--open` work before the command name too.
+An unknown command or argument names the closest match: `kumoba sandbox list` suggests `kumoba list`, `memory=2048` suggests `memory-mib=2048`, and `kumoba create default` suggests `image=default`. A program given to `exec` or `run` without `--`, as in `kumoba exec sbx-1 ls -la`, suggests `kumoba exec sbx-1 -- ls ...`. Errors and suggestions never repeat a value that may hold a credential: a value for `secrets` or `env` shows as `secrets=...` or `env=...`, an `--args` value and whatever follows the program as `...`, and JSON for them that does not parse is reported as `not valid JSON` without quoting it. `--json`, `-q`, `-o FILE` (or `--output=FILE`) and `--open` work before the command name too.
 
 `kumoba help errors` prints this table offline, for the installed version:
 

@@ -830,6 +830,7 @@ mod tests {
             let exit = i32::try_from(case["exit"].as_i64().unwrap()).unwrap();
             let (code, plain) = attempt(&catalog, case, args.clone(), false).await;
             assert_eq!(code, exit, "{name}: {plain}");
+            let hidden = case["neverShows"].as_str();
             if let Some(stderr) = case["stderr"].as_str() {
                 assert_eq!(plain, stderr, "{name}");
             } else {
@@ -857,6 +858,12 @@ mod tests {
             flagged.extend(args);
             let (code, json) = attempt(&catalog, case, flagged, true).await;
             assert_eq!(code, exit, "{name}");
+            if let Some(hidden) = hidden {
+                assert!(
+                    !plain.contains(hidden) && !json.contains(hidden),
+                    "{name} shows {hidden}: {plain}{json}"
+                );
+            }
             assert!(
                 json.starts_with("{\"error\":{\"code\":") && json.ends_with("}}\n"),
                 "{name}: {json}"

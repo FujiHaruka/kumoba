@@ -17,6 +17,7 @@ type Case = {
   response?: { status: number; headers?: Record<string, string>; body: unknown };
   messagePrefix?: string;
   stderr?: string;
+  neverShows?: string;
   exit: number;
   error: { code: string; reason?: string; message?: string; hint: string; status?: number };
   jsonHint?: string;
@@ -111,6 +112,10 @@ describe("CLI errors", () => {
 
       const flagged = await attempt(test, ["--json", ...test.args]);
       expect(flagged.code).toBe(test.exit);
+      if (test.neverShows !== undefined) {
+        expect(plain.stderr).not.toContain(test.neverShows);
+        expect(flagged.stderr).not.toContain(test.neverShows);
+      }
       expect(flagged.stderr.startsWith('{"error":{"code":')).toBe(true);
       expect(flagged.stderr.endsWith("}}\n")).toBe(true);
       const printed = JSON.parse(flagged.stderr) as { error: Record<string, unknown> };
@@ -173,7 +178,7 @@ describe("CLI errors", () => {
     expect(checked).toBeGreaterThan(20);
   });
 
-  it("suggests -- for a stray program without echoing secrets", () => {
+  it("suggests -- for a stray program without echoing values", () => {
     const spec = {
       name: "run",
       summary: "",
@@ -198,8 +203,7 @@ describe("CLI errors", () => {
     expect(() => parseArgs(spec, tokens)).toThrow(
       expect.objectContaining({
         message: "run takes no positional value, got echo",
-        suggestion:
-          "did you mean `kumoba run --secrets ... env=A=1 --output=out -- echo 'it'\\''s'`?",
+        suggestion: "did you mean `kumoba run --secrets ... env=... --output=out -- echo ...`?",
       })
     );
     expect(parseArgs(spec, ["--output=x.bin", "--", "ls"]).output).toBe("x.bin");
