@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
-env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_TARGET \
+env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_TARGET CARGO_PROFILE_RELEASE_STRIP=symbols \
   cargo build --release --locked -p kumoba-view-wasm --target wasm32-unknown-unknown
 wasm=target/wasm32-unknown-unknown/release/kumoba_view_wasm.wasm
 node -e '
