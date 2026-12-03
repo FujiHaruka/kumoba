@@ -2,8 +2,9 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { Code } from "@/components/home/code";
 import { InlineCode } from "@/components/home/inline-code";
-import { Terminal } from "@/components/home/terminal";
-import { homeCopy, macosInstall, quickstart, sdkSample } from "@/lib/home-copy";
+import { SceneFigure } from "@/components/home/scene";
+import { SceneMotion } from "@/components/home/scene-motion";
+import { homeCopy, installCommand, macosInstall, quickstart, sdkSample } from "@/lib/home-copy";
 import { i18n, type Lang, localePath } from "@/lib/i18n";
 import { alternates } from "@/lib/metadata";
 import { release, repoUrl } from "@/lib/repo";
@@ -37,7 +38,7 @@ export function HomePage({ lang }: { lang: Lang }) {
   const copy = homeCopy[lang];
   return (
     <main className="k-home mx-auto w-full max-w-(--fd-layout-width) px-4 sm:px-8 lg:px-12">
-      <section className="k-hero relative grid gap-10 pt-10 pb-14 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)] lg:items-center lg:gap-14 lg:pt-24 lg:pb-28">
+      <section className="k-hero relative grid gap-8 pt-10 pb-14 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)] lg:items-center lg:gap-12 lg:pt-20 lg:pb-24">
         <div className="min-w-0">
           <Link
             href="/changelog"
@@ -48,7 +49,10 @@ export function HomePage({ lang }: { lang: Lang }) {
           </Link>
           <h1 className="k-title mt-5 text-[clamp(2.4rem,1.5rem+4vw,4.25rem)] leading-[1.04] font-bold tracking-[-0.04em] text-balance">{copy.heading}</h1>
           <p className="mt-5 max-w-xl text-lg leading-relaxed text-pretty text-fd-muted-foreground">{copy.tagline}</p>
-          <div className="mt-8 flex flex-wrap gap-3">
+          <div className="mt-7 max-w-xl">
+            <Code code={installCommand} lang="sh" />
+          </div>
+          <div className="mt-6 flex flex-wrap gap-3">
             <Link href={copy.primary.url} className="k-button inline-flex min-h-11 items-center rounded-xl bg-fd-primary px-5 text-[15px] font-semibold text-fd-primary-foreground">
               {copy.primary.text}
             </Link>
@@ -60,20 +64,26 @@ export function HomePage({ lang }: { lang: Lang }) {
             </a>
           </div>
         </div>
-        <Terminal label={copy.terminalLabel} />
+        <SceneFigure name="lattice" label={copy.heroAlt} className="k-hero-figure" />
       </section>
 
-      <section aria-labelledby="features" className="border-t py-14 lg:py-20">
-        <h2 id="features" className="mb-6 text-2xl font-bold tracking-tight lg:text-3xl">{copy.featuresTitle}</h2>
-        <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 lg:gap-4">
-          {copy.features.map((feature) => (
-            <li key={feature.title} className="rounded-xl border bg-fd-card p-5">
-              <h3 className="font-semibold tracking-tight">{feature.title}</h3>
-              <p className="mt-1.5 text-[15px] leading-relaxed text-fd-muted-foreground">{feature.details}</p>
-            </li>
-          ))}
-        </ul>
-      </section>
+      {copy.sections.map((section, index) => (
+        <section
+          key={section.scene}
+          aria-labelledby={`feature-${section.scene}`}
+          className="grid items-center gap-6 border-t py-12 md:grid-cols-2 md:gap-12 lg:py-16"
+        >
+          <div className={`min-w-0 ${index % 2 === 1 ? "md:order-2" : ""}`}>
+            <h2 id={`feature-${section.scene}`} className="text-2xl font-bold tracking-tight lg:text-3xl">
+              {section.title}
+            </h2>
+            <p className="mt-3 max-w-md text-[17px] leading-relaxed text-pretty text-fd-muted-foreground">{section.body}</p>
+          </div>
+          <div className={`min-w-0 ${index % 2 === 1 ? "md:order-1" : ""}`}>
+            <SceneFigure name={section.scene} label={section.alt} labels={copy.sceneLabels} />
+          </div>
+        </section>
+      ))}
 
       <section aria-labelledby="code" className="grid gap-6 border-t py-14 lg:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] lg:items-start lg:gap-14 lg:py-20">
         <div className="min-w-0">
@@ -129,6 +139,7 @@ export function HomePage({ lang }: { lang: Lang }) {
         <p>{copy.footer}</p>
         <p className="mt-1">kumoba contributors</p>
       </footer>
+      <SceneMotion />
     </main>
   );
 }

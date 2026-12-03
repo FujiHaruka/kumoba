@@ -29,6 +29,46 @@ html:not(.dark) .shiki code span[style*="--shiki-light:#6E7781"] {
   color: #57606a;
 }
 
+:root {
+  --k-top: #e4ecea;
+  --k-left: #cfdbd9;
+  --k-right: #bccdca;
+  --k-line: #c9d6d3;
+  --k-muted: #4f6a6c;
+  --k-accent: #0e7068;
+  --k-glow: #14b8a6;
+  --k-fg: #0d1f21;
+}
+
+.dark {
+  --k-top: #1a2a2e;
+  --k-left: #122023;
+  --k-right: #0d181a;
+  --k-line: #1b2a2d;
+  --k-muted: #8aa29f;
+  --k-accent: #2dd4bf;
+  --k-glow: #5eead4;
+  --k-fg: #e4efed;
+}
+
+.k-scene {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.k-scene-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  fill: var(--k-muted);
+}
+
+.k-scene-caption {
+  font-size: 13px;
+  fill: var(--k-fg);
+}
+
 html {
   scrollbar-gutter: stable;
   -webkit-text-size-adjust: 100%;
@@ -46,7 +86,7 @@ html > body[data-scroll-locked] {
 
 .k-hero::before {
   position: absolute;
-  inset: -10% -20% -10% 25%;
+  inset: -10% -20% -10% 35%;
   z-index: -1;
   background: radial-gradient(closest-side, color-mix(in oklab, var(--color-fd-primary) 16%, transparent), transparent);
   content: "";
