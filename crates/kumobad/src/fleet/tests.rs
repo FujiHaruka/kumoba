@@ -2366,7 +2366,11 @@ async fn a_create_the_host_read_but_never_answered_is_not_placed_again() {
         body["message"].as_str().unwrap().contains("dropping"),
         "{body}"
     );
-    assert_eq!(body["mayExist"], true, "{body}");
+    assert_eq!(
+        (&body["mayExist"], body["reason"].as_str()),
+        (&Value::Bool(true), Some("may_exist")),
+        "{body}"
+    );
     assert_eq!(other.sandboxes(), 0, "the create ran on a second host");
 
     let mut alone = TestFleet::new(&[other.new_host(None)]).await;
@@ -2384,7 +2388,7 @@ async fn a_create_the_host_read_but_never_answered_is_not_placed_again() {
         "{body}"
     );
     assert!(
-        body.get("mayExist").is_none(),
+        body.get("mayExist").is_none() && body.get("reason").is_none(),
         "a create that never left the fleet: {body}"
     );
 }

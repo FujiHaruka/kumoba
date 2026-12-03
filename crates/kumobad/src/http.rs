@@ -99,7 +99,35 @@ async fn read_json_within<T: DeserializeOwned>(
     } else {
         bytes
     };
-    serde_json::from_slice(&bytes).map_err(|error| ApiError::bad_request(error.to_string()))
+    serde_json::from_slice(&bytes).map_err(|error| ApiError::bad_request(body_error(&error)))
+}
+
+fn body_error(error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let at = format!(" at line {} column {}", error.line(), error.column());
+    if !matches!(error.classify(), Category::Data) {
+        return format!("the request body is not valid JSON{at}");
+    }
+    let text = error.to_string();
+    let text = text.strip_suffix(&at).unwrap_or(&text);
+    let expected = text
+        .split_once(", expected ")
+        .map(|(_, expected)| format!(", expected {expected}"))
+        .unwrap_or_default();
+    for prefix in ["invalid type: ", "invalid value: "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let kind = rest
+                .split(['`', '"', ','])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            return format!("{prefix}{kind}{expected}{at}");
+        }
+    }
+    if text.starts_with("unknown variant ") {
+        return format!("unknown variant{expected}{at}");
+    }
+    format!("{text}{at}")
 }
 
 pub(crate) fn query(request: &Request<Incoming>) -> Vec<(String, String)> {
@@ -1947,6 +1975,37 @@ async fn preview(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_body_error_names_the_field_but_never_a_value() {
+        let error = |body: &str| {
+            super::body_error(
+                &serde_json::from_str::<crate::model::SecretsRequest>(body).expect_err("refused"),
+            )
+        };
+        assert_eq!(
+            error(r#"{"secrets":"S3CRET"}"#),
+            "invalid type: string, expected a sequence at line 1 column 19"
+        );
+        let item = error(r#"{"secrets":["S3CRET"]}"#);
+        assert!(
+            item.starts_with("invalid type: string, expected struct SecretSpec at line 1"),
+            "{item}"
+        );
+        assert_eq!(
+            error(r#"{"secrets":[{"name":"S3CRET"}]}"#),
+            "missing field `value` at line 1 column 29"
+        );
+        assert!(error(r#"{"secrets":[{"nope":1}]}"#).starts_with("unknown field `nope`, expected"),);
+        assert_eq!(
+            error(r#"{"secrets": S3CRET}"#),
+            "the request body is not valid JSON at line 1 column 13"
+        );
+        assert_eq!(
+            error(r#"{"secrets": ["#),
+            "the request body is not valid JSON at line 1 column 13"
+        );
+    }
+
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full, StreamBody};
     use hyper::{

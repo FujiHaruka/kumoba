@@ -268,6 +268,7 @@ fn may_exist(error: ApiError) -> Response<Body> {
         error.status(),
         serde_json::json!({
             "error": error.code(),
+            "reason": "may_exist",
             "message": format!("{error}; the sandbox may exist on that host, so look for it there before trying again"),
             "mayExist": true,
         }),
