@@ -245,7 +245,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
   };
 
   const server: Server = createServer((request, response) => {
-    void (async () => {
+    (async () => {
       if (request.headers.authorization !== `Bearer ${fake.token}`) {
         send(response, 401, { error: "unauthorized" });
         return;
@@ -745,7 +745,7 @@ export async function startFakeKumobad(): Promise<FakeKumobad> {
       } else {
         send(response, 404, { error: "not_found", message: "route not found" });
       }
-    })();
+    })().catch(() => response.destroy());
   });
   server.on("upgrade", (request, socket, head) => {
     if (
