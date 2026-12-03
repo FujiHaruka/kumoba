@@ -146,6 +146,73 @@ pub(crate) proof fn a_readable_move_fits_the_number_codes(step: Move, width: usi
 {
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+pub open spec fn covers(outer: Rect, inner: Rect) -> bool {
+    outer.x <= inner.x && inner.x + inner.width <= outer.x + outer.width && outer.y <= inner.y && inner.y
+        + inner.height <= outer.y + outer.height
+}
+
+pub open spec fn within(rect: Rect, width: int, height: int) -> bool {
+    rect.x + rect.width <= width && rect.y + rect.height <= height
+}
+
+pub open spec fn smaller(a: int, b: int) -> int {
+    if a <= b {
+        a
+    } else {
+        b
+    }
+}
+
+pub open spec fn larger(a: int, b: int) -> int {
+    if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+impl Rect {
+    pub open spec fn empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub fn union(self, other: Rect) -> (r: Rect)
+        ensures
+            self.empty() ==> r == other,
+            !self.empty() && other.empty() ==> r == self,
+            !self.empty() && !other.empty() && self.x + self.width <= usize::MAX && self.y + self.height
+                <= usize::MAX && other.x + other.width <= usize::MAX && other.y + other.height <= usize::MAX ==> {
+                &&& covers(r, self) && covers(r, other)
+                &&& r.x == smaller(self.x as int, other.x as int)
+                &&& r.y == smaller(self.y as int, other.y as int)
+                &&& r.x + r.width == larger(self.x + self.width, other.x + other.width)
+                &&& r.y + r.height == larger(self.y + self.height, other.y + other.height)
+            },
+            forall|width: int, height: int|
+                within(self, width, height) && within(other, width, height) ==> #[trigger] within(r, width, height),
+    {
+        if self.width == 0 || self.height == 0 {
+            return other;
+        }
+        if other.width == 0 || other.height == 0 {
+            return self;
+        }
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = self.x.saturating_add(self.width).max(other.x.saturating_add(other.width));
+        let bottom = self.y.saturating_add(self.height).max(other.y.saturating_add(other.height));
+        Rect { x, y, width: right - x, height: bottom - y }
+    }
+}
+
 }
 
 pub(crate) const TAG_INDEX: u8 = 0x00;
@@ -158,35 +225,6 @@ pub(crate) const TAG_RGB: u8 = 0xf0;
 pub(crate) const RUN_INLINE: usize = 15;
 
 pub(crate) const FLAG_KEY: u8 = 1;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rect {
-    pub x: usize,
-    pub y: usize,
-    pub width: usize,
-    pub height: usize,
-}
-
-impl Rect {
-    pub fn union(self, other: Rect) -> Rect {
-        if self.width == 0 || self.height == 0 {
-            return other;
-        }
-        if other.width == 0 || other.height == 0 {
-            return self;
-        }
-        let x = self.x.min(other.x);
-        let y = self.y.min(other.y);
-        let right = (self.x + self.width).max(other.x + other.width);
-        let bottom = (self.y + self.height).max(other.y + other.height);
-        Rect {
-            x,
-            y,
-            width: right - x,
-            height: bottom - y,
-        }
-    }
-}
 
 const LANES: usize = 16;
 
@@ -260,6 +298,40 @@ mod tests {
         assert!(Decoder::new(MAX_WIDTH + 1, 1).is_none());
         assert!(Encoder::new(MAX_WIDTH, 1).is_some());
         assert!(Encoder::new(1, MAX_HEIGHT + 1).is_none());
+    }
+
+    #[test]
+    fn a_union_covers_both_rects_and_never_overflows() {
+        let a = Rect {
+            x: 10,
+            y: 20,
+            width: 5,
+            height: 5,
+        };
+        let b = Rect {
+            x: 2,
+            y: 30,
+            width: 4,
+            height: 1,
+        };
+        let expected = Rect {
+            x: 2,
+            y: 20,
+            width: 13,
+            height: 11,
+        };
+        assert_eq!(a.union(b), expected);
+        assert_eq!(b.union(a), expected);
+        assert_eq!(a.union(Rect { width: 0, ..b }), a);
+        let edge = Rect {
+            x: usize::MAX - 1,
+            y: usize::MAX,
+            width: 3,
+            height: 1,
+        };
+        let joined = a.union(edge);
+        assert_eq!((joined.x, joined.y), (10, 20));
+        assert_eq!(joined.x + joined.width, usize::MAX);
     }
 
     #[test]
