@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Called by .github/workflows/pages.yml: the site moved from parassharmaa.github.io/kumoba to
-# kumoba.dev, so GitHub Pages now serves only redirects. For every page of the built site this
-# writes a stub at the same path that sends the reader to the same page on kumoba.dev, keeping
-# the query and hash, plus a 404.html that does the same for any other /kumoba/ path.
-#   scripts/build-site-redirects.sh <built site> <output directory>
+# Called by .github/workflows/pages.yml after scripts/build-site.sh: the site moved from
+# parassharmaa.github.io/kumoba to kumoba.dev, so GitHub Pages serves only redirects. For every
+# page Next.js prerendered this writes a stub at the page's old GitHub Pages path that sends the
+# reader to the same page on kumoba.dev, keeping the query and hash, plus a 404.html that does the
+# same for any other /kumoba/ path.
+#   scripts/build-site-redirects.sh <site/.next/server/app> <output directory>
 set -euo pipefail
-dist=${1:?usage: build-site-redirects.sh <built site> <output directory>}
-out=${2:?usage: build-site-redirects.sh <built site> <output directory>}
+app=${1:?usage: build-site-redirects.sh <site/.next/server/app> <output directory>}
+out=${2:?usage: build-site-redirects.sh <site/.next/server/app> <output directory>}
 site=https://kumoba.dev
-[[ -f "$dist/index.html" ]] || { echo "$dist has no index.html; build the site first" >&2; exit 1; }
+[[ -f "$app/index.html" ]] || { echo "$app has no index.html; build the site first" >&2; exit 1; }
 mkdir -p "$out"
 
 stub() {
@@ -33,15 +34,18 @@ HTML
 
 count=0
 while IFS= read -r file; do
-  page=${file#"$dist"/}
-  [[ "$page" == 404.html ]] && continue
-  path=${page%.html}
-  path=${path%index}
-  path=${path%/}
-  mkdir -p "$out/$(dirname "$page")"
-  stub "$site/$path" > "$out/$page"
+  route=${file#"$app"/}
+  route=${route%.html}
+  case "$route" in
+    _* | */_*) continue ;;
+    index) path="" old=index.html ;;
+    ja) path=ja old=ja/index.html ;;
+    *) path=$route old=$route.html ;;
+  esac
+  mkdir -p "$out/$(dirname "$old")"
+  stub "$site${path:+/$path}" > "$out/$old"
   count=$((count + 1))
-done < <(find "$dist" -name '*.html' | sort)
+done < <(find "$app" -name '*.html' | sort)
 
 cat > "$out/404.html" <<HTML
 <!doctype html>
