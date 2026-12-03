@@ -10,6 +10,8 @@ mod platform;
 pub use platform::HostPlatform;
 mod archive;
 mod bases;
+mod boot_failure;
+pub use boot_failure::BootFailure;
 mod desktop;
 mod disk_copy;
 mod disk_space;
@@ -74,6 +76,8 @@ pub enum Error {
     Busy,
     #[error("boot failed: {0}")]
     Boot(String),
+    #[error("boot failed: {0}")]
+    BootFailed(BootFailure),
     #[error("guest operation failed: {0}")]
     Guest(String),
     #[error("guest connection failed; operation outcome may be unknown: {0}")]
