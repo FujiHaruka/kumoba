@@ -6,7 +6,7 @@
 2. Run the installer again:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/Parassharmaa/kumoba/main/scripts/install.sh | bash
+   curl -fsSL https://kumoba.dev/install.sh | bash
    ```
 
    It replaces the binaries and downloads the new image when the version changed. Your sandboxes stay.
@@ -20,7 +20,7 @@ Read the [changelog](/changelog) first. While kumoba is alpha, a minor version (
 ## Install a specific version
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Parassharmaa/kumoba/main/scripts/install.sh | KUMOBA_VERSION=@version@ bash
+curl -fsSL https://kumoba.dev/install.sh | KUMOBA_VERSION=@version@ bash
 ```
 
 ## Uninstall

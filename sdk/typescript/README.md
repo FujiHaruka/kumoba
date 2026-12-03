@@ -6,7 +6,7 @@
 
 TypeScript SDK and CLI for [kumoba](https://github.com/Parassharmaa/kumoba): fast sandboxes for AI agents, each a real VM that boots in under a second. Talks to a `kumobad` daemon over a Unix socket or loopback TCP. Depends only on `zod`; needs Node 20.3 or later.
 
-> **Alpha.** APIs and formats may change between 0.x releases. Docs: [parassharmaa.github.io/kumoba](https://parassharmaa.github.io/kumoba/).
+> **Alpha.** APIs and formats may change between 0.x releases. Docs: [kumoba.dev](https://kumoba.dev).
 
 ```sh
 npm install kumoba
@@ -15,7 +15,7 @@ npm install kumoba
 You also need a running `kumobad`. The one-line installer puts it and a guest image in `~/.kumoba`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Parassharmaa/kumoba/main/scripts/install.sh | bash
+curl -fsSL https://kumoba.dev/install.sh | bash
 ~/.kumoba/bin/kumobad
 ```
 
@@ -63,7 +63,7 @@ addEventListener("keydown", (event) => viewer.key(event));
 addEventListener("keyup", (event) => viewer.key(event));
 ```
 
-See [Show it in your own page](https://parassharmaa.github.io/kumoba/guide/live-view-anywhere#show-it-in-your-own-page).
+See [Show it in your own page](https://kumoba.dev/guide/live-view-anywhere#show-it-in-your-own-page).
 
 ## Connecting
 

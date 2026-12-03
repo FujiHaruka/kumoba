@@ -2,50 +2,55 @@
 layout: home
 title: kumoba
 titleTemplate: Fast sandboxes for AI agents
+description: Fast sandboxes for AI agents. Each sandbox is a real VM that boots in under a second, on your laptop, your servers or your cloud.
 
-hero:
-  name: kumoba
-  text: Fast sandboxes for AI agents
+home:
+  badge: alpha
+  title: Fast sandboxes for AI agents
   tagline: Real VMs that boot in under a second. Run them on your laptop, your servers or your cloud.
-  image:
-    src: /hero-terminal.svg
-    alt: A terminal running kumoba run, create, exec and desktop
   actions:
-    - theme: brand
-      text: Get started
+    - text: Get started
       link: /getting-started
-    - theme: alt
-      text: CLI
+      brand: true
+    - text: CLI reference
       link: /cli
-    - theme: alt
-      text: GitHub
+    - text: GitHub
       link: https://github.com/Parassharmaa/kumoba
-
-features:
-  - title: Fast
-    details: Create, boot, run and delete in about half a second.
-  - title: Real VMs
-    details: Each sandbox has its own kernel, not a shared one.
-  - title: Built for agents
-    details: A CLI and SDKs where every command has a JSON Schema.
-  - title: Safe by default
-    details: Egress allowlists, hidden secrets, a log of every connection.
-  - title: Live desktop
-    details: Watch and drive a sandbox's desktop from your browser in kumoba's own viewer, on Linux and macOS sandboxes.
-  - title: Runs anywhere
-    details: Your laptop, your servers, your cloud. Apache-2.0.
+  terminal: A terminal that installs kumoba, starts the daemon, runs code in a sandbox and opens its desktop
+  featuresTitle: Why kumoba
+  features:
+    - title: Fast
+      details: Create, boot, run and delete in about half a second.
+    - title: Real VMs
+      details: Each sandbox has its own kernel, not a shared one.
+    - title: Built for agents
+      details: A CLI and SDKs where every command has a JSON Schema.
+    - title: Safe by default
+      details: Egress allowlists, hidden secrets, a log of every connection.
+    - title: Live desktop
+      details: Watch and drive a sandbox's desktop from your browser in kumoba's own viewer, on Linux and macOS sandboxes.
+    - title: Runs anywhere
+      details: Your laptop, your servers, your cloud. Apache-2.0.
+  codeTitle: Use it from code
+  quickstartTitle: Quick start
 ---
 
-<div class="quick-start">
+<HomePage>
+<template #code-text>
 
-## Quick start <span class="alpha-pill">alpha</span>
+Install the SDK with `npm install kumoba`. `new Kumoba()` finds the daemon by itself, and `run` returns the guest's exit code, stdout and stderr.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/Parassharmaa/kumoba/main/scripts/install.sh | bash
-export PATH="$HOME/.kumoba/bin:$PATH"
-kumobad &
-kumoba run -- python3 -c 'print(21 * 2)'
-```
+Read the [TypeScript SDK](/typescript), [Rust](/rust) or [HTTP API](/http-api) reference.
+
+</template>
+<template #code>
+
+<<< @/snippets/sdk.ts
+
+</template>
+<template #quickstart>
+
+<<< @/snippets/quickstart.sh
 
 On macOS install libkrun first: `brew tap slp/krun && brew install slp/krun/libkrun slp/krun/libkrunfw zstd`. The [getting started guide](/getting-started) walks through the rest.
 
@@ -56,4 +61,5 @@ On macOS install libkrun first: `brew tap slp/krun && brew install slp/krun/libk
 | Rust | [`cargo install kumobad`](https://crates.io/crates/kumobad) · [`cargo add kumoba`](https://crates.io/crates/kumoba) · [docs.rs](https://docs.rs/kumoba) |
 | Project | [GitHub](https://github.com/Parassharmaa/kumoba) · [Changelog](/changelog) · [Security](/security) |
 
-</div>
+</template>
+</HomePage>

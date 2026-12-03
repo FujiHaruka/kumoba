@@ -33,7 +33,7 @@ kumobaはアルファ版です。HTTP API、CLI、SDK、イメージ形式はリ
 2. kumobaをインストールし、`PATH`に追加します:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/Parassharmaa/kumoba/main/scripts/install.sh | bash
+   curl -fsSL https://kumoba.dev/install.sh | bash
    export PATH="$HOME/.kumoba/bin:$PATH"     # シェルのプロファイルにも追記してください
    ```
 
