@@ -71,7 +71,7 @@ export function HomePage({ lang }: { lang: Lang }) {
         <h2 id="demo" className="text-2xl font-bold tracking-tight lg:text-3xl">{copy.demoTitle}</h2>
         <p className="mt-3 max-w-2xl text-[17px] leading-relaxed text-pretty text-fd-muted-foreground">{copy.demoBody}</p>
         <video
-          className="mt-6 aspect-[16/10] w-full max-w-4xl rounded-xl border bg-fd-muted"
+          className="mt-6 aspect-[2/1] w-full max-w-4xl rounded-xl border bg-fd-muted"
           src="/demo.mp4"
           aria-label={copy.demoLabel}
           autoPlay

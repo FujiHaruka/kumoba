@@ -13,7 +13,7 @@ Each sandbox is a real VM that boots in under a second, on your laptop, your ser
 [![npm](https://img.shields.io/npm/v/kumoba?label=npm)](https://www.npmjs.com/package/kumoba)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-<img src="docs/assets/demo.gif" alt="A terminal runs Python in a fresh kumoba VM, creates and starts a sandbox, runs commands in it, then opens its desktop in the browser, where a terminal is typed into through the live view" width="820">
+<img src="https://raw.githubusercontent.com/Parassharmaa/kumoba/main/docs/assets/demo.gif" alt="A terminal runs Python in a fresh kumoba VM, creates and starts a sandbox, runs commands in it, then opens its desktop in the browser, where a terminal is typed into through the live view" width="820">
 
 </div>
 
