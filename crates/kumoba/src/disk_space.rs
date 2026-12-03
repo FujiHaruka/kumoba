@@ -1,3 +1,5 @@
+mod room;
+
 use crate::{Error, Result};
 use std::{
     collections::HashMap,
@@ -138,11 +140,8 @@ impl DiskGuard {
             Err(_) if self.min_free_bytes == 0 => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let still_to_write = pending
-            .values()
-            .map(Pending::remaining)
-            .fold(0, u64::saturating_add);
-        let free_bytes = space.free_bytes.saturating_sub(still_to_write);
+        let still_to_write: Vec<u64> = pending.values().map(Pending::remaining).collect();
+        let free_bytes = room::unclaimed(space.free_bytes, &still_to_write);
         let min_free_bytes = self.min_free_bytes.saturating_add(spare);
         if free_bytes < bytes.saturating_add(min_free_bytes) {
             return Err(Error::DiskFull {
