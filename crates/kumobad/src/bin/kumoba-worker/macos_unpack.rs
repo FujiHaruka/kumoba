@@ -9,13 +9,29 @@ use std::{
 const CHUNK: usize = 64 << 20;
 const BLOCK: usize = 4096;
 
-pub fn main(args: Vec<String>) -> io::Result<()> {
+pub fn unpack_main(args: Vec<String>) -> io::Result<()> {
     let [target] = args.as_slice() else {
         return Err(io::Error::other(
             "usage: kumoba-worker unpack-image <file> < raw-image",
         ));
     };
     unpack(&mut io::stdin().lock(), Path::new(target), CHUNK).map(|_| ())
+}
+
+pub fn sparsify_main(args: Vec<String>) -> io::Result<()> {
+    let [target] = args.as_slice() else {
+        return Err(io::Error::other(
+            "usage: kumoba-worker sparsify-image <file>",
+        ));
+    };
+    sparsify(Path::new(target))
+}
+
+fn sparsify(target: &Path) -> io::Result<()> {
+    let file = OpenOptions::new().read(true).write(true).open(target)?;
+    file.sync_all()?;
+    punch_zeros(&file, 0, file.metadata()?.len())?;
+    file.sync_all()
 }
 
 fn unpack(input: &mut impl Read, target: &Path, chunk: usize) -> io::Result<u64> {
@@ -112,7 +128,7 @@ fn punch_zeros(file: &File, start: u64, end: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
     const MIB: usize = 1 << 20;
 
@@ -154,6 +170,52 @@ mod tests {
         unpack(&mut &bytes[..], &target, MIB).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), bytes);
         assert_eq!(std::fs::metadata(&target).unwrap().blocks(), 0);
+    }
+
+    #[test]
+    fn sparsifying_an_unpacked_image_keeps_its_bytes_and_frees_its_zeros() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("default.raw");
+        let bytes = image();
+        std::fs::write(&target, &bytes).unwrap();
+        let before = std::fs::metadata(&target).unwrap();
+        sparsify(&target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        let data = bytes.chunks(BLOCK).filter(|block| !zero(block)).count();
+        let after = std::fs::metadata(&target).unwrap();
+        assert!(after.blocks() * 512 <= (data * BLOCK) as u64 + MIB as u64);
+        assert!(after.blocks() < before.blocks());
+        let modified = after.modified().unwrap();
+        sparsify(&target).unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().modified().unwrap(),
+            modified
+        );
+    }
+
+    #[test]
+    fn a_clone_made_before_sparsifying_keeps_its_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("default.raw");
+        let clone = directory.path().join("root.raw");
+        let bytes = image();
+        std::fs::write(&target, &bytes).unwrap();
+        let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            unsafe { libc::clonefile(path(&target).as_ptr(), path(&clone).as_ptr(), 0) },
+            0
+        );
+        sparsify(&target).unwrap();
+        let mut written = bytes.clone();
+        written[5 * MIB] = 3;
+        OpenOptions::new()
+            .write(true)
+            .open(&clone)
+            .unwrap()
+            .write_all_at(&[3], 5 * MIB as u64)
+            .unwrap();
+        assert_eq!(std::fs::read(&clone).unwrap(), written);
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
     }
 
     #[test]

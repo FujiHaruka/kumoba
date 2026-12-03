@@ -39,8 +39,17 @@ fn main() {
         return;
     }
     #[cfg(target_os = "macos")]
-    if std::env::args().nth(1).as_deref() == Some("unpack-image") {
-        if let Err(error) = macos_unpack::main(std::env::args().skip(2).collect()) {
+    if let Some(command) = std::env::args()
+        .nth(1)
+        .filter(|command| ["unpack-image", "sparsify-image"].contains(&command.as_str()))
+    {
+        let args = std::env::args().skip(2).collect();
+        let result = if command == "unpack-image" {
+            macos_unpack::unpack_main(args)
+        } else {
+            macos_unpack::sparsify_main(args)
+        };
+        if let Err(error) = result {
             eprintln!("kumoba-worker: {error}");
             std::process::exit(1);
         }

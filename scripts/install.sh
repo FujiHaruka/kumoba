@@ -67,13 +67,16 @@ rm -rf "${home:?}/bin" "${home:?}/lib"
 zstd -dc "$work/$tarball" | tar -xf - -C "$home"
 
 # APFS turns most of the holes zstd --sparse leaves into allocated zeros (a 1.5 GB image took
-# 4.7 GB), so on macOS kumoba-worker writes the image and punches its zero blocks out again.
-# An older kumoba-worker has no unpack-image and fails the empty probe, so zstd unpacks instead.
+# 4.7 GB), so on macOS kumoba-worker writes the image and punches its zero blocks out again, and
+# punches them out of an image installed before. An older kumoba-worker has neither command and
+# fails the empty probe, so zstd unpacks instead.
+punches=false
+if [[ "$platform" == macos-* ]] && "$home/bin/kumoba-worker" unpack-image "$work/probe" < /dev/null 2>/dev/null; then
+  punches=true
+fi
 unpack() {
-  if [[ "$platform" == macos-* ]] && "$home/bin/kumoba-worker" unpack-image "$work/probe" < /dev/null 2>/dev/null; then
-    zstd -dc "$1" | "$home/bin/kumoba-worker" unpack-image "$2"
-  else
-    zstd -d -q -f --sparse "$1" -o "$2"
+  if $punches; then zstd -dc "$1" | "$home/bin/kumoba-worker" unpack-image "$2"
+  else zstd -d -q -f --sparse "$1" -o "$2"
   fi
 }
 
@@ -81,6 +84,9 @@ if [[ "$image" != none ]]; then
   marker="$home/images/$image.raw.version"
   if [[ -f "$home/images/$image.raw" && "$(cat "$marker" 2>/dev/null)" == "$version" ]]; then
     say "Image $image $version is already installed"
+    if $punches && ! "$home/bin/kumoba-worker" sparsify-image "$home/images/$image.raw"; then
+      say "Could not free the unused space in the $image image; it still works as it is"
+    fi
   else
     asset="kumoba-image-$image-$version-$arch.raw.zst"
     say "Downloading the $image image"
