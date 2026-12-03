@@ -32,6 +32,12 @@ pub enum ApiError {
         code: &'static str,
         message: String,
     },
+    #[error("{message}")]
+    Reasoned {
+        status: u16,
+        reason: &'static str,
+        message: String,
+    },
     #[error(transparent)]
     Sandbox(#[from] kumoba::Error),
     #[error(transparent)]
@@ -41,7 +47,9 @@ pub enum ApiError {
 impl ApiError {
     pub fn status(&self) -> u16 {
         match self {
-            ApiError::Status(status, _) | ApiError::Coded { status, .. } => *status,
+            ApiError::Status(status, _)
+            | ApiError::Coded { status, .. }
+            | ApiError::Reasoned { status, .. } => *status,
             ApiError::Sandbox(kumoba::Error::InvalidInput(_)) => 400,
             ApiError::Sandbox(kumoba::Error::NotRunning) => 409,
             ApiError::Sandbox(kumoba::Error::Deleted) => 404,
@@ -80,8 +88,51 @@ impl ApiError {
         }
     }
 
-    pub fn not_found() -> Self {
-        ApiError::Status(404, "sandbox not found".into())
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            ApiError::Reasoned { reason, .. } => Some(reason),
+            ApiError::Sandbox(kumoba::Error::NotRunning) => Some("not_started"),
+            ApiError::Sandbox(kumoba::Error::Busy | kumoba::Error::InUse) => Some("busy"),
+            ApiError::Sandbox(kumoba::Error::Deleted) => Some("sandbox_not_found"),
+            _ => None,
+        }
+    }
+
+    pub fn sandbox_not_found(id: &str) -> Self {
+        ApiError::Reasoned {
+            status: 404,
+            reason: "sandbox_not_found",
+            message: format!("sandbox {id} not found"),
+        }
+    }
+
+    pub fn not_started(id: &str) -> Self {
+        ApiError::Reasoned {
+            status: 409,
+            reason: "not_started",
+            message: format!("sandbox {id} is not started"),
+        }
+    }
+
+    pub fn unknown_image(name: &str, available: &[String]) -> Self {
+        let available = if available.is_empty() {
+            "none".to_string()
+        } else {
+            available.join(", ")
+        };
+        ApiError::Reasoned {
+            status: 400,
+            reason: "unknown_image",
+            message: format!("unknown image {name}; the images here are: {available}"),
+        }
+    }
+
+    pub fn invalid_cursor() -> Self {
+        ApiError::Reasoned {
+            status: 400,
+            reason: "invalid_cursor",
+            message: "invalid cursor".into(),
+        }
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -342,7 +393,7 @@ impl Entry {
 
     fn admit(&self, state: State) -> ApiResult<()> {
         if state != State::Running {
-            return Err(ApiError::Status(409, "sandbox is not started".into()));
+            return Err(ApiError::not_started(&self.meta().id));
         }
         self.touch();
         Ok(())
@@ -1057,7 +1108,7 @@ impl Service {
             .images
             .get(name)
             .cloned()
-            .ok_or_else(|| ApiError::bad_request(format!("unknown image {name}")))
+            .ok_or_else(|| ApiError::unknown_image(name, &self.image_names()))
     }
 
     pub async fn entry(&self, id: &str) -> ApiResult<Arc<Entry>> {
@@ -1066,7 +1117,7 @@ impl Service {
             .await
             .get(id)
             .cloned()
-            .ok_or_else(ApiError::not_found)
+            .ok_or_else(|| ApiError::sandbox_not_found(id))
     }
 
     fn try_observe(&self, entry: &Entry) -> kumoba::Result<Option<State>> {
@@ -3491,6 +3542,83 @@ mod tests {
         assert!(freed.is_ok());
     }
 
+    #[test]
+    fn a_shared_code_carries_the_reason_behind_it() {
+        let cases = [
+            (
+                ApiError::Sandbox(kumoba::Error::NotRunning),
+                409,
+                "conflict",
+                Some("not_started"),
+            ),
+            (
+                ApiError::Sandbox(kumoba::Error::Busy),
+                409,
+                "conflict",
+                Some("busy"),
+            ),
+            (
+                ApiError::Sandbox(kumoba::Error::InUse),
+                409,
+                "conflict",
+                Some("busy"),
+            ),
+            (
+                ApiError::Sandbox(kumoba::Error::Deleted),
+                404,
+                "not_found",
+                Some("sandbox_not_found"),
+            ),
+            (
+                ApiError::sandbox_not_found("sbx-1"),
+                404,
+                "not_found",
+                Some("sandbox_not_found"),
+            ),
+            (
+                ApiError::not_started("sbx-1"),
+                409,
+                "conflict",
+                Some("not_started"),
+            ),
+            (
+                ApiError::unknown_image("x", &[]),
+                400,
+                "invalid_request",
+                Some("unknown_image"),
+            ),
+            (
+                ApiError::invalid_cursor(),
+                400,
+                "invalid_request",
+                Some("invalid_cursor"),
+            ),
+            (ApiError::not_idle(5), 409, "not_idle", None),
+            (
+                ApiError::Sandbox(kumoba::Error::Capacity),
+                429,
+                "capacity",
+                None,
+            ),
+            (ApiError::bad_request("bad"), 400, "invalid_request", None),
+        ];
+        for (error, status, code, reason) in cases {
+            assert_eq!(
+                (error.status(), error.code(), error.reason()),
+                (status, code, reason),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            ApiError::not_started("sbx-1").to_string(),
+            "sandbox sbx-1 is not started"
+        );
+        assert_eq!(
+            ApiError::unknown_image("nope", &["default".into(), "macos".into()]).to_string(),
+            "unknown image nope; the images here are: default, macos"
+        );
+    }
+
     #[tokio::test]
     async fn reaching_a_running_sandbox_counts_as_activity() {
         let root = tempfile::tempdir().unwrap();
@@ -3498,7 +3626,11 @@ mod tests {
         entry.activity_ms.store(0, Ordering::SeqCst);
         assert!(matches!(
             entry.admit(State::Stopped),
-            Err(ApiError::Status(409, _))
+            Err(ApiError::Reasoned {
+                status: 409,
+                reason: "not_started",
+                ..
+            })
         ));
         assert_eq!(entry.snapshot().activity_ms, 0);
         entry.admit(State::Running).unwrap();

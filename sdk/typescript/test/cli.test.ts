@@ -370,7 +370,7 @@ describe("kumoba CLI", () => {
     expect(await main(["get", "missing"], io())).toBe(1);
     const unreachable = io({ KUMOBA_URL: "unix:///nonexistent/kumobad.sock", KUMOBA_TOKEN: "t" });
     expect(await main(["images"], unreachable)).toBe(3);
-    expect(err.join("")).toContain("Start it with `kumobad`");
+    expect(err.join("")).toContain("start it with `kumobad`");
   });
 });
 

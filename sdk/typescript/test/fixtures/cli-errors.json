@@ -1,0 +1,272 @@
+{
+  "cases": [
+    {
+      "name": "an unknown sandbox names its id and points at list",
+      "args": ["get", "sbx-404"],
+      "response": {
+        "status": 404,
+        "body": {
+          "error": "not_found",
+          "reason": "sandbox_not_found",
+          "message": "sandbox sbx-404 not found"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "not_found",
+        "reason": "sandbox_not_found",
+        "message": "sandbox sbx-404 not found",
+        "hint": "`kumoba list` shows the sandboxes on this daemon",
+        "status": 404
+      }
+    },
+    {
+      "name": "a 404 without a reason, as from an older daemon, still gets a hint",
+      "args": ["get", "sbx-404"],
+      "response": {
+        "status": 404,
+        "body": { "error": "not_found", "message": "sandbox not found" }
+      },
+      "exit": 1,
+      "error": {
+        "code": "not_found",
+        "message": "sandbox not found",
+        "hint": "`kumoba list` shows the sandboxes; `kumoba version` shows both versions",
+        "status": 404
+      }
+    },
+    {
+      "name": "exec on a stopped sandbox says how to start it",
+      "args": ["exec", "sbx-1", "--", "ls", "--json"],
+      "response": {
+        "status": 409,
+        "body": {
+          "error": "conflict",
+          "reason": "not_started",
+          "message": "sandbox sbx-1 is not started"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "conflict",
+        "reason": "not_started",
+        "message": "sandbox sbx-1 is not started",
+        "hint": "start it with `kumoba start sbx-1`",
+        "status": 409
+      }
+    },
+    {
+      "name": "a busy sandbox says to retry and where to look",
+      "args": ["start", "sbx-1"],
+      "response": {
+        "status": 409,
+        "body": {
+          "error": "conflict",
+          "reason": "busy",
+          "message": "sandbox has a pending disk operation"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "conflict",
+        "reason": "busy",
+        "message": "sandbox has a pending disk operation",
+        "hint": "retry shortly; `kumoba get sbx-1` shows activeOperations",
+        "status": 409
+      }
+    },
+    {
+      "name": "an unknown image points at images",
+      "args": ["create", "image=nope"],
+      "response": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "reason": "unknown_image",
+          "message": "unknown image nope; the images here are: default"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "invalid_request",
+        "reason": "unknown_image",
+        "message": "unknown image nope; the images here are: default",
+        "hint": "`kumoba images` lists them",
+        "status": 400
+      }
+    },
+    {
+      "name": "an unreadable cursor says to start over",
+      "args": ["events", "cursor=zzz"],
+      "response": {
+        "status": 400,
+        "body": {
+          "error": "invalid_request",
+          "reason": "invalid_cursor",
+          "message": "invalid cursor"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "invalid_request",
+        "reason": "invalid_cursor",
+        "message": "invalid cursor",
+        "hint": "run `kumoba events` without --cursor to start from the beginning",
+        "status": 400
+      }
+    },
+    {
+      "name": "a refused token names where it came from",
+      "args": ["list"],
+      "catalog": false,
+      "response": {
+        "status": 401,
+        "body": {
+          "error": "unauthorized",
+          "message": "the bearer token is missing or does not match this daemon's token"
+        }
+      },
+      "exit": 1,
+      "error": {
+        "code": "unauthorized",
+        "message": "the bearer token is missing or does not match this daemon's token",
+        "hint": "kumoba sent the token from KUMOBA_TOKEN; it must match the daemon's token file",
+        "status": 401
+      }
+    },
+    {
+      "name": "a full host says when to retry",
+      "args": ["create", "image=default", "--start"],
+      "response": {
+        "status": 429,
+        "headers": { "retry-after": "5" },
+        "body": { "error": "capacity", "message": "running sandbox capacity exhausted" }
+      },
+      "exit": 1,
+      "error": {
+        "code": "capacity",
+        "message": "running sandbox capacity exhausted",
+        "hint": "retry in 5 s, or `kumoba capacity` shows the slots in use",
+        "status": 429
+      }
+    },
+    {
+      "name": "a command that fails in the guest carries the daemon's code",
+      "args": ["exec", "sbx-1", "--", "nope"],
+      "response": {
+        "status": 200,
+        "body": "{\"type\":\"error\",\"error\":\"guest_error\",\"message\":\"guest operation failed: no such program\"}\n"
+      },
+      "exit": 1,
+      "error": {
+        "code": "guest_error",
+        "message": "guest operation failed: no such program",
+        "hint": "`kumoba get sbx-1` shows the sandbox; the message is the guest's"
+      }
+    },
+    {
+      "name": "a run whose command fails has no id to name, so its hint names none",
+      "args": ["run", "--", "nope"],
+      "response": {
+        "status": 200,
+        "body": "{\"type\":\"sandbox\",\"id\":\"sbx-9\"}\n{\"type\":\"error\",\"error\":\"guest_error\",\"message\":\"guest operation failed: no such program\"}\n"
+      },
+      "exit": 1,
+      "error": {
+        "code": "guest_error",
+        "message": "guest operation failed: no such program",
+        "hint": "the message is the guest's"
+      }
+    },
+    {
+      "name": "an unknown two-word command suggests the second word",
+      "args": ["sandbox", "list"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown command sandbox",
+        "hint": "did you mean `kumoba list`? `kumoba help` lists commands"
+      }
+    },
+    {
+      "name": "a misspelt command suggests the closest",
+      "args": ["lsit"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown command lsit",
+        "hint": "did you mean `kumoba list`? `kumoba help` lists commands"
+      }
+    },
+    {
+      "name": "a command with no close match points at help",
+      "args": ["teleport"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown command teleport",
+        "hint": "`kumoba help` lists commands"
+      }
+    },
+    {
+      "name": "an unknown key suggests the closest argument with its value",
+      "args": ["create", "image=default", "memory=2048"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown argument memory",
+        "hint": "did you mean `memory-mib=2048`? `kumoba create --help` shows the arguments"
+      }
+    },
+    {
+      "name": "an unknown option suggests the closest flag",
+      "args": ["create", "--memory", "2048"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unknown option --memory",
+        "hint": "did you mean `--memory-mib`? `kumoba create --help` shows the arguments"
+      }
+    },
+    {
+      "name": "a positional value a command does not take suggests the key",
+      "args": ["create", "default"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "create takes no positional value, got default",
+        "hint": "did you mean `image=default`? `kumoba create --help` shows the arguments"
+      }
+    },
+    {
+      "name": "one positional too many names what the command takes",
+      "args": ["get", "sbx-1", "sbx-2"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "unexpected argument sbx-2: get takes only <id>",
+        "hint": "`kumoba get --help` shows the arguments"
+      }
+    },
+    {
+      "name": "missing arguments point at the command's help",
+      "args": ["exec"],
+      "exit": 2,
+      "error": {
+        "code": "usage",
+        "message": "missing id, argv",
+        "hint": "`kumoba exec --help` shows the arguments"
+      }
+    },
+    {
+      "name": "an unreachable daemon says how to start one",
+      "args": ["list"],
+      "unreachable": true,
+      "exit": 3,
+      "error": {
+        "code": "unreachable",
+        "hint": "start it with `kumobad`, or point KUMOBA_URL at a running daemon"
+      }
+    }
+  ]
+}

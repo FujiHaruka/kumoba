@@ -10,12 +10,12 @@ curl --unix-socket ~/.kumoba/kumobad.sock -H "authorization: Bearer $(cat ~/.kum
 
 `GET /v1/commands` → `{"version": "@version@", "commands": [...]}` describes every route below in machine-readable form: `name`, `summary`, `method`, `path`, the `positional` path arguments, the `rest` argument that takes a trailing list, `input` (`none`, `json` or `bytes`), `output` (`json`, `events`, `bytes` or `terminal`), `in` (whether each argument goes in the path, query, JSON body or raw body) and `inputSchema`, a JSON Schema covering all of them. The `kumoba` CLI is built on this route alone, and the schemas can be handed to a model as tool definitions.
 
-Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP status. `error` is one of these codes:
+Errors are JSON: `{"error": "<code>", "message": "<detail>"}` with an HTTP status. Some also carry `reason`, a stable tag for the case when one code covers several: `sandbox_not_found` (404 `not_found`, no sandbox with that id; the message names it), `not_started` and `busy` (409 `conflict`: the sandbox is stopped, or another call holds its disk), and `unknown_image` and `invalid_cursor` (400 `invalid_request`; an unknown image's message lists the images there are). A [fleet](#fleet) relays a host's `reason` unchanged. A kumobad from 0.14 or earlier sends no `reason`, so branch on `error` first. `error` is one of these codes:
 
 | Status | `error` | When |
 | --- | --- | --- |
 | 400 | `invalid_request` | The body, a path or query argument, a cursor or a `label` filter is not valid, the query has a parameter the route does not take, or the daemon refuses a value, such as an unknown image |
-| 401 | `unauthorized` | The bearer token is missing or wrong. This reply has no `message` |
+| 401 | `unauthorized` | The bearer token is missing or wrong. A kumobad from 0.14 or earlier sends no `message` with it |
 | 403 | `forbidden` | A preview token is invalid or expired |
 | 404 | `not_found` | No such sandbox or route. The preview listener answers this for anything but a preview |
 | 408 | `request_timeout` | The request body did not arrive in time: 30 s for a JSON or preview body, and an upload that sends nothing for 60 s |
@@ -272,7 +272,7 @@ A bare `argv[0]` such as `python3` is looked up on the guest's `PATH` through `/
 {"type":"exit","exitCode":0,"timedOut":false}
 ```
 
-`data` is base64. The final event is either `exit` (`exitCode` is `null` and `timedOut` is `true` when the timeout hit; `signal` is set when a signal ended the process) or `{"type":"error","message":"..."}` when the command could not be started. Closing the connection kills the process group inside the guest.
+`data` is base64. The final event is either `exit` (`exitCode` is `null` and `timedOut` is `true` when the timeout hit; `signal` is set when a signal ended the process) or `{"type":"error","error":"<code>","message":"..."}` when the command could not be started, with `error` one of the codes above, such as `guest_error` (a kumobad from 0.14 or earlier sends no `error`). Closing the connection kills the process group inside the guest.
 
 ### One-shot
 

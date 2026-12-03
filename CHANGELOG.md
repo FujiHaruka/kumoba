@@ -4,6 +4,18 @@ All notable changes to kumoba are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+Upgrade notes: the `kumoba` CLI's error output changed. A failure now prints `kumoba: <message> [<code>]` and a second line, `hint: <next step>`, instead of one line ending in `(HTTP <status>)`, so a script that matched the old line must match the code instead, or pass `--json` and read the JSON object on stderr. Exit statuses are unchanged.
+
+### Added
+
+- `kumoba` errors name their stable code and the next command to run, with the sandbox id or command filled in: `` start it with `kumoba start sbx-1` ``, `` `kumoba list` shows the sandboxes on this daemon ``, `` `kumoba images` lists them ``, when to retry a full host (from `Retry-After`), and which token source (`KUMOBA_TOKEN`, `KUMOBA_TOKEN_FILE` or `$KUMOBA_HOME/token`) a refused token came from. With `--json` anywhere before `--`, an error is one JSON object on stderr, `{"error": {"code", "reason", "message", "hint", "status"}}`, without the fields that have no value. `kumoba help errors` lists every code offline, and the [CLI page](https://parassharmaa.github.io/kumoba/cli#errors) has the same table. The native and the npm CLI print the same thing.
+- An unknown command or argument names the closest match: `kumoba sandbox list` suggests `kumoba list`, `memory=2048` suggests `memory-mib=2048`, `--memory` suggests `--memory-mib`, and a positional value a command does not take, as in `kumoba create default`, suggests `image=default`. Usage errors have the code `usage`, and a missing token, a bad `KUMOBA_URL` or an unreadable TLS file has `config_invalid`.
+- Error replies carry an additive `reason` where one code covers several cases: `sandbox_not_found` for 404 `not_found`, `not_started` and `busy` for 409 `conflict`, and `unknown_image` and `invalid_cursor` for 400 `invalid_request`. The messages name their subject: `sandbox sbx-1 is not started`, `sandbox sbx-404 not found`, and an unknown image lists the images there are. A 401 `unauthorized` has a `message`, and an `exec` or `run` stream's `error` event has the code in `error`. A fleet relays a host's `reason` unchanged, and gives its own unknown image, unknown host and invalid cursor errors the same reasons. Every `error` code is unchanged. In the TypeScript SDK, `KumobaError` has `reason` and `retryAfterSeconds`.
+
+### Changed
+
+- `--json`, `-q`, `-o FILE` and `--open` work before the command name too, as in `kumoba --json get <id>`, which used to fail with `unknown command --json`.
+
 ## [0.14.0] - 2026-12-02
 
 Upgrade notes: `KUMOBAD_MAX_RUNNING=auto` now also caps the limit by CPUs, at the host's CPUs divided by `KUMOBAD_SANDBOX_CPUS` (default 2), so a host with fewer than two CPUs per memory-sized slot runs fewer sandboxes than before: with the defaults, an 8-CPU, 64 GiB host goes from 15 to 4. To keep the old count, put a number in `KUMOBAD_MAX_RUNNING`; `KUMOBAD_SANDBOX_CPUS=1` allows one sandbox per CPU (8 on that host). A number in `KUMOBAD_MAX_RUNNING`, and the default of 4, are unchanged.

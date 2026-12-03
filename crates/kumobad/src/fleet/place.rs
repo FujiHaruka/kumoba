@@ -21,7 +21,7 @@ const LAST_RETRY: Duration = Duration::from_secs(2);
 pub enum Refusal {
     NoHost,
     ImageUnavailable(String),
-    NoImage(String),
+    NoImage(String, Vec<String>),
     NoMatch(BTreeMap<String, String>),
     AllDraining,
     ExceedsHostMemory(u64),
@@ -42,9 +42,20 @@ impl Refusal {
                     "every host in this fleet that serves image {image} is unavailable"
                 ),
             },
-            Refusal::NoImage(image) => ApiError::bad_request(format!(
-                "unknown image {image}: no available host in this fleet serves it"
-            )),
+            Refusal::NoImage(image, available) => {
+                let available = if available.is_empty() {
+                    "none".to_string()
+                } else {
+                    available.join(", ")
+                };
+                ApiError::Reasoned {
+                    status: 400,
+                    reason: "unknown_image",
+                    message: format!(
+                        "unknown image {image}: no available host in this fleet serves it; the images here are: {available}"
+                    ),
+                }
+            }
             Refusal::NoMatch(labels) => ApiError::Status(
                 409,
                 format!("no available host serving the image matches placement {labels:?}"),
@@ -87,7 +98,10 @@ pub fn candidates(
         if healthy.is_empty() {
             return Err(Refusal::NoHost);
         }
-        return Err(Refusal::NoImage(image.to_string()));
+        let mut available: Vec<String> = healthy.iter().flat_map(|host| host.images()).collect();
+        available.sort_unstable();
+        available.dedup();
+        return Err(Refusal::NoImage(image.to_string(), available));
     }
     let matching: Vec<&Arc<Host>> = serving
         .into_iter()

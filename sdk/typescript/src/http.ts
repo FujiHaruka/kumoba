@@ -1,6 +1,7 @@
 import {
   type ClientRequest,
   request as httpRequest,
+  type IncomingHttpHeaders,
   type IncomingMessage,
   type RequestOptions,
 } from "node:http";
@@ -95,6 +96,7 @@ export function failedHost({
 
 const errorSchema = z.object({
   error: z.string().optional(),
+  reason: z.string().optional(),
   message: z.string().optional(),
   diskFullHosts: z.array(z.string()).optional(),
   mayHavePruned: z.boolean().optional(),
@@ -269,7 +271,7 @@ export class Http {
     });
     const status = response.statusCode ?? 500;
     if (status < 400) return response;
-    throw responseError(status, await this.body(response, init.signal));
+    throw responseError(status, await this.body(response, init.signal), response.headers);
   }
 
   failure(cause: unknown, signal: AbortSignal | undefined, stage: "connect" | "lost" = "connect") {
@@ -299,7 +301,7 @@ export class Http {
       outgoing.on("upgrade", (_response, socket, head) => resolve({ socket, head }));
       outgoing.on("response", (response) => {
         this.body(response).then(
-          (body) => reject(responseError(response.statusCode ?? 500, body)),
+          (body) => reject(responseError(response.statusCode ?? 500, body, response.headers)),
           reject
         );
       });
@@ -346,7 +348,12 @@ export function abortedError(signal: AbortSignal): KumobaError {
   });
 }
 
-function responseError(status: number, body: Buffer): KumobaError {
+function retryAfter(headers: IncomingHttpHeaders): number | undefined {
+  const value = headers["retry-after"]?.trim();
+  return value !== undefined && /^\d+$/.test(value) ? Number(value) : undefined;
+}
+
+function responseError(status: number, body: Buffer, headers: IncomingHttpHeaders): KumobaError {
   const text = body.toString("utf8");
   const parsed = errorSchema.safeParse(safeJson(text));
   const message = parsed.success
@@ -354,11 +361,14 @@ function responseError(status: number, body: Buffer): KumobaError {
     : text || `kumobad responded ${String(status)}`;
   const code = parsed.success ? (parsed.data.error ?? "daemon_error") : "daemon_error";
   const retryable = (status === 429 || status >= 500) && code !== "disk_full";
-  const { diskFullHosts, mayHavePruned, failedHosts } = parsed.success ? parsed.data : {};
+  const { reason, diskFullHosts, mayHavePruned, failedHosts } = parsed.success ? parsed.data : {};
+  const seconds = retryAfter(headers);
   return new KumobaError(message, {
     status,
     code,
     retryable,
+    ...(reason === undefined ? {} : { reason }),
+    ...(seconds === undefined ? {} : { retryAfterSeconds: seconds }),
     ...(diskFullHosts === undefined ? {} : { diskFullHosts }),
     ...(mayHavePruned === undefined ? {} : { mayHavePruned }),
     ...(failedHosts === undefined ? {} : { failedHosts: failedHosts.map(failedHost) }),

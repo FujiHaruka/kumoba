@@ -189,6 +189,8 @@ Failures throw `KumobaError` with a `code`, a `retryable` flag and an HTTP-style
 
 Other codes, such as `not_found`, `capacity` or `guest_error`, are the daemon's own and come with its HTTP status (see the [HTTP API](/http-api)). An error reply without a code is `daemon_error`. Errors from the daemon are retryable when the status is 429 or 5xx.
 
+When one daemon code covers several cases, `reason` tells them apart: `not_started` or `busy` with `conflict`, `unknown_image` or `invalid_cursor` with `invalid_request`, and `sandbox_not_found` with `not_found`. It is `undefined` against a kumobad from 0.14 or earlier. `retryAfterSeconds` holds the daemon's `Retry-After`, as on a 429 `capacity`.
+
 A `run()` that fails with `unreachable` or `protocol` after kumobad accepted it may have started the command, so retry only commands that are safe to run twice. The same holds for `timeout`: kumobad may have done what the call asked, such as a desktop click, before the time ran out.
 
 `files.read()`, `files.readText()`, `files.stream()` and `files.download()` compare the bytes received with the file size the daemon reports. A download that ends early, for example because the sandbox stopped mid-transfer, throws a `KumobaError` with code `protocol` and `retryable: true` instead of returning a short file. A stream emits it as an `error`.

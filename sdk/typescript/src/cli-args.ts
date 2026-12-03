@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { closest } from "./cli-errors.js";
 
 export type JsonSchema = {
   type?: string | string[];
@@ -39,7 +40,14 @@ export type Parsed = {
   output?: string;
 };
 
-export class UsageError extends Error {}
+export class UsageError extends Error {
+  constructor(
+    message: string,
+    readonly suggestion?: string
+  ) {
+    super(message);
+  }
+}
 
 export const camel = (name: string): string =>
   name.replace(/-([a-z0-9])/g, (_, letter: string) => letter.toUpperCase());
@@ -190,6 +198,39 @@ export function bytesField(spec: CommandSpec): string | undefined {
   return Object.entries(spec.in).find(([, place]) => place === "bytes")?.[0];
 }
 
+function argumentNames(schema: JsonSchema): string[] {
+  const out: string[] = [];
+  const walk = (node: JsonSchema, prefix: string) => {
+    for (const [name, property] of Object.entries(node.properties ?? {})) {
+      const dotted = `${prefix}${kebab(name)}`;
+      walk(property, `${dotted}.`);
+      out.push(dotted);
+    }
+  };
+  walk(schema, "");
+  return out.sort();
+}
+
+function unknownKey(spec: CommandSpec, key: string, shape: (name: string) => string) {
+  const name = closest(key, argumentNames(spec.inputSchema));
+  return name === undefined ? undefined : `did you mean \`${shape(name)}\`?`;
+}
+
+function extraPositional(spec: CommandSpec, token: string, parsed: Parsed): UsageError {
+  if (spec.positional.length > 0) {
+    const takes = spec.positional.map((name) => `<${name}>`).join(" ");
+    return new UsageError(`unexpected argument ${token}: ${spec.name} takes only ${takes}`);
+  }
+  const bytes = bytesField(spec);
+  const guess = (spec.inputSchema.required ?? []).find(
+    (name) => name !== spec.rest && name !== bytes && !(name in parsed.values)
+  );
+  return new UsageError(
+    `${spec.name} takes no positional value, got ${token}`,
+    guess === undefined ? undefined : `did you mean \`${kebab(guess)}=${token}\`?`
+  );
+}
+
 export function parseArgs(
   spec: CommandSpec,
   tokens: readonly string[],
@@ -238,7 +279,12 @@ export function parseArgs(
       const eq = flag.indexOf("=");
       const key = eq < 0 ? flag : flag.slice(0, eq);
       const path = pathOf(key);
-      if (!path) throw new UsageError(`unknown option --${key}`);
+      if (!path) {
+        throw new UsageError(
+          `unknown option --${key}`,
+          unknownKey(spec, key, (name) => `--${name}`)
+        );
+      }
       const schema = property(spec.inputSchema, path) as JsonSchema;
       let raw: string;
       if (eq >= 0) raw = flag.slice(eq + 1);
@@ -255,7 +301,17 @@ export function parseArgs(
       if (path) set(path, token.slice(eq + 1));
       else {
         const name = spec.positional[positional];
-        if (!name) throw new UsageError(`unexpected argument ${token}`);
+        if (!name) {
+          const key = eq > 0 ? token.slice(0, eq) : "";
+          if (/^[A-Za-z][A-Za-z0-9._-]*$/.test(key)) {
+            const value = token.slice(eq + 1);
+            throw new UsageError(
+              `unknown argument ${key}`,
+              unknownKey(spec, key, (known) => `${known}=${value}`)
+            );
+          }
+          throw extraPositional(spec, token, parsed);
+        }
         positional += 1;
         set([name], token);
       }

@@ -52,7 +52,7 @@ impl crate::listen::Handler for Fleet {
             ));
         }
         if !crate::http::authorized(&request, &self.tokens) {
-            return closing(json_response(401, json!({"error": "unauthorized"})));
+            return closing(json_response(401, crate::http::unauthorized_body()));
         }
         if path == "/metrics" && request.method() == hyper::Method::GET {
             return super::merge::metrics(&self).await;
@@ -112,13 +112,15 @@ async fn forward(
     operation: Operation,
     id: &str,
 ) -> ApiResult<Response<Body>> {
-    let (host_id, sandbox_id) = split(id).ok_or_else(ApiError::not_found)?;
-    let host = fleet.registry.host(host_id).ok_or_else(|| {
-        ApiError::Status(
-            404,
-            format!("sandbox not found: no host {host_id} in this fleet"),
-        )
-    })?;
+    let (host_id, sandbox_id) = split(id).ok_or_else(|| ApiError::sandbox_not_found(id))?;
+    let host = fleet
+        .registry
+        .host(host_id)
+        .ok_or_else(|| ApiError::Reasoned {
+            status: 404,
+            reason: "sandbox_not_found",
+            message: format!("sandbox {id} not found: no host {host_id} in this fleet"),
+        })?;
     let upstream = host.upstream(fleet.unhealthy_after)?;
     let mut request = request;
     let path = request.uri().path().replacen(

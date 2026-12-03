@@ -22,6 +22,67 @@ fn payload(value: &str) -> Result<Payload, String> {
     Ok(Payload::Bytes(value.as_bytes().to_vec()))
 }
 
+#[derive(Debug, Default)]
+pub struct Mistake {
+    pub message: String,
+    pub suggestion: Option<String>,
+}
+
+impl From<String> for Mistake {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            suggestion: None,
+        }
+    }
+}
+
+impl From<&str> for Mistake {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+pub fn distance(left: &str, right: &str) -> usize {
+    let a: Vec<char> = left.chars().collect();
+    let b: Vec<char> = right.chars().collect();
+    let mut table = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for (i, row) in table.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in table[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (table[i - 1][j] + 1)
+                .min(table[i][j - 1] + 1)
+                .min(table[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(table[i - 2][j - 2] + 1);
+            }
+            table[i][j] = best;
+        }
+    }
+    table[a.len()][b.len()]
+}
+
+pub fn closest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let length = word.chars().count();
+    let limit = (length / 4).max(1);
+    candidates
+        .into_iter()
+        .filter_map(|candidate| {
+            let prefix = (length >= 3 && candidate.starts_with(word))
+                || (candidate.chars().count() >= 3 && word.starts_with(candidate));
+            let far = distance(word, candidate);
+            (prefix || far <= limit).then_some((!prefix, far, candidate))
+        })
+        .min()
+        .map(|(_, _, candidate)| candidate)
+}
+
 #[derive(Default)]
 pub struct Parsed {
     pub values: Map<String, Value>,
@@ -276,7 +337,57 @@ impl<'a> Command<'a> {
         Ok(())
     }
 
-    pub fn parse(&self, tokens: &[String]) -> Result<Parsed, String> {
+    fn names(&self) -> Vec<String> {
+        fn walk(schema: &Value, prefix: &str, out: &mut Vec<String>) {
+            let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+                return;
+            };
+            for (name, property) in properties {
+                let dotted = format!("{prefix}{}", kebab(name));
+                walk(property, &format!("{dotted}."), out);
+                out.push(dotted);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.schema, "", &mut out);
+        out.sort_unstable();
+        out
+    }
+
+    fn unknown_key(&self, key: &str, shape: impl Fn(&str) -> String) -> Option<String> {
+        let names = self.names();
+        closest(key, names.iter().map(String::as_str))
+            .map(|name| format!("did you mean `{}`?", shape(name)))
+    }
+
+    fn extra_positional(&self, token: &str, positional: &[&str], parsed: &Parsed) -> Mistake {
+        let command = self.spec["name"].as_str().unwrap_or("");
+        if !positional.is_empty() {
+            let takes: Vec<String> = positional.iter().map(|name| format!("<{name}>")).collect();
+            return format!(
+                "unexpected argument {token}: {command} takes only {}",
+                takes.join(" ")
+            )
+            .into();
+        }
+        let rest = self.spec["rest"].as_str();
+        let guess = self.schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|name| {
+                Some(*name) != rest
+                    && self.bytes_field != Some(*name)
+                    && !parsed.values.contains_key(*name)
+            });
+        Mistake {
+            message: format!("{command} takes no positional value, got {token}"),
+            suggestion: guess.map(|name| format!("did you mean `{}={token}`?", kebab(name))),
+        }
+    }
+
+    pub fn parse(&self, tokens: &[String]) -> Result<Parsed, Mistake> {
         let mut parsed = Parsed::default();
         let (before, rest) = match tokens.iter().position(|token| token == "--") {
             Some(index) => (&tokens[..index], Some(&tokens[index + 1..])),
@@ -336,9 +447,12 @@ impl<'a> Command<'a> {
                     Some((key, value)) => (key, Some(value.to_string())),
                     None => (flag, None),
                 };
-                let path = self
-                    .path_of(key)
-                    .ok_or_else(|| format!("unknown option --{key}"))?;
+                let Some(path) = self.path_of(key) else {
+                    return Err(Mistake {
+                        message: format!("unknown option --{key}"),
+                        suggestion: self.unknown_key(key, |name| format!("--{name}")),
+                    });
+                };
                 let schema = property(self.schema, &path).expect("known property");
                 let raw = match inline {
                     Some(value) => value,
@@ -364,9 +478,20 @@ impl<'a> Command<'a> {
                 self.set(&mut parsed, &path, value)?;
                 continue;
             }
-            let name = positional
-                .get(next_positional)
-                .ok_or_else(|| format!("unexpected argument {token}"))?;
+            let Some(name) = positional.get(next_positional) else {
+                if let Some((key, value)) = token.split_once('=')
+                    && key.starts_with(|first: char| first.is_ascii_alphabetic())
+                    && key
+                        .chars()
+                        .all(|each| each.is_ascii_alphanumeric() || "-._".contains(each))
+                {
+                    return Err(Mistake {
+                        message: format!("unknown argument {key}"),
+                        suggestion: self.unknown_key(key, |name| format!("{name}={value}")),
+                    });
+                }
+                return Err(self.extra_positional(token, &positional, &parsed));
+            };
             next_positional += 1;
             self.set(&mut parsed, &[(*name).to_string()], token)?;
         }
@@ -382,7 +507,7 @@ impl<'a> Command<'a> {
         if !parsed.help
             && let Some(error) = short_list(self.schema, &parsed.values, "")
         {
-            return Err(error);
+            return Err(error.into());
         }
         Ok(parsed)
     }
@@ -443,7 +568,9 @@ mod tests {
     fn parse(tokens: &[&str]) -> Result<Parsed, String> {
         let spec = spec();
         let command = Command::new(&spec);
-        command.parse(&tokens.iter().map(ToString::to_string).collect::<Vec<_>>())
+        command
+            .parse(&tokens.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .map_err(|mistake| mistake.message)
     }
 
     #[test]
@@ -528,6 +655,39 @@ mod tests {
         let spec = spec();
         let command = Command::new(&spec);
         assert_eq!(command.missing(&parsed), ["argv"]);
+    }
+
+    #[test]
+    fn suggestions_take_prefixes_then_the_nearest_spelling() {
+        let names = [
+            "create",
+            "delete",
+            "exec",
+            "export",
+            "list",
+            "list-files",
+            "start",
+        ];
+        let guess = |word: &str| closest(word, names);
+        assert_eq!(guess("lsit"), Some("list"));
+        assert_eq!(guess("lists"), Some("list"));
+        assert_eq!(guess("list-file"), Some("list-files"));
+        assert_eq!(guess("exe"), Some("exec"));
+        assert_eq!(guess("craete"), Some("create"));
+        assert_eq!(guess("teleport"), None);
+        assert_eq!(guess("sandbox"), None);
+        assert_eq!(distance("abc", "acb"), 1);
+        let parsed = parse(&["sbx-1", "timeout=5"]).err().unwrap_or_default();
+        assert_eq!(parsed, "unknown argument timeout");
+        let spec = spec();
+        let mistake = Command::new(&spec)
+            .parse(&["sbx-1".into(), "--timeout".into(), "5".into()])
+            .err()
+            .unwrap_or_default();
+        assert_eq!(
+            mistake.suggestion.as_deref(),
+            Some("did you mean `--timeout-ms`?")
+        );
     }
 
     #[test]

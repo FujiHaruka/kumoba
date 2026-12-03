@@ -338,9 +338,13 @@ async fn ids_carry_their_host_and_every_call_on_one_goes_there() {
     ] {
         let (status, _, body) = fleet.call("GET", &missing, Value::Null).await;
         assert_eq!(
-            (status, body["error"].as_str()),
-            (404, Some("not_found")),
+            (status, body["error"].as_str(), body["reason"].as_str()),
+            (404, Some("not_found"), Some("sandbox_not_found")),
             "{missing}"
+        );
+        assert!(
+            body["message"].as_str().unwrap().contains(sandbox_id),
+            "{body}"
         );
     }
     let (status, _, body) = fleet
@@ -351,9 +355,9 @@ async fn ids_carry_their_host_and_every_call_on_one_goes_there() {
         )
         .await;
     assert_eq!(
-        (status, body["error"].as_str()),
-        (409, Some("conflict")),
-        "{body}"
+        (status, body["error"].as_str(), body["reason"].as_str()),
+        (409, Some("conflict"), Some("not_started")),
+        "the host's reason is relayed: {body}"
     );
     let (status, _, _) = fleet
         .call("DELETE", &format!("/v1/sandboxes/{id}"), Value::Null)
