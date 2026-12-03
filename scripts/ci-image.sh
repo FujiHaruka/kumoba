@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Called by .github/workflows/ci.yml on a KVM-capable Linux runner. Builds the default
-# image, boots it under kumobad and drives the desktop through the TypeScript SDK,
-# leaving a screenshot at .local/ci-image/desktop.png.
+# image, checks its size, boots it under kumobad and drives the desktop through the TypeScript
+# SDK, leaving a screenshot at .local/ci-image/desktop.png.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/host-env.sh
@@ -9,7 +9,8 @@ source scripts/host-env.sh
 sudo chmod 0666 /dev/kvm
 bash scripts/prepare-linux-host.sh
 source .local/linux-host.env
-bash scripts/build-image.sh default
+image=$(bash scripts/build-image.sh default | tail -1)
+bash scripts/check-image-size.sh "$image"
 docker image prune -af >/dev/null 2>&1 || true
 work=$PWD/.local/ci-image
 rm -rf "$work"

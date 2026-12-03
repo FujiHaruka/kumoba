@@ -2,16 +2,20 @@
 title: How it works
 ---
 
-```
-your app or the kumoba CLI
-        │ HTTP (Unix socket or loopback)
-        ▼
-     kumobad ── one worker per VM ──▶ kumoba-worker (libkrun)
-        │                                   │ vsock
-        │                                   ▼
-        └─ egress proxy, secrets,       kumoba-guest (PID 1 in the VM)
-           previews, access log
-```
+![Your code calls kumobad over HTTP. kumobad starts one kumoba-worker per sandbox, and each worker boots a VM with its own kernel and talks to the kumoba-guest agent inside it over vsock. Each sandbox's disk comes from an image.](/how-it-works.svg)
+
+## In brief
+
+- **Your code** uses the `kumoba` CLI, the TypeScript SDK, the Rust library or plain HTTP. They all talk to one daemon, on a Unix socket or a loopback port, or over TLS from [another machine](/guide/remote-daemon).
+- **kumobad**, the daemon, keeps track of every sandbox, holds secrets in memory, signs browser links and keeps the access log. For each sandbox you start, it starts a worker.
+- **kumoba-worker** boots one VM with libkrun, on KVM on Linux or Hypervisor.framework on macOS, and runs that VM's network proxy.
+- **The VM** has its own kernel and its own disk, and no network card: its traffic goes through the worker's proxy, which applies the sandbox's network rules and logs every connection.
+- **kumoba-guest**, the guest agent, is the first process in the VM. It runs commands and reads and writes files for the host, over vsock.
+- **An image** is a disk to boot from. The `default` image is Debian with Python, Node, Chromium and a desktop. A sandbox's disk starts as a clone of the image, or a thin layer over it, so creating a sandbox doesn't copy the whole image.
+
+A sandbox lives through `create` (its disk is made), `start` (a worker boots the VM), `exec`, `shell` and file calls, `stop` (the VM shuts down and the disk stays) and `delete`. `kumoba run` does all of it in one call. A [macOS sandbox](/guide/macos) works the same way, with Apple's Virtualization framework in place of libkrun.
+
+The rest of this page goes into detail.
 
 ## Processes
 
@@ -23,7 +27,7 @@ Host and guest talk over vsock with length-prefixed JSON frames. Each operation 
 
 ## Disks
 
-An image is a raw ext4 filesystem. kumobad first keeps one private, read-only copy of each version of an image in `runtime/bases/`. Where the state directory's filesystem can clone files (APFS, XFS, Btrfs), that copy is a clone, and so is each sandbox's disk, which costs nothing until the guest writes. On a Linux filesystem that can't clone, such as ext4, the shared copy is a real copy of the used blocks, made once per image version, and each sandbox gets a qcow2 layer over it: the guest reads the shared copy until it writes, and its writes go only to the layer. A new sandbox then takes milliseconds and uses about the space it writes, and deleting it frees its layer. The shared copy stays while its image is unchanged; once the image changes, or for a sandbox restored from a snapshot that was deleted since, the old copy is freed with the last sandbox that still uses it. `GET /v1/info` reports which of the two the host uses as `diskMode`, and kumobad makes the shared copy of every configured image in the background, unless that would leave less than `KUMOBAD_MIN_FREE_DISK_MIB` plus 2 GiB free, so it never takes the space creates and running sandboxes need. `KUMOBAD_DISK_MODE=copy` goes back to a full copy for every sandbox.
+An image is a raw ext4 filesystem. kumobad first keeps one private, read-only copy of each version of an image in `runtime/bases/`. Where the state directory's filesystem can clone files (APFS, XFS, Btrfs), that copy is a clone, which uses no space of its own. On a filesystem that can't clone, such as ext4, it is a real copy of the used blocks, made once per image version. On a Mac, and on a Linux filesystem that can't clone, each sandbox gets a qcow2 layer over the shared copy: the guest reads the shared copy until it writes, and its writes go only to the layer. On XFS and Btrfs each sandbox's disk is a clone of the shared copy instead, which costs nothing until the guest writes. A Mac uses layers because on APFS the first write to a fresh clone of a large image, and freeing a clone that the guest wrote to, each take time in proportion to the image's size, about 0.2 s each for the `default` image, and the volume runs them one at a time, so sandboxes created or deleted together waited for each other. A new sandbox then takes milliseconds and uses about the space it writes, and deleting it frees its layer. The shared copy stays while its image is unchanged; once the image changes, or for a sandbox restored from a snapshot that was deleted since, the old copy is freed with the last sandbox that still uses it. `GET /v1/info` reports which of the two the host uses as `diskMode`, and kumobad makes the shared copy of every configured image in the background, unless that would leave less than `KUMOBAD_MIN_FREE_DISK_MIB` plus 2 GiB free, so it never takes the space creates and running sandboxes need. `KUMOBAD_DISK_MODE=copy` goes back to a full copy for every sandbox.
 
 kumoba writes each layer itself with all of its tables in place, so the VMM only ever fills in entries and never moves metadata. If a sandbox's VM was killed instead of stopped, kumoba checks and rebuilds the layer's cluster counts before it boots again, and refuses to boot a layer whose tables are not the ones it wrote. Snapshots stay raw images: snapshotting a sandbox with a layer writes its layer over a copy of the shared disk, and restoring a snapshot links its disk as the shared copy, without copying it. Sandboxes created by an earlier kumobad keep their full copies. A stopped sandbox keeps its disk.
 

@@ -1,8 +1,10 @@
 {
   "title": "ドキュメント",
   "pages": [
-    "---チュートリアル---",
+    "---入門---",
     "getting-started",
+    "architecture",
+    "faq",
     "---ハウツー---",
     "guide/run-code",
     "guide/shell",
@@ -13,14 +15,15 @@
     "guide/fleet",
     "troubleshooting",
     "---英語のドキュメント---",
+    "[インストール方法](/install)",
     "[サンドボックスで作業する](/guide/sandboxes)",
     "[Webアプリを開く](/guide/expose)",
     "[ネットワークを制御する](/guide/network)",
     "[シークレットを使う](/guide/secrets)",
     "[CLIリファレンス](/cli)",
+    "[TypeScript SDK](/typescript)",
     "[HTTP API](/http-api)",
     "[設定](/configuration)",
-    "[仕組み](/architecture)",
     "[セキュリティモデル](/security)"
   ]
 }

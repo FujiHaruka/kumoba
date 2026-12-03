@@ -24,6 +24,16 @@ On a cloud VM, check that the instance type supports nested virtualization.
 
 The disk is too full. The `default` image needs about 2 GB while it unpacks. Free some space and run the installer again; it removes the partial file itself.
 
+## The `default` image takes more than 2 GB on a Mac
+
+If `du -h ~/.kumoba/images/default.raw` shows about 4.7 GB, the image was unpacked by an older installer: APFS stored about 3 GB of zeros next to the 1.5 GB the image holds. Run the installer again:
+
+```sh
+curl -fsSL https://kumoba.dev/install.sh | bash
+```
+
+It frees the zeros in place in a few seconds and changes no byte of the image. Sandboxes that already exist keep working, since each has its own copy-on-write disk, and kumobad makes a fresh copy of the image for new ones.
+
 ## `kumoba: Cannot reach kumobad`
 
 kumobad isn't running, or the CLI is looking in the wrong place. Start it with `kumobad`. If you run kumobad with custom settings, point the CLI at it with `KUMOBA_URL` and `KUMOBA_TOKEN` (see [Configuration](/configuration)). The CLI exits with status 3 in this case.

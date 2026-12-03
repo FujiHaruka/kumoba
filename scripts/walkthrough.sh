@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Called by .github/workflows/walkthrough.yml on a fresh runner after a release, and by hand on
-# a clean machine: follows the README's Getting started from the public installer and the npm
+# a clean machine: follows the README's quick start from the public installer and the npm
 # registry, the way a new user would, and checks every step.
 #   scripts/walkthrough.sh [version]      KUMOBA_HOME picks the install directory
 set -euo pipefail

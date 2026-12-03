@@ -1,9 +1,11 @@
 {
   "title": "Documentation",
   "pages": [
-    "---Tutorial---",
+    "---Start here---",
     "getting-started",
     "install",
+    "architecture",
+    "faq",
     "---How-to guides---",
     "guide/run-code",
     "guide/sandboxes",
@@ -28,7 +30,6 @@
     "images",
     "changelog",
     "---Explanation---",
-    "architecture",
     "secrets",
     "security",
     "---Project---",

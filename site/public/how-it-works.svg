@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="470" viewBox="0 0 900 470" role="img" aria-labelledby="t d">
+  <title id="t">How kumoba works</title>
+  <desc id="d">Your code calls the kumobad daemon over its HTTP API. kumobad starts one kumoba-worker per sandbox. Each worker boots a VM with its own kernel and talks to the kumoba-guest agent inside it over vsock. Each sandbox's disk comes from an image.</desc>
+  <style>
+    svg { --bg: #f6f9f8; --box: #ffffff; --line: #c3d3d0; --fg: #0d1f21; --muted: #4f6a6c; --accent: #0e7068; --chip: #e4ecea; }
+    @media (prefers-color-scheme: dark) {
+      svg { --bg: #0f1519; --box: #141c21; --line: #2b3d41; --fg: #e4efed; --muted: #8aa29f; --accent: #2dd4bf; --chip: #1a2a2e; }
+    }
+    text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: var(--fg); }
+    .bg { fill: var(--bg); }
+    .box { fill: var(--box); stroke: var(--line); stroke-width: 1.5; }
+    .key { fill: var(--box); stroke: var(--accent); stroke-width: 2; }
+    .group { fill: none; stroke: var(--line); stroke-width: 1.5; stroke-dasharray: 6 5; }
+    .chip { fill: var(--chip); stroke: none; }
+    .title { font-size: 17px; font-weight: 700; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .small { font-size: 13px; fill: var(--muted); }
+    .label { font-size: 12px; fill: var(--muted); }
+    .chipText { font-size: 13px; fill: var(--accent); font-weight: 600; }
+    .wire { fill: none; stroke: var(--accent); stroke-width: 2; }
+    .dashed { fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 5 4; }
+    .head { fill: var(--accent); }
+    .headMuted { fill: var(--muted); }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path class="head" d="M0 0 L10 5 L0 10 z"/>
+    </marker>
+    <marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path class="headMuted" d="M0 0 L10 5 L0 10 z"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="900" height="470" rx="16"/>
+
+  <rect class="box" x="24" y="160" width="190" height="150" rx="12"/>
+  <text class="title" x="44" y="192">Your code</text>
+  <text class="small mono" x="44" y="222">kumoba CLI</text>
+  <text class="small" x="44" y="246">TypeScript SDK</text>
+  <text class="small" x="44" y="270">Rust library</text>
+  <text class="small" x="44" y="294">HTTP API</text>
+
+  <path class="wire" d="M214 235 H290" marker-end="url(#a)"/>
+  <text class="label" x="226" y="225">HTTP</text>
+
+  <rect class="key" x="296" y="120" width="210" height="230" rx="12"/>
+  <text class="title mono" x="316" y="152">kumobad</text>
+  <text class="small" x="316" y="174">the daemon</text>
+  <rect class="chip" x="316" y="192" width="170" height="28" rx="7"/>
+  <text class="chipText" x="328" y="211">sandbox state</text>
+  <rect class="chip" x="316" y="228" width="170" height="28" rx="7"/>
+  <text class="chipText" x="328" y="247">secrets</text>
+  <rect class="chip" x="316" y="264" width="170" height="28" rx="7"/>
+  <text class="chipText" x="328" y="283">browser links</text>
+  <rect class="chip" x="316" y="300" width="170" height="28" rx="7"/>
+  <text class="chipText" x="328" y="319">access log</text>
+
+  <rect class="box" x="296" y="380" width="210" height="66" rx="12"/>
+  <text class="title" x="316" y="408">Image</text>
+  <text class="small" x="316" y="430">a disk to boot from</text>
+  <path class="dashed" d="M506 413 H560" marker-end="url(#m)"/>
+  <text class="label" x="514" y="403">cloned</text>
+
+  <path class="wire" d="M506 190 C540 190 540 130 576 130" marker-end="url(#a)"/>
+  <path class="wire" d="M506 290 C540 290 540 348 576 348" marker-end="url(#a)"/>
+  <text class="label" x="512" y="246">starts</text>
+
+  <rect class="group" x="566" y="24" width="314" height="200" rx="14"/>
+  <text class="label" x="582" y="46">sandbox</text>
+  <rect class="box" x="582" y="58" width="120" height="148" rx="10"/>
+  <text class="title mono" x="594" y="86" style="font-size:13px">kumoba-worker</text>
+  <text class="small" x="594" y="112">boots the VM</text>
+  <text class="small" x="594" y="134">runs its network</text>
+  <text class="small" x="594" y="152">proxy</text>
+  <rect class="key" x="748" y="58" width="118" height="148" rx="10"/>
+  <text class="title" x="760" y="86">VM</text>
+  <text class="small" x="760" y="108">its own kernel</text>
+  <rect class="chip" x="758" y="122" width="98" height="28" rx="7"/>
+  <text class="chipText mono" x="765" y="141" style="font-size:12px">kumoba-guest</text>
+  <rect class="chip" x="758" y="160" width="98" height="28" rx="7"/>
+  <text class="chipText" x="768" y="179">disk</text>
+  <path class="wire" d="M702 136 H746"/>
+  <text class="label" x="724" y="128" text-anchor="middle">vsock</text>
+
+  <rect class="group" x="566" y="246" width="314" height="200" rx="14"/>
+  <text class="label" x="582" y="268">sandbox</text>
+  <rect class="box" x="582" y="280" width="120" height="148" rx="10"/>
+  <text class="title mono" x="594" y="308" style="font-size:13px">kumoba-worker</text>
+  <text class="small" x="594" y="334">boots the VM</text>
+  <text class="small" x="594" y="356">runs its network</text>
+  <text class="small" x="594" y="374">proxy</text>
+  <rect class="key" x="748" y="280" width="118" height="148" rx="10"/>
+  <text class="title" x="760" y="308">VM</text>
+  <text class="small" x="760" y="330">its own kernel</text>
+  <rect class="chip" x="758" y="344" width="98" height="28" rx="7"/>
+  <text class="chipText mono" x="765" y="363" style="font-size:12px">kumoba-guest</text>
+  <rect class="chip" x="758" y="382" width="98" height="28" rx="7"/>
+  <text class="chipText" x="768" y="401">disk</text>
+  <path class="wire" d="M702 358 H746"/>
+  <text class="label" x="724" y="350" text-anchor="middle">vsock</text>
+</svg>
