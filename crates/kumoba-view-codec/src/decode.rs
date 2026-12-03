@@ -3,8 +3,8 @@ use crate::blocks::{self, Canvas, Layout, Predictor, Tables};
 use crate::dct::QUALITIES;
 use crate::stream::Reader;
 use crate::{
-    BAND, FLAG_KEY, MAX_MOVES, Move, RUN_INLINE, Rect, TAG_ABOVE, TAG_DIFF, TAG_LUMA, TAG_RGB,
-    TAG_RUN, TAG_SKIP, apply_moves, cache_slot, fits, inside,
+    FLAG_KEY, MAX_MOVES, Move, RUN_INLINE, Rect, TAG_ABOVE, TAG_DIFF, TAG_LUMA, TAG_RGB, TAG_RUN,
+    TAG_SKIP, apply_moves, band_fits, cache_slot, fits,
 };
 #[cfg(verus_keep_ghost)]
 use crate::{MAX_HEIGHT, MAX_WIDTH, a_row_fits_the_frame, within};
@@ -111,163 +111,163 @@ fn decode_frame(
     ensures
         final(pixels)@.len() == old(pixels)@.len(),
         r matches Ok(dirty) ==> within(dirty, width as int, height as int),
-    {
-        let ghost total = pixels@.len();
-        assert(width * height <= MAX_WIDTH * MAX_HEIGHT) by (nonlinear_arith)
-            requires
-                width <= MAX_WIDTH,
-                height <= MAX_HEIGHT,
-        ;
-        let mut reader = Reader::new(data);
-        let flags = reader.byte().ok_or(DecodeError::Truncated)?;
-        let mut dirty = Rect { x: 0, y: 0, width: 0, height: 0 };
-        if flags & FLAG_KEY != 0 {
-            let mut index = 0;
-            while index < pixels.len()
-                invariant
-                    pixels@.len() == total,
-                    total == old(pixels)@.len(),
-                    total == width * height,
-                decreases total - index,
-            {
-                pixels[index] = OPAQUE;
-                index += 1;
-            }
-            dirty = Rect { x: 0, y: 0, width, height };
-        }
-        let count = reader.varint().ok_or(DecodeError::Truncated)?;
-        if count > MAX_MOVES {
-            return Err(DecodeError::Invalid);
-        }
-        moves.clear();
-        let mut moved = 0usize;
+{
+    let ghost total = pixels@.len();
+    assert(width * height <= MAX_WIDTH * MAX_HEIGHT) by (nonlinear_arith)
+        requires
+            width <= MAX_WIDTH,
+            height <= MAX_HEIGHT,
+    ;
+    let mut reader = Reader::new(data);
+    let flags = reader.byte().ok_or(DecodeError::Truncated)?;
+    let mut dirty = Rect { x: 0, y: 0, width: 0, height: 0 };
+    if flags & FLAG_KEY != 0 {
         let mut index = 0;
-        while index < count
+        while index < pixels.len()
             invariant
-                reader.wf(),
                 pixels@.len() == total,
                 total == old(pixels)@.len(),
                 total == width * height,
-                1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT,
-                width * height <= MAX_WIDTH * MAX_HEIGHT,
-                moved <= width * height,
-                within(dirty, width as int, height as int),
-            decreases count - index,
+            decreases total - index,
         {
-            let x = reader.varint().ok_or(DecodeError::Truncated)?;
-            let y = reader.varint().ok_or(DecodeError::Truncated)?;
-            let w = reader.varint().ok_or(DecodeError::Truncated)?;
-            let h = reader.varint().ok_or(DecodeError::Truncated)?;
-            let dx = reader.signed().ok_or(DecodeError::Truncated)?;
-            let dy = reader.signed().ok_or(DecodeError::Truncated)?;
-            let step = Move { x, y, width: w, height: h, dx, dy };
-            if !step.readable(width, height) {
-                return Err(DecodeError::OutOfBounds);
-            }
-            assert(w * h <= width * height) by (nonlinear_arith)
-                requires
-                    w <= width,
-                    h <= height,
-            ;
-            moved += w * h;
-            if moved > width * height {
-                return Err(DecodeError::Invalid);
-            }
-            moves.push(step);
-            dirty = dirty.union(Rect { x, y, width: w, height: h });
+            pixels[index] = OPAQUE;
             index += 1;
         }
-        apply_moves(pixels.as_mut_slice(), scratch, width, moves.as_slice());
-        let length = reader.varint().ok_or(DecodeError::Truncated)?;
-        if length > 0 {
-            let coded = reader.take(length).ok_or(DecodeError::Truncated)?;
-            let mut bits = BitReader::new(coded);
-            let quality = bits.get(4).ok_or(DecodeError::Truncated)? as usize;
-            if quality >= QUALITIES {
-                return Err(DecodeError::Invalid);
-            }
-            let tables = Tables::new(quality);
-            let mut predictor = Predictor::default();
-            let cells = blocks::cells(width, height);
-            let mut next = 0usize;
-            loop
-                invariant
-                    pixels@.len() == total,
-                    total == old(pixels)@.len(),
-                    total == width * height,
-                    1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT,
-                    width * height <= MAX_WIDTH * MAX_HEIGHT,
-                    cells == blocks::blocks_across(width as int) * blocks::blocks_across(height as int),
-                    next <= cells,
-                    within(dirty, width as int, height as int),
-                decreases cells - next,
-            {
-                let gap = bits.unsigned().ok_or(DecodeError::Truncated)? as usize;
-                if gap == 0 {
-                    break ;
-                }
-                let index = next.checked_add(gap - 1).ok_or(DecodeError::Invalid)?;
-                if index >= cells {
-                    return Err(DecodeError::OutOfBounds);
-                }
-                next = index + 1;
-                let at = blocks::place(index, width, height);
-                if bits.get(1).ok_or(DecodeError::Truncated)? == 1 {
-                    blocks::decode_exact::<Canvas>(&mut bits, pixels.as_mut_slice(), width, at).ok_or(
-                        DecodeError::Invalid,
-                    )?;
-                } else {
-                    blocks::decode_lossy::<Canvas>(
-                        &mut bits,
-                        &tables,
-                        &mut predictor,
-                        pixels.as_mut_slice(),
-                        width,
-                        at,
-                    ).ok_or(DecodeError::Invalid)?;
-                }
-                proof {
-                    assert(at.y + at.height <= height) by (nonlinear_arith)
-                        requires
-                            (at.y + at.height) * width <= width * height,
-                            width >= 1,
-                    ;
-                }
-                dirty = dirty.union(Rect { x: at.x, y: at.y, width: at.width, height: at.height });
-            }
+        dirty = Rect { x: 0, y: 0, width, height };
+    }
+    let count = reader.varint().ok_or(DecodeError::Truncated)?;
+    if count > MAX_MOVES {
+        return Err(DecodeError::Invalid);
+    }
+    moves.clear();
+    let mut moved = 0usize;
+    let mut index = 0;
+    while index < count
+        invariant
+            reader.wf(),
+            pixels@.len() == total,
+            total == old(pixels)@.len(),
+            total == width * height,
+            1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT,
+            width * height <= MAX_WIDTH * MAX_HEIGHT,
+            moved <= width * height,
+            within(dirty, width as int, height as int),
+        decreases count - index,
+    {
+        let x = reader.varint().ok_or(DecodeError::Truncated)?;
+        let y = reader.varint().ok_or(DecodeError::Truncated)?;
+        let w = reader.varint().ok_or(DecodeError::Truncated)?;
+        let h = reader.varint().ok_or(DecodeError::Truncated)?;
+        let dx = reader.signed().ok_or(DecodeError::Truncated)?;
+        let dy = reader.signed().ok_or(DecodeError::Truncated)?;
+        let step = Move { x, y, width: w, height: h, dx, dy };
+        if !step.readable(width, height) {
+            return Err(DecodeError::OutOfBounds);
         }
-        while !reader.done()
+        assert(w * h <= width * height) by (nonlinear_arith)
+            requires
+                w <= width,
+                h <= height,
+        ;
+        moved += w * h;
+        if moved > width * height {
+            return Err(DecodeError::Invalid);
+        }
+        moves.push(step);
+        dirty = dirty.union(Rect { x, y, width: w, height: h });
+        index += 1;
+    }
+    apply_moves(pixels.as_mut_slice(), scratch, width, moves.as_slice());
+    let length = reader.varint().ok_or(DecodeError::Truncated)?;
+    if length > 0 {
+        let coded = reader.take(length).ok_or(DecodeError::Truncated)?;
+        let mut bits = BitReader::new(coded);
+        let quality = bits.get(4).ok_or(DecodeError::Truncated)? as usize;
+        if quality >= QUALITIES {
+            return Err(DecodeError::Invalid);
+        }
+        let tables = Tables::new(quality);
+        let mut predictor = Predictor::default();
+        let cells = blocks::cells(width, height);
+        let mut next = 0usize;
+        loop
             invariant
-                width * height <= MAX_WIDTH * MAX_HEIGHT,
-                reader.wf(),
                 pixels@.len() == total,
                 total == old(pixels)@.len(),
                 total == width * height,
                 1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT,
+                width * height <= MAX_WIDTH * MAX_HEIGHT,
+                cells == blocks::blocks_across(width as int) * blocks::blocks_across(height as int),
+                next <= cells,
                 within(dirty, width as int, height as int),
-            decreases reader.unread().len(),
+            decreases cells - next,
         {
-            let y = reader.varint().ok_or(DecodeError::Truncated)?;
-            let h = reader.varint().ok_or(DecodeError::Truncated)?;
-            let x = reader.varint().ok_or(DecodeError::Truncated)?;
-            let w = reader.varint().ok_or(DecodeError::Truncated)?;
-            let length = reader.varint().ok_or(DecodeError::Truncated)?;
-            if h > BAND || !inside(x, w, width) || !inside(y, h, height) {
+            let gap = bits.unsigned().ok_or(DecodeError::Truncated)? as usize;
+            if gap == 0 {
+                break ;
+            }
+            let index = next.checked_add(gap - 1).ok_or(DecodeError::Invalid)?;
+            if index >= cells {
                 return Err(DecodeError::OutOfBounds);
             }
-            let tokens = reader.take(length).ok_or(DecodeError::Truncated)?;
-            let rect = Rect { x, y, width: w, height: h };
+            next = index + 1;
+            let at = blocks::place(index, width, height);
+            if bits.get(1).ok_or(DecodeError::Truncated)? == 1 {
+                blocks::decode_exact::<Canvas>(&mut bits, pixels.as_mut_slice(), width, at).ok_or(
+                    DecodeError::Invalid,
+                )?;
+            } else {
+                blocks::decode_lossy::<Canvas>(
+                    &mut bits,
+                    &tables,
+                    &mut predictor,
+                    pixels.as_mut_slice(),
+                    width,
+                    at,
+                ).ok_or(DecodeError::Invalid)?;
+            }
             proof {
-                assert((y + h) * width <= width * height) by (nonlinear_arith)
+                assert(at.y + at.height <= height) by (nonlinear_arith)
                     requires
-                        y + h <= height,
+                        (at.y + at.height) * width <= width * height,
+                        width >= 1,
                 ;
             }
-            decode_band(pixels.as_mut_slice(), width, rect, tokens)?;
-            dirty = dirty.union(rect);
+            dirty = dirty.union(Rect { x: at.x, y: at.y, width: at.width, height: at.height });
         }
-        Ok(dirty)
     }
+    while !reader.done()
+        invariant
+            width * height <= MAX_WIDTH * MAX_HEIGHT,
+            reader.wf(),
+            pixels@.len() == total,
+            total == old(pixels)@.len(),
+            total == width * height,
+            1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT,
+            within(dirty, width as int, height as int),
+        decreases reader.unread().len(),
+    {
+        let y = reader.varint().ok_or(DecodeError::Truncated)?;
+        let h = reader.varint().ok_or(DecodeError::Truncated)?;
+        let x = reader.varint().ok_or(DecodeError::Truncated)?;
+        let w = reader.varint().ok_or(DecodeError::Truncated)?;
+        let length = reader.varint().ok_or(DecodeError::Truncated)?;
+        let rect = Rect { x, y, width: w, height: h };
+        if !band_fits(rect, width, height) {
+            return Err(DecodeError::OutOfBounds);
+        }
+        let tokens = reader.take(length).ok_or(DecodeError::Truncated)?;
+        proof {
+            assert((y + h) * width <= width * height) by (nonlinear_arith)
+                requires
+                    y + h <= height,
+            ;
+        }
+        decode_band(pixels.as_mut_slice(), width, rect, tokens)?;
+        dirty = dirty.union(rect);
+    }
+    Ok(dirty)
+}
 
 #[allow(clippy::manual_range_contains)]
 fn decode_band(pixels: &mut [u32], width: usize, rect: Rect, tokens: &[u8]) -> (r: Result<(), DecodeError>)

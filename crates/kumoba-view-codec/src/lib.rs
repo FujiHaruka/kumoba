@@ -213,6 +213,23 @@ impl Rect {
     }
 }
 
+pub(crate) fn band_fits(rect: Rect, width: usize, height: usize) -> (r: bool)
+    ensures
+        r == (rect.height <= BAND && rect.width > 0 && rect.height > 0 && rect.x + rect.width <= width && rect.y
+            + rect.height <= height),
+{
+    rect.height <= BAND && inside(rect.x, rect.width, width) && inside(rect.y, rect.height, height)
+}
+
+pub(crate) proof fn a_readable_band_fits_the_number_codes(rect: Rect, width: usize, height: usize)
+    requires
+        1 <= width <= MAX_WIDTH && 1 <= height <= MAX_HEIGHT,
+        rect.height <= BAND && rect.x + rect.width <= width && rect.y + rect.height <= height,
+    ensures
+        rect.x <= MAX_VARINT && rect.y <= MAX_VARINT && rect.width <= MAX_VARINT && rect.height <= MAX_VARINT,
+{
+}
+
 const TAG_INDEX: u8 = 0x00;
 const TAG_DIFF: u8 = 0x40;
 const TAG_LUMA: u8 = 0x80;
@@ -397,6 +414,28 @@ mod tests {
         let joined = a.union(edge);
         assert_eq!((joined.x, joined.y), (10, 20));
         assert_eq!(joined.x + joined.width, usize::MAX);
+    }
+
+    #[test]
+    fn a_band_fits_only_inside_the_frame_and_one_band_tall() {
+        let band = Rect {
+            x: 4,
+            y: 8,
+            width: 60,
+            height: BAND,
+        };
+        assert!(band_fits(band, 64, 72));
+        assert!(!band_fits(band, 63, 72));
+        assert!(!band_fits(band, 64, 71));
+        assert!(!band_fits(
+            Rect {
+                height: BAND + 1,
+                ..band
+            },
+            64,
+            200
+        ));
+        assert!(!band_fits(Rect { width: 0, ..band }, 64, 72));
     }
 
     #[test]
