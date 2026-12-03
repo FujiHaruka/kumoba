@@ -125,7 +125,11 @@ pub async fn capacity(fleet: &Fleet) -> Response<Body> {
                 "memoryMibBudget",
             ] {
                 if let Some(number) = capacity[field].as_u64() {
-                    let sum = total.get(field).and_then(Value::as_u64).unwrap_or(0) + number;
+                    let sum = total
+                        .get(field)
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .saturating_add(number);
                     total.insert(field.into(), sum.into());
                 }
             }

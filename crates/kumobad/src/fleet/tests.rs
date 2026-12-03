@@ -1717,6 +1717,26 @@ async fn a_host_reporting_numbers_past_the_integer_range_never_ranks_ahead() {
     assert_eq!(order("macos"), ["mac-honest"]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fleet_capacity_total_stops_at_the_largest_number() {
+    let image = json!({"name": "default"});
+    let (mut fleet, _dirs) = reporting_fleet(vec![
+        (
+            "a",
+            image.clone(),
+            json!({"running": u64::MAX, "maxRunning": u64::MAX}),
+        ),
+        ("b", image, json!({"running": 1, "maxRunning": 2})),
+    ])
+    .await;
+    let (status, _, capacity) = fleet.call("GET", "/v1/capacity", Value::Null).await;
+    assert_eq!(status, 200, "{capacity}");
+    assert_eq!(
+        (capacity["running"].clone(), capacity["maxRunning"].clone()),
+        (u64::MAX.into(), u64::MAX.into())
+    );
+}
+
 async fn macos_host(info: Value, capacity: Value) -> (PathBuf, tempfile::TempDir) {
     scripted_host(info, capacity, 200, json!({"ok": true})).await
 }
